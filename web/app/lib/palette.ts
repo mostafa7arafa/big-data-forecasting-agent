@@ -1,25 +1,33 @@
 // Single source of the categorical and sequential colours (Ruling R-W1).
-// Survey red (#c8322b) is reserved for agent predictions and is never used here.
-// Task 4 checks colour-blind distinctness and may adjust the values.
+// web/app/assets/tokens.css carries the same values as --cat-1..6 and --seq-0..8;
+// tests/unit/palette.test.ts fails if the two drift.
+//
+// Survey red is reserved for agent predictions and is never used here. The
+// categorical six sit on a lightness x blue-yellow grid so they stay at least 0.08
+// apart in OKLab under normal vision and under deuteranopia and protanopia
+// (Machado 2009, severity 1.0), and each reads at 3:1 or better on its paper.
 
 export type Theme = "light" | "night";
 
+// Water blue, umber, woodland green, plum, ochre, teal.
 export const CATEGORICAL: Readonly<Record<Theme, readonly string[]>> = {
-  light: ["#2f6fa8", "#9a5b2a", "#5f8a3c", "#7a5c9e", "#c49a1a", "#2a8a8a"],
-  night: ["#6fa8dc", "#d2955a", "#9cc46a", "#b49ad6", "#e0bf52", "#5fc0c0"],
+  light: ["#2f6fa8", "#663c19", "#467328", "#543a78", "#aa881d", "#3d929e"],
+  night: ["#74a9de", "#90561c", "#8fb96a", "#8a6fb6", "#e6cc80", "#a3d0cf"],
 };
 
-// Hypsometric tints, low to high: pale lowland green through buff to brown.
-const SEQ: Record<Theme, string[]> = {
-  light: ["#e8efd8", "#cfe0b4", "#e6dda4", "#d9b873", "#b9824a", "#8a5226"],
-  night: ["#1f2b2a", "#2f4a3a", "#566b3e", "#8a8442", "#b08446", "#d9a05f"],
+// Hypsometric tints, low to high, evenly spaced in OKLab lightness (monotone, so a
+// value reads without hue): light runs pale lowland green through buff to umber;
+// night rises from the ground through moss and ochre to a lifted sand.
+export const SEQUENTIAL: Readonly<Record<Theme, readonly string[]>> = {
+  light: ["#e7f4db", "#d4dfb6", "#c6c890", "#bdaf6f", "#b59551", "#aa7c3e", "#9d6330", "#875027", "#713e1e"],
+  night: ["#112621", "#1f3b2b", "#375031", "#546435", "#767739", "#9b8943", "#c19a54", "#dcb072", "#f7c790"],
 };
 
 const toRgb = (hex: string) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
 
-/** Colour for t in [0, 1] (clamped), interpolated across the hypsometric stops. */
+/** Colour for t in [0, 1] (clamped; NaN reads as 0), interpolated across the stops. */
 export function sequential(t: number, theme: Theme): string {
-  const stops = SEQ[theme];
+  const stops = SEQUENTIAL[theme];
   const c = Math.min(1, Math.max(0, Number.isFinite(t) ? t : 0));
   const pos = c * (stops.length - 1);
   const i = Math.min(Math.floor(pos), stops.length - 2);

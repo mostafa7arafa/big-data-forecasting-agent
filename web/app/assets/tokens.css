@@ -1,0 +1,73 @@
+/* Survey Sheet tokens (Plan W2 Task 4). A USGS quadrangle: survey paper, black ink,
+   contour brown, water blue, woodland tint, and survey red reserved for what the
+   agent predicts. Night is the same sheet read under a red-safe map light.
+
+   --cat-* and --seq-* are copies of app/lib/palette.ts (the single source, Ruling
+   R-W1); tests/unit/palette.test.ts fails if they drift. tests/unit/tokens.test.ts
+   checks contrast: ink on paper >= 4.5:1, red, water and contour >= 3:1.
+   A [data-theme] attribute on any element scopes a theme to that subtree. */
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+  --paper: #f7f6f1;
+  --ink: #1d1d1b;
+  --ink-2: #55544f;
+  --contour: #9a5b2a;
+  --water: #2f6fa8;
+  --water-tint: #d6e5f1;
+  --wood: #dce8cc;
+  --red: #c8322b;
+  --rule: #cfccc2;
+
+  --cat-1: #2f6fa8;
+  --cat-2: #663c19;
+  --cat-3: #467328;
+  --cat-4: #543a78;
+  --cat-5: #aa881d;
+  --cat-6: #3d929e;
+
+  --seq-0: #e7f4db;
+  --seq-1: #d4dfb6;
+  --seq-2: #c6c890;
+  --seq-3: #bdaf6f;
+  --seq-4: #b59551;
+  --seq-5: #aa7c3e;
+  --seq-6: #9d6330;
+  --seq-7: #875027;
+  --seq-8: #713e1e;
+}
+
+/* Night: deep blue-black ground, warm paper-white ink, contours lifted to a lit
+   brown, water lifted to a pale sky blue, tints sunk into the ground. Red stays the
+   one warm saturated mark, lifted just enough to hold 4.9:1 on the ground. */
+:root[data-theme="night"],
+[data-theme="night"] {
+  color-scheme: dark;
+  --paper: #10151c;
+  --ink: #ece5d6;
+  --ink-2: #a9a293;
+  --contour: #cf9a62;
+  --water: #6ea6d8;
+  --water-tint: #1b2b3b;
+  --wood: #1d2a22;
+  --red: #e0574b;
+  --rule: #2e3540;
+
+  --cat-1: #74a9de;
+  --cat-2: #90561c;
+  --cat-3: #8fb96a;
+  --cat-4: #8a6fb6;
+  --cat-5: #e6cc80;
+  --cat-6: #a3d0cf;
+
+  --seq-0: #112621;
+  --seq-1: #1f3b2b;
+  --seq-2: #375031;
+  --seq-3: #546435;
+  --seq-4: #767739;
+  --seq-5: #9b8943;
+  --seq-6: #c19a54;
+  --seq-7: #dcb072;
+  --seq-8: #f7c790;
+}
