@@ -73,6 +73,8 @@ __all__ = ["LABEL_CHIPS", "build_graph", "graph", "label_chip"]
 
 #: tag on messages the graph itself adds to the thread (verify feedback, plan).
 SOURCE_KEY = "source"
+ANSWER_KEY = "analyst_answer"  # the turn's structured Answer, riding on its final message
+RUN_ID_KEY = "analyst_run_id"
 _VERIFY_SOURCE = "verify"
 _PLAN_SOURCE = "plan"
 #: the async-task tools the analyst starts background work with. Background
@@ -111,6 +113,18 @@ def _source(message: Any) -> str | None:
         if isinstance(meta, dict) and isinstance(meta.get(SOURCE_KEY), str):
             return meta[SOURCE_KEY]
     return None
+
+
+def _without_answer_record(message: BaseMessage) -> BaseMessage:
+    """``message`` minus the bulky structured record; the model never sees it."""
+    if isinstance(message, AIMessage) and ANSWER_KEY in message.additional_kwargs:
+        kwargs = {
+            k: v
+            for k, v in message.additional_kwargs.items()
+            if k not in (ANSWER_KEY, RUN_ID_KEY)
+        }
+        return message.model_copy(update={"additional_kwargs": kwargs})
+    return message
 
 
 def _text(message: BaseMessage) -> str:
@@ -521,7 +535,7 @@ def build_graph(
         agent = await asyncio.to_thread(
             analyst_agent, ctx.model, ctx.dataset, ctx.cutoff, ctx.background
         )
-        messages = list(state["messages"])
+        messages = [_without_answer_record(m) for m in state["messages"]]
         steps = state.get("plan") or []
         if steps and not state.get("retries"):
             # The plan rides along for this call only; it is not thread history.
@@ -640,12 +654,19 @@ def build_graph(
             if verification is None:  # unreachable via verify; keep the label honest
                 verification = Verification(label="not_verified", reason="not checked")
             final = draft.model_copy(update={"verification": verification})
-        message = AIMessage(content=final.narrative + "\n\n" + label_chip(verification))
+        run_id = run_id_of(runtime)
+        message = AIMessage(
+            content=final.narrative + "\n\n" + label_chip(verification),
+            additional_kwargs={
+                ANSWER_KEY: final.model_dump(mode="json"),
+                RUN_ID_KEY: run_id,
+            },
+        )
         spec, trigger = await asyncio.to_thread(_trace_inputs, runtime, state)
         trace = build_trace(
             _run_messages(state),
             model=spec,
-            run_id=run_id_of(runtime),
+            run_id=run_id,
             verification=verification,
             events=[],
             compaction_trigger=trigger,
