@@ -14,6 +14,9 @@ export default defineConfig({
   retries: 0,
   timeout: 180_000,
   reporter: [["list"]],
+  // Goldens are committed: tests/e2e/__screenshots__/<spec file>/<name>.png
+  snapshotPathTemplate: "{testDir}/__screenshots__/{testFileName}/{arg}{ext}",
+  expect: { toHaveScreenshot: { animations: "disabled", caret: "hide", scale: "css" } },
   use: {
     baseURL: `http://localhost:${PORT}`,
     ...devices["Desktop Chrome"],

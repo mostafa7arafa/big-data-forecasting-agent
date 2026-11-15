@@ -77,9 +77,14 @@ export function useTheme() {
       store(next);
       set(next);
     },
-    /** The current theme's resolved token values, read from <html>. */
-    tokens(): Record<string, string> {
-      const style = getComputedStyle(document.documentElement);
+    /**
+     * The resolved token values, read from <html>, or from `el` when given so a subtree
+     * scoped with its own data-theme (the lab gallery's sheets) gets its own colours.
+     */
+    tokens(el?: Element): Record<string, string> {
+      // Read at the element that sets the theme: the tokens are declared there.
+      const scope = el?.closest("[data-theme]") ?? document.documentElement;
+      const style = getComputedStyle(scope);
       return Object.fromEntries(TOKEN_NAMES.map((n) => [n, style.getPropertyValue(n).trim()]));
     },
     /** Calls cb after every theme change; returns the unsubscribe function. */

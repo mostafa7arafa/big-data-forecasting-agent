@@ -1,0 +1,7 @@
+/* uPlot's DOM parts on the Survey Sheet: the cursor is a hairline in the rule colour,
+   a zoom selection is a water tint, and the type is the sheet's own. uPlot's canvas
+   colours come from the tokens at draw time (composables/useUplot.ts). */
+.uplot { font-family: var(--font); line-height: 1.45; width: 100%; }
+.u-select { background: color-mix(in srgb, var(--water-tint) 70%, transparent); }
+.u-hz .u-cursor-x { border-right: var(--hair) solid var(--ink-2); }
+.u-over { cursor: crosshair; }

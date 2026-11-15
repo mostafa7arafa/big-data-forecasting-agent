@@ -1,3 +1,5 @@
+import { fileURLToPath } from "node:url";
+
 // Client-side only dashboard. One backend (the LangGraph Agent Server), set by
 // NUXT_PUBLIC_API_URL. Lab pages (/lab/*) render only when NUXT_PUBLIC_LAB=1.
 
@@ -17,6 +19,8 @@ export default defineNuxtConfig({
     "@fontsource/public-sans/700.css",
     "~/assets/tokens.css",
     "~/assets/base.css",
+    "uplot/dist/uPlot.min.css",
+    "~/assets/charts.css",
   ],
   app: {
     head: {
@@ -32,4 +36,6 @@ export default defineNuxtConfig({
     },
   },
   typescript: { strict: true },
+  // The lab gallery reads the backend's chart fixtures in place (../tests/fixtures/charts).
+  vite: { server: { fs: { allow: [fileURLToPath(new URL("..", import.meta.url))] } } },
 });

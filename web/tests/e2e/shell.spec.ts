@@ -68,6 +68,8 @@ test("below 1100px the rail and the trace are drawers opened from the top bar", 
 
 test("/lab/charts shows a frame per kind in both themes", async ({ page }) => {
   await page.goto("/lab/charts");
-  await expect(page.locator('section[data-theme="light"] figure')).toHaveCount(11);
-  await expect(page.locator('section[data-theme="night"] figure')).toHaveCount(11);
+  const kinds = ["line", "area", "forecast_fan", "bar", "heatmap", "map", "histogram", "box", "scatter", "kpi", "small_multiples"];
+  for (const t of ["light", "night"]) {
+    for (const k of kinds) await expect(page.locator(`section[data-theme="${t}"] .lab-charts__frame[data-kind="${k}"]`)).toHaveCount(1);
+  }
 });
