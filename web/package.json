@@ -1,0 +1,38 @@
+{
+  "name": "analyst-dashboard",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@11.28.10",
+  "scripts": {
+    "dev": "nuxt dev",
+    "build": "nuxt build",
+    "preview": "nuxt preview",
+    "postinstall": "nuxt prepare",
+    "typecheck": "nuxt typecheck",
+    "test": "vitest run",
+    "e2e": "playwright test"
+  },
+  "dependencies": {
+    "@fontsource/public-sans": "5.3.0",
+    "@langchain/langgraph-sdk": "1.12.9",
+    "@langchain/vue": "1.2.9",
+    "d3-geo": "3.1.1",
+    "d3-scale": "4.0.2",
+    "nuxt": "4.6.3",
+    "uplot": "1.6.32",
+    "vue": "3.5.44",
+    "vue-router": "5.4.0"
+  },
+  "devDependencies": {
+    "@nuxt/test-utils": "4.3.4",
+    "@playwright/test": "1.64.1",
+    "@types/d3-geo": "3.1.1",
+    "@types/d3-scale": "4.0.9",
+    "@types/node": "26.6.6",
+    "@vue/test-utils": "2.5.1",
+    "happy-dom": "21.0.4",
+    "typescript": "6.0.3",
+    "vitest": "4.1.12",
+    "vue-tsc": "3.3.14"
+  }
+}

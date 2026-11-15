@@ -8,3 +8,8 @@ __pycache__/
 .env
 .langgraph_api/
 .dev/
+web/node_modules/
+web/.nuxt/
+web/.output/
+web/test-results/
+web/playwright-report/

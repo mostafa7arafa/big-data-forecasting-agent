@@ -84,10 +84,10 @@ say "agent server ready: http://127.0.0.1:$AGENT_PORT  (dashboard data: /meta)"
 
 # --- web dashboard (Plan W2) ---------------------------------------------------
 if [[ -f web/package.json ]]; then
-  command -v pnpm >/dev/null || die "pnpm is not installed (corepack enable pnpm)"
-  [[ -d web/node_modules ]] || { say "installing web dependencies…"; (cd web && pnpm install); }
+  if command -v pnpm >/dev/null; then PNPM=(pnpm); else PNPM=(npx --yes pnpm@11.28.10); fi
+  [[ -d web/node_modules ]] || { say "installing web dependencies…"; (cd web && "${PNPM[@]}" install); }
   say "starting the dashboard on :$WEB_PORT (log: $LOG_DIR/web.log)"
-  (cd web && exec pnpm dev --port "$WEB_PORT") >"$LOG_DIR/web.log" 2>&1 &
+  (cd web && exec "${PNPM[@]}" dev --port "$WEB_PORT") >"$LOG_DIR/web.log" 2>&1 &
   PIDS+=($!)
   wait_for "http://localhost:$WEB_PORT" "dashboard" 120
   say "dashboard ready: http://localhost:$WEB_PORT"
