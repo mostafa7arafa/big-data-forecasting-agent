@@ -12,7 +12,7 @@
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { API_URL, useChart, type ChartSource } from "../../composables/useChart";
 import type { XRange } from "../../composables/useUplot";
-import type { ChartPayload, FanData, LineData } from "../../lib/payload";
+import type { BarData, ChartPayload, FanData, LineData, ScatterData } from "../../lib/payload";
 import { widthBucket } from "../../lib/chartWidth";
 import { isoOf } from "../../lib/chartTime";
 import { handleOf } from "../../lib/chartData";
@@ -23,6 +23,17 @@ import Area from "./renderers/Area.vue";
 import ForecastFan from "./renderers/ForecastFan.vue";
 import SmallMultiples from "./renderers/SmallMultiples.vue";
 import Kpi from "./renderers/Kpi.vue";
+import Bar from "./renderers/Bar.vue";
+import Histogram from "./renderers/Histogram.vue";
+import Box from "./renderers/Box.vue";
+import Heatmap from "./renderers/Heatmap.vue";
+import MapChart from "./renderers/Map.vue";
+import Scatter from "./renderers/Scatter.vue";
+
+type HistogramData = Extract<ChartPayload, { kind: "histogram" }>["data"];
+type BoxData = Extract<ChartPayload, { kind: "box" }>["data"];
+type HeatmapData = Extract<ChartPayload, { kind: "heatmap" }>["data"];
+type MapData = Extract<ChartPayload, { kind: "map" }>["data"];
 
 const props = defineProps<{
   payload?: unknown;
@@ -39,12 +50,13 @@ const root = ref<HTMLElement | null>(null);
 const width = ref<number | null>(null);
 const injected = inject(API_URL, null);
 const fixture = computed(() => props.payload !== undefined);
+const apiUrl = computed(() => props.apiUrl ?? injected ?? "");
 
 const source = computed<ChartSource>(() =>
   fixture.value
     ? { payload: props.payload }
     : {
-        apiUrl: props.apiUrl ?? injected ?? "",
+        apiUrl: apiUrl.value,
         dataset: props.dataset ?? "",
         segment: props.segment ?? "",
         id: props.chartId ?? "",
@@ -54,7 +66,10 @@ const source = computed<ChartSource>(() =>
 const chart = useChart(source);
 const p = computed(() => chart.payload.value);
 
-const IMPLEMENTED = new Set(["line", "area", "forecast_fan", "small_multiples", "kpi"]);
+const IMPLEMENTED = new Set([
+  "line", "area", "forecast_fan", "small_multiples", "kpi",
+  "bar", "histogram", "box", "heatmap", "map", "scatter",
+]);
 const drawn = ref(false);
 
 watch(
@@ -151,6 +166,12 @@ const errorText = computed(() => chart.error.value);
           @drawn="drawn = true"
         />
         <Kpi v-else-if="p.kind === 'kpi'" :data="p.data" @drawn="drawn = true" />
+        <Bar v-else-if="p.kind === 'bar'" :data="(p.data as BarData)" :spec="p.spec" @drawn="drawn = true" />
+        <Histogram v-else-if="p.kind === 'histogram'" :data="(p.data as HistogramData)" @drawn="drawn = true" />
+        <Box v-else-if="p.kind === 'box'" :data="(p.data as BoxData)" @drawn="drawn = true" />
+        <Heatmap v-else-if="p.kind === 'heatmap'" :data="(p.data as HeatmapData)" @drawn="drawn = true" />
+        <MapChart v-else-if="p.kind === 'map'" :data="(p.data as MapData)" :dataset="p.dataset" :api-url="apiUrl" @drawn="drawn = true" />
+        <Scatter v-else-if="p.kind === 'scatter'" :data="(p.data as ScatterData)" @drawn="drawn = true" />
         <div v-if="!IMPLEMENTED.has(p.kind)" class="chart-card__problem">
           <p class="chart-card__hint">No renderer for {{ p.kind }} charts yet.</p>
         </div>

@@ -7,13 +7,9 @@
 import ChartCard from "../../components/charts/ChartCard.vue";
 import ChartFrame from "../../components/charts/ChartFrame.vue";
 import ChartSkeleton from "../../components/charts/ChartSkeleton.vue";
+import { rememberGeometry } from "../../lib/geo";
 
 const labEnabled = Boolean(useRuntimeConfig().public.lab);
-
-const files = import.meta.glob("../../../../tests/fixtures/charts/*.json", { eager: true, import: "default" });
-const fixtures: Record<string, Record<string, unknown>> = Object.fromEntries(
-  Object.entries(files).map(([path, json]) => [path.split("/").pop()!.replace(".json", ""), json as Record<string, unknown>]),
-);
 
 const KINDS = [
   "line", "area", "forecast_fan", "bar", "heatmap", "map",
@@ -21,33 +17,55 @@ const KINDS = [
 ] as const;
 const THEMES = ["light", "night"] as const;
 
-const clone = (kind: string) => JSON.parse(JSON.stringify(fixtures[kind])) as Record<string, any>;
+// Illustrative polygons for the map fixture. Rings are clockwise (d3-geo): the
+// opposite order fills the whole viewport. Keys match the fixture's key property.
+function square(x: number, name: string) {
+  return {
+    type: "Feature" as const,
+    properties: { area: name },
+    geometry: {
+      type: "Polygon" as const,
+      coordinates: [[[x, 0], [x, 1], [x + 1, 1], [x + 1, 0], [x, 0]]],
+    },
+  };
+}
 
-// Variants built from the fixtures, to show the states and the KPI trend.
-const kpiTrend = (() => {
-  const k = clone("kpi");
+const raw = ref<Record<string, Record<string, unknown>> | null>(null);
+
+onMounted(async () => {
+  if (!labEnabled) return;
+  const loaders = import.meta.glob<Record<string, unknown>>("../../../../tests/fixtures/charts/*.json", { import: "default" });
+  const entries = await Promise.all(
+    Object.entries(loaders).map(async ([path, load]) => {
+      const json = await load();
+      return [path.split("/").pop()!.replace(/\.json$/, ""), json] as const;
+    }),
+  );
+  rememberGeometry("demo", "areas", {
+    type: "FeatureCollection",
+    features: [square(0, "A"), square(2, "B"), square(4, "C")],
+  });
+  raw.value = Object.fromEntries(entries);
+});
+
+const views = computed(() => {
+  if (!raw.value) return null;
+  const src = raw.value;
+  const clone = (kind: string) => JSON.parse(JSON.stringify(src[kind])) as Record<string, any>;
+  const kpiTrend = clone("kpi");
   const s = clone("line").data.series[0];
-  k.title = "Kpi with trend";
-  k.data.trend = { x: s.x, y: s.y };
-  return k;
-})();
-const versionTwo = (() => {
-  const p = clone("line");
-  p.version = 2;
-  return p;
-})();
-const empty = (() => {
-  const p = clone("line");
-  p.title = "Line, no rows";
-  p.data.series = [];
-  return p;
-})();
-const downsampled = (() => {
-  const p = clone("line");
-  p.title = "Line, downsampled";
-  p.downsampled = { from: 1_000_000, to: 1280 };
-  return p;
-})();
+  kpiTrend.title = "Kpi with trend";
+  kpiTrend.data.trend = { x: s.x, y: s.y };
+  const versionTwo = clone("line");
+  versionTwo.version = 2;
+  const empty = clone("line");
+  empty.title = "Line, no rows";
+  empty.data.series = [];
+  const downsampled = clone("line");
+  downsampled.title = "Line, downsampled";
+  downsampled.downsampled = { from: 1_000_000, to: 1280 };
+  return { fixtures: src, kpiTrend, versionTwo, empty, downsampled };
+});
 </script>
 
 <template>
@@ -59,16 +77,16 @@ const downsampled = (() => {
         <strong class="lab-charts__label">illustrative data</strong>
       </p>
     </header>
-    <div class="lab-charts__themes">
+    <div v-if="views" class="lab-charts__themes">
       <section v-for="t in THEMES" :key="t" class="lab-charts__sheet" :data-theme="t" :aria-label="`${t} theme`">
         <h2 class="lab-charts__theme">{{ t }} · illustrative data</h2>
         <div v-for="k in KINDS" :key="k" class="lab-charts__frame" :data-kind="k">
           <span class="lab-charts__kind">{{ k }}</span>
-          <ChartCard :payload="fixtures[k]" />
+          <ChartCard :payload="views.fixtures[k]" />
         </div>
         <div class="lab-charts__frame" data-kind="kpi_trend">
           <span class="lab-charts__kind">kpi · trend from the line fixture</span>
-          <ChartCard :payload="kpiTrend" />
+          <ChartCard :payload="views.kpiTrend" />
         </div>
 
         <h2 class="lab-charts__theme">States</h2>
@@ -78,15 +96,15 @@ const downsampled = (() => {
         </div>
         <div class="lab-charts__frame" data-kind="state_error">
           <span class="lab-charts__kind">error · version 2 payload</span>
-          <ChartCard :payload="versionTwo" />
+          <ChartCard :payload="views.versionTwo" />
         </div>
         <div class="lab-charts__frame" data-kind="state_empty">
           <span class="lab-charts__kind">empty</span>
-          <ChartCard :payload="empty" />
+          <ChartCard :payload="views.empty" />
         </div>
         <div class="lab-charts__frame" data-kind="state_downsampled">
           <span class="lab-charts__kind">downsampled</span>
-          <ChartCard :payload="downsampled" />
+          <ChartCard :payload="views.downsampled" />
         </div>
       </section>
     </div>

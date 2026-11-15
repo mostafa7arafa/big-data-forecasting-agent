@@ -22,7 +22,7 @@ export function isEmptyPayload(p: ChartPayload): boolean {
     case "map":
       return p.data.keys.length === 0;
     case "histogram":
-      return p.data.counts.length === 0;
+      return p.data.edges.length < 2 || p.data.counts.length === 0;
     case "box":
       return p.data.groups.length === 0;
     case "scatter":

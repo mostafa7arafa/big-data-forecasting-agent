@@ -9,7 +9,10 @@ import { expect, test, type Page } from "@playwright/test";
 // every tick a day back here, and the goldens would pin the mistake.
 test.use({ timezoneId: "America/Los_Angeles" });
 
-const IMPLEMENTED = ["line", "area", "forecast_fan", "small_multiples", "kpi", "kpi_trend"] as const;
+const IMPLEMENTED = [
+  "line", "area", "forecast_fan", "small_multiples", "kpi", "kpi_trend",
+  "bar", "heatmap", "map", "histogram", "box", "scatter",
+] as const;
 const STATES = ["state_loading", "state_error", "state_empty", "state_downsampled"] as const;
 const THEMES = ["light", "night"] as const;
 
@@ -57,7 +60,6 @@ test("gallery: the card states read as written", async ({ page }) => {
   await expect(sheet.locator(".lab-charts__frame[data-kind=state_error]")).toContainText("unsupported chart payload version 2");
   await expect(sheet.locator(".lab-charts__frame[data-kind=state_empty] .chart-card")).toHaveAttribute("data-state", "empty");
   await expect(sheet.locator(".lab-charts__frame[data-kind=state_downsampled]")).toContainText("downsampled from 1M points");
-  // Kinds whose renderers arrive later still render their own frame, not a crash.
   await expect(sheet.locator(".lab-charts__frame[data-kind=bar] .chart-card")).toHaveAttribute("data-state", "ready");
 });
 

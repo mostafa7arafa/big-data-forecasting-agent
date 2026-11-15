@@ -87,6 +87,12 @@ export function useTheme() {
       const style = getComputedStyle(scope);
       return Object.fromEntries(TOKEN_NAMES.map((n) => [n, style.getPropertyValue(n).trim()]));
     },
+    /** The theme of `el`'s nearest data-theme ancestor, else the document theme. */
+    themeAt(el?: Element): ThemeName {
+      if (typeof document === "undefined") return "light";
+      const scope = el?.closest("[data-theme]") ?? document.documentElement;
+      return scope.getAttribute("data-theme") === "night" ? "night" : "light";
+    },
     /** Calls cb after every theme change; returns the unsubscribe function. */
     onChange(cb: Listener): () => void {
       listeners.add(cb);
