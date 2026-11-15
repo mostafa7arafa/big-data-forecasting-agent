@@ -37,5 +37,9 @@ export default defineNuxtConfig({
   },
   typescript: { strict: true },
   // The lab gallery reads the backend's chart fixtures in place (../tests/fixtures/charts).
-  vite: { server: { fs: { allow: [fileURLToPath(new URL("..", import.meta.url))] } } },
+  vite: {
+    server: { fs: { allow: [fileURLToPath(new URL("..", import.meta.url))] } },
+    // Pre-bundled up front: discovered at runtime, Vite reloads the page mid-session.
+    optimizeDeps: { include: ["@langchain/langgraph-sdk", "@langchain/vue", "d3-geo", "d3-scale", "uplot"] },
+  },
 });

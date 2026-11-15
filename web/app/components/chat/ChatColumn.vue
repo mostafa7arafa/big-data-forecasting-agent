@@ -1,0 +1,190 @@
+<script setup lang="ts">
+// The chat: questions right, answers left, the current run streaming in its own
+// answer card, queued questions after it, and any server or network error inline as
+// a plain message (never a silent spinner). With no turns it is the start screen,
+// with a slot for the large swarm (Task 9) and the legend of marks and lines.
+import { computed, nextTick, ref, watch } from "vue";
+import AnswerCard from "./AnswerCard.vue";
+import QuestionBubble from "./QuestionBubble.vue";
+import PanelHeading from "../survey/PanelHeading.vue";
+import SurveyMark from "../survey/SurveyMark.vue";
+import type { LiveText } from "../../lib/live";
+import type { Turn, Verification } from "../../lib/turns";
+
+const props = defineProps<{
+  turns: Turn[];
+  busy: boolean;
+  threadLoading: boolean;
+  live: LiveText | null;
+  error: string | null;
+  queued: string[];
+  dataset: string | null;
+  segment: string;
+  threadId: string | null;
+  apiUrl: string;
+  /** Shown on the start screen: what a new thread will run against. */
+  contextNote?: string | null;
+}>();
+
+const mark = (label: Verification["label"], reason: string): Verification => ({
+  label, reason, off_model_tools: [], problems: [],
+});
+const MARKS = [
+  mark("verified", "Every figure traces to a governed metric result."),
+  mark("verified_off_model", "A figure came from SQL or Python outside the governed metrics."),
+  mark("not_verified", "A figure could not be traced to a result."),
+];
+
+const empty = computed(() => props.turns.length === 0 && !props.threadLoading && props.queued.length === 0);
+const lastIndex = computed(() => props.turns.length - 1);
+const streamingIndex = computed(() => {
+  const last = props.turns.at(-1);
+  return props.busy && last && last.answer === null ? lastIndex.value : -1;
+});
+
+// Text that streamed before a run stopped stays with the turn it belonged to.
+const partials = ref(new Map<number, string>());
+watch(
+  () => [props.live, streamingIndex.value] as const,
+  ([live, i]) => {
+    if (i >= 0 && live?.kind === "narrative") partials.value.set(i, live.text);
+  },
+);
+watch(() => props.threadId, () => partials.value.clear());
+
+// Keep the newest content in view while the reader is at the bottom.
+const root = ref<HTMLElement | null>(null);
+const scroller = () => root.value?.closest<HTMLElement>(".workspace__chat") ?? root.value?.parentElement ?? null;
+let pinned = true;
+function onScroll() {
+  const el = scroller();
+  if (el) pinned = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+}
+watch(root, (el, _old, onCleanup) => {
+  const s = el ? scroller() : null;
+  s?.addEventListener("scroll", onScroll, { passive: true });
+  onCleanup(() => s?.removeEventListener("scroll", onScroll));
+});
+watch(
+  () => [props.turns.length, props.live?.text.length ?? 0, props.queued.length, props.error, props.threadId],
+  async ([n], [prevN]) => {
+    await nextTick();
+    const el = scroller();
+    if (el && (pinned || n !== prevN)) {
+      el.scrollTop = el.scrollHeight;
+      pinned = true;
+    }
+  },
+);
+</script>
+
+<template>
+  <div ref="root" class="chat">
+    <section v-if="empty" class="intro" aria-labelledby="intro-heading">
+      <div class="swarm-slot" data-size="large" aria-hidden="true" />
+      <h1 id="intro-heading" class="intro__title">Ask a question about the data.</h1>
+      <p class="intro__lede">
+        Each answer carries a verification mark, the chart behind its figures, and a trace of what the run
+        cost. Forecasts show their range and their track record against a seasonal baseline.
+      </p>
+      <p v-if="contextNote" class="intro__context">{{ contextNote }}</p>
+
+      <div class="legend" aria-labelledby="legend-heading">
+        <PanelHeading id="legend-heading" :level="2">Legend</PanelHeading>
+        <div class="legend__cols">
+          <ul class="legend__list">
+            <li v-for="m in MARKS" :key="m.label">
+              <SurveyMark :verification="m" />
+              <span class="legend__note">{{ m.reason }}</span>
+            </li>
+          </ul>
+          <ul class="legend__list">
+            <li>
+              <svg class="legend__swatch" viewBox="0 0 40 12" aria-hidden="true">
+                <path d="M1 6h38" stroke="var(--ink)" stroke-width="2" />
+              </svg>
+              <span>History and actuals</span>
+            </li>
+            <li>
+              <svg class="legend__swatch" viewBox="0 0 40 12" aria-hidden="true">
+                <path d="M1 6h38" stroke="var(--red)" stroke-width="2.4" />
+              </svg>
+              <span>What the agent predicts (red is used for nothing else)</span>
+            </li>
+            <li>
+              <svg class="legend__swatch" viewBox="0 0 40 12" aria-hidden="true">
+                <path d="M1 6h38" stroke="var(--water)" stroke-width="1.5" stroke-dasharray="3 3" />
+              </svg>
+              <span>Comparison and last year</span>
+            </li>
+            <li>
+              <svg class="legend__swatch" viewBox="0 0 40 12" aria-hidden="true">
+                <rect x="1" y="2" width="38" height="8" fill="var(--wood)" />
+                <path d="M1 2h38M1 10h38" stroke="var(--contour)" stroke-width="1" />
+              </svg>
+              <span>80% and 95% ranges, drawn as contours</span>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <p v-else-if="threadLoading && turns.length === 0" class="chat__quiet" role="status">Loading the thread…</p>
+
+    <template v-for="(t, i) in turns" :key="i">
+      <QuestionBubble :text="t.question" />
+      <AnswerCard
+        :turn="t"
+        :dataset="dataset ?? ''"
+        :segment="segment"
+        :thread-id="threadId"
+        :api-url="apiUrl"
+        :streaming="i === streamingIndex"
+        :live="i === streamingIndex ? live : null"
+        :partial="partials.get(i) ?? null"
+      />
+    </template>
+
+    <QuestionBubble v-for="(q, i) in queued" :key="`q${i}`" :text="q" queued />
+
+    <p v-if="error" class="chat__error" role="alert">
+      <span class="chat__error-head">The run did not finish.</span>
+      {{ error }}
+    </p>
+  </div>
+</template>
+
+<style scoped>
+.chat { display: flex; flex-direction: column; gap: 14px; padding-bottom: 8px; }
+.chat__quiet { color: var(--ink-2); font-size: 13px; }
+.chat__error {
+  max-width: 68ch;
+  padding: 8px 0 8px 12px;
+  border-left: var(--hair) solid var(--ink);
+  font-size: 13.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.chat__error-head { font-weight: 600; margin-right: 0.35em; }
+
+.intro { display: flex; flex-direction: column; gap: 12px; max-width: 68ch; padding-top: 40px; }
+.intro .swarm-slot { width: 160px; height: 120px; }
+.intro__title { font-size: 22px; font-weight: 600; letter-spacing: -0.01em; line-height: 1.25; text-wrap: balance; }
+.intro__lede { color: var(--ink-2); font-size: 15px; line-height: 1.5; text-wrap: pretty; }
+.intro__context { font-size: 13px; color: var(--ink-2); }
+
+.legend {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 28px;
+  padding-top: 10px;
+  border-top: var(--hair) solid var(--ink);
+}
+.legend__cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px 36px; }
+.legend__list { display: flex; flex-direction: column; gap: 10px; font-size: 13px; }
+.legend__list li { display: flex; flex-direction: column; gap: 2px; }
+.legend__list li:has(.legend__swatch) { flex-direction: row; align-items: center; gap: 12px; }
+.legend__note { color: var(--ink-2); font-size: 12.5px; padding-left: 23px; }
+.legend__swatch { flex: none; width: 40px; height: 12px; overflow: visible; }
+</style>

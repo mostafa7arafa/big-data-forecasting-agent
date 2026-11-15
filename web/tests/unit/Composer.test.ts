@@ -1,0 +1,89 @@
+// @vitest-environment happy-dom
+// Composer (Plan W2 Task 7): Enter sends a new question while idle. While a run
+// streams it offers Steer (restart with the new message), Queue (answer after) and
+// Stop (cancel). Shift+Enter is a newline.
+import { mount } from "@vue/test-utils";
+import { describe, expect, it } from "vitest";
+import Composer from "../../app/components/chat/Composer.vue";
+import { strategyOf } from "../../app/composables/useAgent";
+
+const button = (w: ReturnType<typeof mount>, name: string) => {
+  const b = w.findAll("button").find((x) => x.text() === name);
+  if (!b) throw new Error(`no button ${name}`);
+  return b;
+};
+const names = (w: ReturnType<typeof mount>) => w.findAll("button").map((b) => b.text());
+
+describe("Composer", () => {
+  it("while idle, Enter sends the text with mode new and clears the input", async () => {
+    const w = mount(Composer, { props: { busy: false } });
+    const input = w.find("textarea");
+    await input.setValue("How many trips in March?");
+    await input.trigger("keydown", { key: "Enter" });
+    expect(w.emitted("submit")).toEqual([["How many trips in March?", "new"]]);
+    expect((input.element as HTMLTextAreaElement).value).toBe("");
+    expect(names(w)).toEqual(["Send"]);
+  });
+
+  it("Shift+Enter inserts a newline and sends nothing", async () => {
+    const w = mount(Composer, { props: { busy: false } });
+    const input = w.find("textarea");
+    await input.setValue("line one");
+    const ev = new KeyboardEvent("keydown", { key: "Enter", shiftKey: true, cancelable: true });
+    input.element.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(false);
+    expect(w.emitted("submit")).toBeUndefined();
+  });
+
+  it("an empty or blank draft sends nothing and Send is disabled", async () => {
+    const w = mount(Composer, { props: { busy: false } });
+    const input = w.find("textarea");
+    await input.setValue("   ");
+    await input.trigger("keydown", { key: "Enter" });
+    expect(w.emitted("submit")).toBeUndefined();
+    expect(button(w, "Send").attributes("disabled")).toBeDefined();
+  });
+
+  it("while a run streams it shows Steer, Queue and Stop", async () => {
+    const w = mount(Composer, { props: { busy: true } });
+    expect(names(w)).toEqual(["Steer", "Queue", "Stop"]);
+    await w.find("textarea").setValue("Only for Manhattan");
+    await button(w, "Steer").trigger("click");
+    expect(w.emitted("submit")).toEqual([["Only for Manhattan", "steer"]]);
+
+    await w.find("textarea").setValue("Then compare with last year");
+    await button(w, "Queue").trigger("click");
+    expect(w.emitted("submit")![1]).toEqual(["Then compare with last year", "queue"]);
+
+    await button(w, "Stop").trigger("click");
+    expect(w.emitted("stop")).toHaveLength(1);
+  });
+
+  it("while a run streams, Enter queues (it never cancels the running answer)", async () => {
+    const w = mount(Composer, { props: { busy: true } });
+    await w.find("textarea").setValue("Next one");
+    await w.find("textarea").trigger("keydown", { key: "Enter" });
+    expect(w.emitted("submit")).toEqual([["Next one", "queue"]]);
+  });
+
+  it("Stop works with an empty draft; Steer and Queue need text", async () => {
+    const w = mount(Composer, { props: { busy: true } });
+    expect(button(w, "Stop").attributes("disabled")).toBeUndefined();
+    expect(button(w, "Steer").attributes("disabled")).toBeDefined();
+    expect(button(w, "Queue").attributes("disabled")).toBeDefined();
+  });
+
+  it("disabled (no run context yet) says why and sends nothing", async () => {
+    const w = mount(Composer, { props: { busy: false, disabledReason: "Waiting for the server's datasets and models." } });
+    await w.find("textarea").setValue("Hello");
+    await w.find("textarea").trigger("keydown", { key: "Enter" });
+    expect(w.emitted("submit")).toBeUndefined();
+    expect(w.text()).toContain("Waiting for the server's datasets and models.");
+  });
+
+  it("maps steer to multitaskStrategy interrupt and queue to enqueue", () => {
+    expect(strategyOf("steer")).toBe("interrupt");
+    expect(strategyOf("queue")).toBe("enqueue");
+    expect(strategyOf("new")).toBeUndefined();
+  });
+});

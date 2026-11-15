@@ -1,15 +1,27 @@
 <script setup lang="ts">
-// The thread list. Task 7 wires it to the server's threads; until then it shows the
-// honest empty state.
+// The thread list (Plan W2 Task 7): the dashboard's threads, newest first, each with
+// its title, cutoff and model (fixed for the thread's life). "New thread" clears the
+// selection; the next question starts one with the top bar's values.
 import PanelHeading from "../survey/PanelHeading.vue";
 
-defineProps<{ threads: { id: string; title: string }[]; activeId?: string | null }>();
-defineEmits<{ select: [id: string] }>();
+type RailThread = { id: string; title: string; cutoff?: string | null; model?: string | null };
+
+defineProps<{ threads: RailThread[]; activeId?: string | null; error?: string | null; loading?: boolean }>();
+defineEmits<{ select: [id: string]; new: [] }>();
 </script>
 
 <template>
   <nav class="thread-rail" aria-labelledby="threads-heading">
-    <PanelHeading id="threads-heading">Threads</PanelHeading>
+    <div class="thread-rail__head">
+      <PanelHeading id="threads-heading">Threads</PanelHeading>
+      <button type="button" class="thread-rail__new" :aria-pressed="!activeId" @click="$emit('new')">
+        <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+          <path d="M6 1.5v9M1.5 6h9" fill="none" stroke="currentColor" stroke-width="1.25" />
+        </svg>
+        New thread
+      </button>
+    </div>
+    <p v-if="error" class="thread-rail__error" role="alert">{{ error }}</p>
     <ul v-if="threads.length" class="thread-rail__list">
       <li v-for="t in threads" :key="t.id">
         <button
@@ -18,19 +30,40 @@ defineEmits<{ select: [id: string] }>();
           :aria-current="t.id === activeId ? 'page' : undefined"
           @click="$emit('select', t.id)"
         >
-          {{ t.title }}
+          <span class="thread-rail__title">{{ t.title }}</span>
+          <span v-if="t.model !== undefined || t.cutoff !== undefined" class="thread-rail__meta">
+            {{ t.cutoff ? `through ${t.cutoff.slice(0, 10)}` : "latest data" }}<template v-if="t.model"> · {{ t.model }}</template>
+          </span>
         </button>
       </li>
     </ul>
+    <p v-else-if="loading" class="thread-rail__empty">Loading threads…</p>
     <p v-else class="thread-rail__empty">No threads yet. Your first question starts one.</p>
   </nav>
 </template>
 
 <style scoped>
 .thread-rail { display: flex; flex-direction: column; gap: 10px; }
+.thread-rail__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.thread-rail__new {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  margin-right: -7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+.thread-rail__new:hover { color: var(--ink); background: var(--water-tint); }
 .thread-rail__list { display: flex; flex-direction: column; gap: 2px; margin: 0 -10px; }
 .thread-rail__item {
   width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
   padding: 7px 10px;
   border: 0;
   border-radius: 6px;
@@ -40,5 +73,8 @@ defineEmits<{ select: [id: string] }>();
 }
 .thread-rail__item:hover { background: var(--water-tint); }
 .thread-rail__item[aria-current="page"] { background: var(--wood); }
+.thread-rail__title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-rail__meta { color: var(--ink-2); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread-rail__empty { color: var(--ink-2); font-size: 13px; max-width: 24ch; }
+.thread-rail__error { color: var(--ink); font-size: 12.5px; overflow-wrap: anywhere; }
 </style>

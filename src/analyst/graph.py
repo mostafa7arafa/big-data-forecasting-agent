@@ -38,6 +38,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import Runtime
+from langgraph.stream import CustomTransformer
 from langgraph.types import Command
 from pydantic import ValidationError
 
@@ -689,7 +690,9 @@ def build_graph(
     builder.add_edge("plan", "analyst")
     builder.add_edge("analyst", "verify")
     builder.add_edge("answer", END)
-    return builder.compile(name="analyst")
+    # Protocol v2 runs stream through a transformer mux whose built-ins omit
+    # "custom"; without this the trace and progress events never reach the UI.
+    return builder.compile(name="analyst", transformers=[CustomTransformer])
 
 
 graph = build_graph()

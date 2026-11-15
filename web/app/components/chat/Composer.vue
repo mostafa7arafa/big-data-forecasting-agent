@@ -1,0 +1,93 @@
+<script setup lang="ts">
+// The input pinned under the chat. Idle: Enter (or Send) asks a new question. While a
+// run streams: Steer restarts the answer with this message, Queue answers it after the
+// running one, Stop cancels the run. Enter while streaming queues, so a stray Enter
+// never throws away a running answer. Shift+Enter is a newline.
+import { computed, ref } from "vue";
+import type { SubmitMode } from "../../composables/useAgent";
+
+const props = defineProps<{ busy: boolean; disabledReason?: string | null }>();
+const emit = defineEmits<{ submit: [text: string, mode: SubmitMode]; stop: [] }>();
+
+const draft = ref("");
+const empty = computed(() => draft.value.trim() === "");
+const blocked = computed(() => !!props.disabledReason);
+
+function send(mode: SubmitMode) {
+  if (empty.value || blocked.value) return;
+  emit("submit", draft.value.trim(), mode);
+  draft.value = "";
+}
+
+function onKey(e: KeyboardEvent) {
+  if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+  e.preventDefault();
+  send(props.busy ? "queue" : "new");
+}
+</script>
+
+<template>
+  <form class="composer" :data-busy="busy || undefined" @submit.prevent="send(busy ? 'queue' : 'new')">
+    <label class="visually-hidden" for="composer-input">Ask the analyst</label>
+    <textarea
+      id="composer-input"
+      v-model="draft"
+      class="composer__input"
+      rows="1"
+      :placeholder="busy ? 'Steer the running answer, or queue the next question…' : 'Ask a question about the data…'"
+      :aria-describedby="disabledReason ? 'composer-why' : undefined"
+      @keydown="onKey"
+    />
+    <template v-if="busy">
+      <button type="button" class="composer__btn" :disabled="empty || blocked" @click="send('steer')">Steer</button>
+      <button type="button" class="composer__btn" :disabled="empty || blocked" @click="send('queue')">Queue</button>
+      <button type="button" class="composer__btn composer__btn--stop" @click="emit('stop')">Stop</button>
+    </template>
+    <button v-else type="submit" class="composer__btn composer__btn--send" :disabled="empty || blocked">Send</button>
+  </form>
+  <p v-if="disabledReason" id="composer-why" class="composer__why">{{ disabledReason }}</p>
+</template>
+
+<style scoped>
+.composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 10px 10px 10px 14px;
+  border: var(--hair) solid var(--ink);
+  border-radius: 10px;
+  background: var(--paper);
+}
+.composer:focus-within { outline: 2px solid var(--water); outline-offset: 2px; }
+.composer__input {
+  flex: 1;
+  min-width: 0;
+  min-height: 26px;
+  max-height: 160px;
+  padding: 3px 0;
+  border: 0;
+  background: transparent;
+  resize: none;
+  font-size: 14px;
+  line-height: 20px;
+  field-sizing: content;
+}
+.composer__input:focus { outline: none; }
+.composer__input::placeholder { color: var(--ink-2); }
+.composer__btn {
+  flex: none;
+  padding: 4px 11px;
+  border: var(--hair) solid var(--ink);
+  border-radius: 6px;
+  background: transparent;
+  font-size: 12.5px;
+  line-height: 18px;
+}
+.composer__btn:hover:not(:disabled) { background: var(--water-tint); }
+.composer__btn--send { background: var(--ink); color: var(--paper); }
+.composer__btn--send:hover:not(:disabled) { background: var(--ink); opacity: 0.88; }
+.composer__btn--stop { background: var(--ink); color: var(--paper); }
+.composer__btn--stop:hover { background: var(--ink); opacity: 0.88; }
+.composer__btn:disabled { border-color: var(--rule); color: var(--ink-2); background: transparent; }
+.composer__why { margin-top: 6px; color: var(--ink-2); font-size: 12.5px; }
+</style>

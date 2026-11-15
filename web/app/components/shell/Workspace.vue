@@ -4,7 +4,7 @@
 // and the 420px run trace. Below 1100px the rail and the trace become drawers
 // opened from the top bar.
 //
-// Slots: #rail, #rail-foot, #main, #composer, #trace.
+// Slots: #context (top bar), #rail, #rail-foot, #main, #composer, #trace.
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Drawer from "./Drawer.vue";
 import TopBar from "./TopBar.vue";
@@ -58,7 +58,9 @@ watch([railOpen, traceOpen], async ([rail, trace], [wasRail, wasTrace]) => {
       :trace-open="traceOpen"
       @toggle-rail="toggleRail"
       @toggle-trace="toggleTrace"
-    />
+    >
+      <template v-if="$slots.context" #context><slot name="context" /></template>
+    </TopBar>
 
     <div class="workspace__sheet">
       <Drawer

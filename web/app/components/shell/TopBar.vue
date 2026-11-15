@@ -1,5 +1,6 @@
 <script setup lang="ts">
-// The sheet's title strip: name, dataset and cutoff, model, theme. Unknown values
+// The sheet's title strip: name, dataset and cutoff, model, theme. The #context slot
+// takes the pickers (Task 7); its fallback shows the plain values. Unknown values
 // (before /meta answers) show as an em dash, never a guess. On narrow screens it
 // also carries the buttons that open the thread and trace drawers.
 import { useTheme } from "../../composables/useTheme";
@@ -33,21 +34,24 @@ const pick = (t: "light" | "night") => {
       <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
         <path d="M2 4.5h12M2 8h12M2 11.5h8" fill="none" stroke="currentColor" stroke-width="1.25" />
       </svg>
-      Threads
+      <span class="top-bar__drawer-text">Threads</span>
     </button>
 
     <span class="top-bar__name">Analyst</span>
-    <span class="top-bar__meta">
-      <span data-testid="dataset">{{ dataset ?? "dataset —" }}</span>
-      <span class="top-bar__sep" aria-hidden="true">·</span>
-      <span>data through <span data-testid="cutoff">{{ cutoff ?? "—" }}</span></span>
-    </span>
+    <!-- The run context: pickers once /meta answers (Task 7), else the plain values. -->
+    <slot name="context">
+      <span class="top-bar__meta">
+        <span data-testid="dataset">{{ dataset ?? "dataset —" }}</span>
+        <span class="top-bar__sep" aria-hidden="true">·</span>
+        <span>data through <span data-testid="cutoff">{{ cutoff ?? "—" }}</span></span>
+      </span>
 
-    <span class="top-bar__space" />
+      <span class="top-bar__space" />
 
-    <span class="top-bar__meta top-bar__model">
-      <span v-if="model" class="visually-hidden">Model </span><span data-testid="model">{{ model ?? "model —" }}</span>
-    </span>
+      <span class="top-bar__meta top-bar__model">
+        <span v-if="model" class="visually-hidden">Model </span><span data-testid="model">{{ model ?? "model —" }}</span>
+      </span>
+    </slot>
 
     <div class="top-bar__theme" role="group" aria-label="Theme">
       <button type="button" :aria-pressed="theme === 'light'" @click="pick('light')">Light</button>
@@ -62,7 +66,7 @@ const pick = (t: "light" | "night") => {
       :aria-expanded="traceOpen"
       @click="emit('toggle-trace')"
     >
-      Trace
+      <span class="top-bar__drawer-text">Trace</span>
       <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
         <path d="M2 3v10M2 4.5h3M2 8h7M2 11.5h11" fill="none" stroke="currentColor" stroke-width="1.25" />
       </svg>
@@ -121,6 +125,14 @@ const pick = (t: "light" | "night") => {
 .top-bar__drawer[aria-expanded="true"] { background: var(--wood); }
 
 
+/* Tablet: the drawer buttons keep their names for assistive tech, icons only on screen. */
+@media (max-width: 860px) {
+  .top-bar { gap: 14px; padding: 0 14px; }
+  .top-bar__drawer-text {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden;
+    clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; border: 0;
+  }
+}
 @media (max-width: 720px) {
   .top-bar { gap: 12px; padding: 0 12px; }
   .top-bar__model { display: none; }

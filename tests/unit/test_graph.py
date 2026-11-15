@@ -1115,3 +1115,11 @@ def test_compaction_default_model_comes_from_get_model(monkeypatch):
     )
     assert is_compaction_summary(out["messages"][0])
     assert specs  # resolved through get_model, not an injected model
+
+
+def test_custom_stream_reaches_protocol_v2_clients():
+    """v2 event-streaming runs drive a transformer mux whose built-ins omit "custom";
+    without CustomTransformer the trace and progress chunks never reach the dashboard."""
+    from langgraph.stream import CustomTransformer
+
+    assert CustomTransformer in build_graph().stream_transformers
