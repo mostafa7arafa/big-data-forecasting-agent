@@ -1,0 +1,228 @@
+// @vitest-environment happy-dom
+// TracePanel (Plan W2 Task 8): the run trace beside the chat. Live, it folds the run's
+// custom stream (trace step_started / step_finished) with the elapsed time ticking;
+// when the run ends, or for an earlier turn, it shows that turn's saved RunTrace.
+// Every unknown is "—" or "cost n/a", never 0. Ruling R-W3: model steps are ink and
+// every tool step (forecast included) is water; red is reserved for predicted marks.
+import { mount } from "@vue/test-utils";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import TracePanel from "../../app/components/shell/TracePanel.vue";
+import type { RunTrace, StepTrace, TraceEvent } from "../../app/lib/trace";
+
+const T0 = Date.parse("2026-11-16T10:00:00Z");
+const at = (s: number) => new Date(T0 + s * 1000).toISOString();
+
+const step = (over: Partial<StepTrace>): StepTrace => ({
+  id: "s", kind: "model", name: "gpt", started_at: at(0), ended_at: null, status: "ok",
+  tokens_in: null, tokens_out: null, tokens_cached: null, tokens_reasoning: null, cost_usd: null, reasoning: null,
+  ...over,
+});
+const started = (s: StepTrace): TraceEvent => ({ type: "trace", event: "step_started", step: s });
+const finished = (s: StepTrace): TraceEvent => ({ type: "trace", event: "step_finished", step: s });
+
+const model1 = step({
+  id: "m1", name: "gpt", started_at: at(0), ended_at: at(2),
+  tokens_in: 18_000, tokens_out: 400, tokens_cached: 12_000, cost_usd: 0.021, reasoning: "Monthly question, so a monthly model.",
+});
+const fc = step({ id: "t1", kind: "tool", name: "forecast", started_at: at(2), ended_at: at(8) });
+const qm = step({ id: "t2", kind: "tool", name: "query_metrics", started_at: at(8), ended_at: at(9) });
+const model2 = step({
+  id: "m2", name: "gpt", started_at: at(9), ended_at: at(10),
+  tokens_in: 24_000, tokens_out: 800, tokens_cached: 0, cost_usd: 0.01, reasoning: null,
+});
+
+const saved = (over: Partial<RunTrace> = {}): RunTrace => ({
+  run_id: "r1", model: "openai:m", started_at: at(0), ended_at: at(14.2), ttft_s: 1.9, total_s: 14.2,
+  steps: [model1, fc], tokens_in: 18_412, tokens_out: 1_204, tokens_cached: 12_288, cost_usd: 0.031,
+  context_tokens: 24_000, context_window: 1_050_000, compaction_trigger: 60_000, events: [],
+  verification: null, interrupted: false,
+  ...over,
+});
+
+function mountPanel(props: Record<string, unknown>) {
+  return mount(TracePanel, {
+    props: { events: [], running: false, trace: null, contextWindow: 1_050_000, compactionTrigger: 60_000, ...props },
+  });
+}
+const counter = (w: ReturnType<typeof mountPanel>, k: string) => w.find(`[data-counter="${k}"]`).text();
+const widthOf = (el: { attributes: (n: string) => string | undefined }) =>
+  Number(/width:\s*([\d.]+)%/.exec(el.attributes("style") ?? "")?.[1] ?? NaN);
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(T0 + 10_000);
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe("TracePanel, live", () => {
+  it("counts tokens in, out and cached, cost and first token from the finished model steps", () => {
+    const w = mountPanel({ running: true, events: [started(model1), finished(model1), started(fc), finished(fc), finished(qm), finished(model2)] });
+    expect(counter(w, "tokens_in")).toBe("42,000");
+    expect(counter(w, "tokens_cached")).toBe("12,000");
+    expect(counter(w, "tokens_out")).toBe("1,200");
+    expect(counter(w, "cost")).toBe("$0.031");
+    expect(counter(w, "ttft")).toBe("2.0 s");
+  });
+
+  it("the elapsed time ticks while the run goes", async () => {
+    const w = mountPanel({ running: true, events: [started(step({ id: "m1", started_at: at(0) }))] });
+    expect(counter(w, "total")).toBe("10.0 s");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(counter(w, "total")).toBe("12.0 s");
+  });
+
+  it("before any model step finishes, tokens and cost are unknown, never 0", () => {
+    const w = mountPanel({ running: true, events: [started(step({ id: "m1" }))] });
+    expect(counter(w, "tokens_in")).toBe("—");
+    expect(counter(w, "tokens_out")).toBe("—");
+    expect(counter(w, "cost")).toBe("cost n/a");
+    expect(counter(w, "ttft")).toBe("—");
+  });
+
+  it("the profile has one bar per step, widths proportional to duration, durations right-aligned", () => {
+    const w = mountPanel({ running: true, events: [finished(model1), finished(fc), finished(qm)] });
+    const rows = w.findAll("[data-step]");
+    expect(rows.map((r) => r.find(".profile__name").text())).toEqual(["gpt", "forecast", "query_metrics"]);
+    const widths = rows.map((r) => widthOf(r.find(".profile__bar")));
+    expect(widths[1]! / widths[0]!).toBeCloseTo(3, 5); // 6 s vs 2 s
+    expect(widths[2]! / widths[0]!).toBeCloseTo(0.5, 5); // 1 s vs 2 s
+    expect(rows.map((r) => r.find(".profile__dur").text())).toEqual(["2.0 s", "6.0 s", "1.0 s"]);
+    expect(rows[0]!.find(".profile__dur").classes()).toContain("profile__dur");
+  });
+
+  it("model steps are ink and every tool step, the forecast included, is water (R-W3)", () => {
+    const w = mountPanel({ running: true, events: [finished(model1), finished(fc), finished(qm)] });
+    const colours = w.findAll("[data-step]").map((r) => r.find(".profile__bar").attributes("data-colour"));
+    expect(colours).toEqual(["ink", "water", "water"]);
+    expect(w.html()).not.toContain("--red");
+  });
+
+  it("a step still running grows with the clock", async () => {
+    const w = mountPanel({ running: true, events: [finished(model1), started(step({ id: "t9", kind: "tool", name: "run_sql", started_at: at(8) }))] });
+    const row = () => w.find('[data-step="t9"]');
+    expect(row().attributes("data-running")).toBeDefined();
+    expect(row().find(".profile__dur").text()).toBe("2.0 s");
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(row().find(".profile__dur").text()).toBe("3.0 s");
+  });
+});
+
+describe("TracePanel, saved", () => {
+  it("when the run ends, the panel shows the saved RunTrace instead of the live fold", async () => {
+    const w = mountPanel({ running: true, events: [finished(model1)] });
+    expect(counter(w, "tokens_in")).toBe("18,000");
+    await w.setProps({ running: false, trace: saved() });
+    expect(counter(w, "tokens_in")).toBe("18,412");
+    expect(counter(w, "tokens_cached")).toBe("12,288");
+    expect(counter(w, "tokens_out")).toBe("1,204");
+    expect(counter(w, "cost")).toBe("$0.031");
+    expect(counter(w, "ttft")).toBe("1.9 s");
+    expect(counter(w, "total")).toBe("14.2 s");
+    expect(w.findAll("[data-step]")).toHaveLength(2);
+  });
+
+  it("selecting an earlier turn shows that turn's trace", async () => {
+    const w = mountPanel({ trace: saved() });
+    await w.setProps({ trace: saved({ run_id: "r0", tokens_in: 900, steps: [qm], total_s: 3 }) });
+    expect(counter(w, "tokens_in")).toBe("900");
+    expect(counter(w, "total")).toBe("3.0 s");
+    expect(w.findAll("[data-step]").map((r) => r.attributes("data-step"))).toEqual(["t2"]);
+  });
+
+  it("a saved trace with unknown cost shows cost n/a", () => {
+    const w = mountPanel({ trace: saved({ cost_usd: null, tokens_in: null }) });
+    expect(counter(w, "cost")).toBe("cost n/a");
+    expect(counter(w, "tokens_in")).toBe("—");
+  });
+
+  it("with no run at all every counter is a dash", () => {
+    const w = mountPanel({});
+    for (const k of ["tokens_in", "tokens_cached", "tokens_out", "ttft", "total"]) expect(counter(w, k)).toBe("—");
+    expect(counter(w, "cost")).toBe("cost n/a");
+    expect(w.text()).toContain("No steps yet.");
+  });
+});
+
+describe("TracePanel, context budget", () => {
+  it("shows 24k of 1,050k with a fill and a marker at the compaction trigger", () => {
+    const w = mountPanel({ trace: saved() });
+    const budget = w.find("[data-part=budget]");
+    expect(w.find("[data-part=budget-head]").text()).toContain("24k of 1,050k");
+    const meter = budget.find("[role=meter]");
+    expect(meter.attributes("aria-valuenow")).toBe("24000");
+    expect(meter.attributes("aria-valuemin")).toBe("0");
+    expect(meter.attributes("aria-valuemax")).toBe("1050000");
+    expect(widthOf(budget.find(".budget__fill"))).toBeCloseTo((24_000 / 1_050_000) * 100, 3);
+    const marker = budget.find(".budget__marker");
+    expect(Number(/left:\s*([\d.]+)%/.exec(marker.attributes("style") ?? "")?.[1])).toBeCloseTo((60_000 / 1_050_000) * 100, 3);
+    expect(budget.text()).toContain("1,026k remaining");
+    expect(budget.text()).toContain("compaction at 60k");
+  });
+
+  it("the saved trace's compaction trigger wins over the prop", () => {
+    const w = mountPanel({ trace: saved({ compaction_trigger: 120_000 }), compactionTrigger: 60_000 });
+    expect(w.find("[data-part=budget]").text()).toContain("compaction at 120k");
+  });
+
+  it("a null window shows 'context window unknown', no fill and no meter role", () => {
+    const w = mountPanel({ trace: saved({ context_window: null }), contextWindow: null });
+    const budget = w.find("[data-part=budget]");
+    expect(budget.text()).toContain("context window unknown");
+    expect(budget.find(".budget__fill").exists()).toBe(false);
+    expect(budget.find("[role=meter]").exists()).toBe(false);
+  });
+
+  it("the window comes from /meta: a saved trace's own window does not fill a bar /meta cannot", () => {
+    const w = mountPanel({ trace: saved({ context_window: 1_050_000 }), contextWindow: null });
+    const budget = w.find("[data-part=budget]");
+    expect(budget.text()).toContain("context window unknown");
+    expect(budget.find(".budget__fill").exists()).toBe(false);
+  });
+
+  it("live, the fill is the last finished model step's input tokens", () => {
+    const w = mountPanel({ running: true, events: [finished(model1), finished(model2)] });
+    expect(w.find("[data-part=budget-head]").text()).toContain("24k of 1,050k");
+  });
+});
+
+describe("TracePanel, reasoning", () => {
+  it("shows each model step's reasoning", () => {
+    const w = mountPanel({ trace: saved() });
+    expect(w.find("[data-part=reasoning]").text()).toContain("Monthly question, so a monthly model.");
+  });
+
+  it("says 'not provided by this model' when no model step carries one", () => {
+    const w = mountPanel({ trace: saved({ steps: [{ ...model1, reasoning: null }, fc] }) });
+    expect(w.find("[data-part=reasoning]").text()).toContain("not provided by this model");
+  });
+});
+
+describe("TracePanel, events as survey ticks", () => {
+  it("compaction, background start, interruption and a background result are ticks in the profile", () => {
+    const start = step({ id: "t5", kind: "tool", name: "start_async_task", started_at: at(3), ended_at: at(4) });
+    const w = mountPanel({
+      trace: saved({
+        steps: [model1, start],
+        events: [{ type: "compaction" }, { type: "background_started", task_id: "task-1" }],
+        interrupted: true,
+      }),
+      taskResult: true,
+    });
+    const ticks = w.findAll("[data-event]");
+    expect(ticks.map((t) => t.attributes("data-event"))).toEqual([
+      "background_finished", "compaction", "background_started", "interrupted",
+    ]);
+    // The background tick sits right after the step that started the task.
+    const items = w.findAll(".profile > *").map((e) => e.attributes("data-step") ?? e.attributes("data-event"));
+    expect(items.indexOf("background_started")).toBe(items.indexOf("t5") + 1);
+    expect(w.find('[data-event="interrupted"]').text()).toMatch(/interrupted/);
+  });
+
+  it("an interrupted run with no saved trace keeps its last live fold, marked interrupted", () => {
+    const w = mountPanel({ running: false, interrupted: true, events: [finished(model1), started(fc)] });
+    expect(counter(w, "tokens_in")).toBe("18,000");
+    expect(w.find('[data-event="interrupted"]').exists()).toBe(true);
+  });
+});

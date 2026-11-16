@@ -2,19 +2,22 @@
 // The analyst workspace (Plan W2 Task 7): /meta drives the top bar's pickers, the rail
 // lists the dashboard's threads, the chat streams the current run and renders each
 // answer. The active thread id lives in the URL (?thread=), so a reload re-attaches to
-// a run still in flight. Later tasks fill the trace (Task 8) and the swarm (Task 9).
-import { computed, ref, watch } from "vue";
+// a run still in flight. Task 8: the trace panel follows the live run, or the turn
+// chosen in the chat; the rail's tray tracks the thread's background tasks. The swarm
+// comes in Task 9.
+import { computed, nextTick, ref, shallowRef, watch } from "vue";
 import { Client } from "@langchain/langgraph-sdk";
 import ThreadRail from "../components/shell/ThreadRail.vue";
 import TracePanel from "../components/shell/TracePanel.vue";
 import Workspace from "../components/shell/Workspace.vue";
 import ContextPickers from "../components/shell/ContextPickers.vue";
-import PanelHeading from "../components/survey/PanelHeading.vue";
+import BackgroundTray from "../components/tray/BackgroundTray.vue";
 import ChatColumn from "../components/chat/ChatColumn.vue";
 import Composer from "../components/chat/Composer.vue";
 import { useMeta } from "../composables/useMeta";
 import { useThreads } from "../composables/useThreads";
 import { useAgent, type SubmitMode } from "../composables/useAgent";
+import { useBackgroundTasks } from "../composables/useBackgroundTasks";
 import { segmentOf } from "../lib/api";
 import { textOf } from "../lib/turns";
 
@@ -89,7 +92,66 @@ const contextNote = computed(() => {
   return `A new thread will run on ${c.dataset}, ${c.cutoff ? `data through ${c.cutoff}` : "the latest data"}, with ${modelLabel(c.model)}. These stay fixed for the thread.`;
 });
 
+// --- the trace panel: the live run, or the turn chosen in the chat ---
+/** The turn whose trace is shown; null follows the latest. */
+const selected = ref<number | null>(null);
+watch(threadId, () => (selected.value = null));
+const turns = computed(() => agent.turns.value);
+const shownIndex = computed(() => {
+  const n = turns.value.length;
+  const i = selected.value;
+  return i !== null && i >= 0 && i < n ? i : n - 1;
+});
+const shown = computed(() => turns.value[shownIndex.value] ?? null);
+const shownIsLast = computed(() => shownIndex.value === turns.value.length - 1);
+const traceRunning = computed(
+  () => agent.isLoading.value && shownIsLast.value && !!shown.value && shown.value.answer === null && !shown.value.interrupted,
+);
+// Each streamed run's custom events, kept per turn in page memory: a run that is
+// steered or stopped saves a trace without its run id (and often without steps), so
+// its turn keeps showing what streamed. Gone on reload or thread change.
+const runEvents = shallowRef(new Map<number, unknown[]>());
+watch(threadId, () => (runEvents.value = new Map()));
+watch(
+  () => agent.customEvents.value,
+  (evs) => {
+    const last = turns.value.length - 1;
+    if (!evs.length || last < 0 || !agent.isLoading.value) return;
+    const next = new Map(runEvents.value);
+    next.set(last, evs);
+    runEvents.value = next;
+  },
+);
+const shownEvents = computed(() =>
+  traceRunning.value ? agent.customEvents.value : (runEvents.value.get(shownIndex.value) ?? []),
+);
+const contextWindow = computed(() => models.value.find((m) => m.spec === ctx.value?.model)?.context_window ?? null);
+const compactionTrigger = computed(() => {
+  const saved = agent.values.value?.trace;
+  const last = Array.isArray(saved) ? saved.at(-1) : undefined;
+  return typeof last?.compaction_trigger === "number" ? last.compaction_trigger : null;
+});
+
+function selectTurn(i: number) {
+  selected.value = i === turns.value.length - 1 ? null : i;
+}
+
+// --- background tasks: from the thread's state, polled while they run ---
+const bg = useBackgroundTasks(() => agent.values.value, {
+  client,
+  turns: () => agent.turns.value,
+  refresh: () => {
+    if (!agent.busy.value) agent.refresh();
+  },
+});
+async function openTaskTurn(i: number) {
+  selectTurn(i);
+  await nextTick();
+  document.getElementById(`turn-${i}`)?.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+}
+
 function onSubmit(text: string, mode: SubmitMode) {
+  selected.value = null;
   void agent.submit(text, mode);
 }
 function onNew() {
@@ -121,10 +183,7 @@ function onNew() {
     </template>
 
     <template #rail-foot>
-      <section class="tray" aria-labelledby="tray-heading">
-        <PanelHeading id="tray-heading" :level="3">Background</PanelHeading>
-        <p class="tray__quiet">No tasks running.</p>
-      </section>
+      <BackgroundTray :running="bg.running.value" :recent="bg.recent.value" @select="openTaskTurn" />
     </template>
 
     <template #main>
@@ -140,6 +199,9 @@ function onNew() {
         :thread-id="threadId"
         :api-url="apiUrl"
         :context-note="contextNote"
+        :revealable="!!ctx?.cutoff"
+        :selected="selected"
+        @select="selectTurn"
       />
     </template>
 
@@ -153,12 +215,15 @@ function onNew() {
     </template>
 
     <template #trace>
-      <TracePanel />
+      <TracePanel
+        :events="shownEvents"
+        :running="traceRunning"
+        :trace="shown?.trace ?? null"
+        :context-window="contextWindow"
+        :compaction-trigger="compactionTrigger"
+        :interrupted="!!shown?.interrupted"
+        :task-result="!!shown?.taskId"
+      />
     </template>
   </Workspace>
 </template>
-
-<style scoped>
-.tray { display: flex; flex-direction: column; gap: 6px; padding-top: 12px; border-top: var(--hair) solid var(--rule); }
-.tray__quiet { color: var(--ink-2); font-size: 12.5px; }
-</style>

@@ -3,8 +3,10 @@
 // the shared data.y_range so heights compare across panels. Inner line, area and
 // forecast_fan reuse their renderers in compact form; inner bars are drawn here as
 // SVG (the full bar renderer is SVG too). One legend sits under the grid.
+// With `reveal` (Task 8), each fan facet draws its own series' actuals, matched by
+// series_id, as ink points.
 import { computed } from "vue";
-import type { BarData, FanData, LineData } from "../../../lib/payload";
+import type { BarData, FanData, LineData, RevealPayload } from "../../../lib/payload";
 import { formatCompact } from "../../../lib/format";
 import Line from "./Line.vue";
 import Area from "./Area.vue";
@@ -15,7 +17,11 @@ type Facet = { name: string; data: LineData | BarData | FanData };
 const props = defineProps<{
   data: { inner_kind: "line" | "area" | "bar" | "forecast_fan"; facets: Facet[]; y_range: [number, number] };
   stacked?: boolean;
+  reveal?: RevealPayload | null;
 }>();
+
+const revealFor = (f: Facet) =>
+  props.reveal?.series.find((s) => s.series_id === (f.data as Partial<FanData>).series_id) ?? null;
 const emit = defineEmits<{ drawn: [] }>();
 
 const yRange = computed<[number, number]>(() => {
@@ -89,6 +95,7 @@ function bars(d: BarData) {
           :data="f.data as FanData"
           :y-range="yRange"
           :height="140"
+          :reveal="revealFor(f)"
           compact
           @drawn="facetDrawn"
         />
@@ -107,6 +114,7 @@ function bars(d: BarData) {
         <LegendKey form="thick" color="var(--red)" label="forecast" />
         <LegendKey form="dashed" color="var(--water)" label="last year" />
         <LegendKey form="contour" color="var(--contour)" label="contours: 80 / 95% range" />
+        <LegendKey v-if="reveal" form="points" color="var(--ink)" label="actual (revealed)" />
       </template>
       <template v-else-if="seriesNames.length > 1">
         <LegendKey v-for="(n, i) in seriesNames" :key="n" :label="n" :color="catColor(i, seriesNames.length)" />

@@ -202,6 +202,120 @@ describe("useAgent", () => {
     expect(h.stream.stop).toHaveBeenCalled();
     expect(h.stream.client.runs.cancel).toHaveBeenCalledWith("t1", "r-live");
   });
+
+  it("stop marks the running turn interrupted at once, before the cancel lands (Task 8)", async () => {
+    const { agent } = setup();
+    await flushPromises();
+    h.stream.isLoading.value = true;
+    await agent.submit("Trips?", "new");
+    await nextTick();
+    expect(agent.turns.value.at(-1)!.interrupted).toBe(false);
+    let release!: () => void;
+    h.stream.stop.mockImplementationOnce(() => new Promise<void>((r) => (release = r)));
+    const stopping = agent.stop();
+    await nextTick();
+    // The stream still reports loading; the turn already reads interrupted.
+    expect(agent.isLoading.value).toBe(true);
+    expect(agent.turns.value.at(-1)!.interrupted).toBe(true);
+    release();
+    await stopping;
+  });
+
+  it("steer marks the running turn interrupted at once; the new question streams", async () => {
+    const { agent } = setup();
+    await flushPromises();
+    h.stream.isLoading.value = true;
+    await agent.submit("Trips?", "new");
+    await agent.submit("By region instead", "steer");
+    await nextTick();
+    const turns = agent.turns.value;
+    expect(turns.map((t) => t.question)).toEqual(["Trips?", "By region instead"]);
+    expect(turns[0]!.interrupted).toBe(true);
+    expect(turns[1]!.interrupted).toBe(false);
+  });
+
+  it("a steered question stays in progress while the cancelled run hands over to its run", async () => {
+    vi.useFakeTimers();
+    try {
+      const { agent } = setup();
+      await flushPromises();
+      h.stream.isLoading.value = true;
+      await agent.submit("Trips?", "new");
+      await agent.submit("By region instead", "steer");
+      // The server cancels the first run; the stream is idle until the new run attaches,
+      // which the server already lists as pending.
+      h.stream.client.runs.list.mockResolvedValueOnce([{ run_id: "r-new", status: "pending" }]);
+      h.stream.isLoading.value = false;
+      await flushPromises();
+      expect(agent.turns.value.at(-1)!.interrupted).toBe(false);
+      h.stream.isLoading.value = true;
+      await nextTick();
+      h.stream.isLoading.value = false;
+      await flushPromises();
+      // Its run came and went with no answer in the state: now it is interrupted.
+      expect(agent.turns.value.at(-1)!.interrupted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a steer whose run streams without a gap stops waiting when its run ends (no 30 s hold)", async () => {
+    const { agent } = setup();
+    await flushPromises();
+    h.stream.isLoading.value = true;
+    await nextTick();
+    await agent.submit("Trips?", "new");
+    await agent.submit("By region instead", "steer");
+    // The stream never dropped: the steered run ran and ended without an answer.
+    h.stream.client.runs.list.mockResolvedValue([{ run_id: "r-new", status: "interrupted" }]);
+    h.stream.client.threads.getState.mockResolvedValue({
+      values: { messages: [{ type: "human", content: "Trips?", id: "1" }, { type: "human", content: "By region instead", id: "2" }], trace: [] },
+    });
+    h.stream.isLoading.value = false;
+    await flushPromises();
+    expect(agent.busy.value).toBe(false);
+    expect(agent.turns.value.at(-1)!.interrupted).toBe(true);
+  });
+
+  it("the answer landing ends the wait", async () => {
+    const { agent } = setup();
+    await flushPromises();
+    h.stream.isLoading.value = true;
+    await nextTick();
+    await agent.submit("By region instead", "steer");
+    h.stream.client.threads.getState.mockResolvedValue({
+      values: { messages: [{ type: "human", content: "By region instead", id: "2" }, { type: "ai", content: "Done.", id: "a" }], trace: [] },
+    });
+    // A server listing that still shows a run would keep the wait; the answer ends it.
+    h.stream.client.runs.list.mockResolvedValue([{ run_id: "r-x", status: "running" }]);
+    h.stream.isLoading.value = false;
+    await flushPromises();
+    expect(agent.busy.value).toBe(false);
+  });
+
+  it("a sent question whose run never starts stops reading as in progress after the cap", async () => {
+    vi.useFakeTimers();
+    try {
+      const { agent } = setup();
+      await vi.advanceTimersByTimeAsync(0);
+      await agent.submit("Trips?", "new");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(agent.turns.value.at(-1)!.interrupted).toBe(false);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(agent.turns.value.at(-1)!.interrupted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("exposes the thread's state and re-reads it on refresh", async () => {
+    const { agent } = setup();
+    await flushPromises();
+    h.stream.client.threads.getState.mockResolvedValueOnce({ values: { messages: [], trace: [], async_tasks: { a: { task_id: "a" } } } });
+    agent.refresh();
+    await flushPromises();
+    expect(agent.values.value?.async_tasks).toEqual({ a: { task_id: "a" } });
+  });
 });
 
 describe("useAgent errors", () => {

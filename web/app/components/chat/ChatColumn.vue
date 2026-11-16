@@ -24,7 +24,12 @@ const props = defineProps<{
   apiUrl: string;
   /** Shown on the start screen: what a new thread will run against. */
   contextNote?: string | null;
+  /** The thread has a past cutoff: finished forecasts offer "Reveal what happened". */
+  revealable?: boolean;
+  /** The turn whose trace the panel shows; null follows the latest. */
+  selected?: number | null;
 }>();
+const emit = defineEmits<{ select: [index: number] }>();
 
 const mark = (label: Verification["label"], reason: string): Verification => ({
   label, reason, off_model_tools: [], problems: [],
@@ -39,7 +44,8 @@ const empty = computed(() => props.turns.length === 0 && !props.threadLoading &&
 const lastIndex = computed(() => props.turns.length - 1);
 const streamingIndex = computed(() => {
   const last = props.turns.at(-1);
-  return props.busy && last && last.answer === null ? lastIndex.value : -1;
+  // A turn already marked interrupted (stop or steer pressed) no longer streams.
+  return props.busy && last && last.answer === null && !last.interrupted ? lastIndex.value : -1;
 });
 
 // Text that streamed before a run stopped stays with the turn it belonged to.
@@ -132,7 +138,13 @@ watch(
     <p v-else-if="threadLoading && turns.length === 0" class="chat__quiet" role="status">Loading the thread…</p>
 
     <template v-for="(t, i) in turns" :key="i">
-      <QuestionBubble :text="t.question" />
+      <QuestionBubble v-if="!t.taskId" :id="`turn-${i}`" :text="t.question" />
+      <p v-else :id="`turn-${i}`" class="chat__task">
+        <svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true">
+          <path d="M5 1.5 9 8.5H1Z" fill="none" stroke="currentColor" stroke-width="1.25" />
+        </svg>
+        A background task finished; its result follows.
+      </p>
       <AnswerCard
         :turn="t"
         :dataset="dataset ?? ''"
@@ -142,6 +154,9 @@ watch(
         :streaming="i === streamingIndex"
         :live="i === streamingIndex ? live : null"
         :partial="partials.get(i) ?? null"
+        :revealable="revealable"
+        :selected="selected === i || (selected == null && i === lastIndex)"
+        @select="emit('select', i)"
       />
     </template>
 
@@ -157,6 +172,16 @@ watch(
 <style scoped>
 .chat { display: flex; flex-direction: column; gap: 14px; padding-bottom: 8px; }
 .chat__quiet { color: var(--ink-2); font-size: 13px; }
+.chat__task {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-top: 6px;
+  border-top: var(--hair) solid var(--contour);
+  color: var(--contour);
+  font-size: 12.5px;
+  scroll-margin-top: 16px;
+}
 .chat__error {
   max-width: 68ch;
   padding: 8px 0 8px 12px;

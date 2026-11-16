@@ -5,10 +5,12 @@
 // year dashed in water; the seasonal-naive baseline dotted, off until the legend
 // turns it on; replay actual as ink points and replay forecast in faded red; the
 // origin as a dotted rule with its date and a benchmark triangle on the x axis.
+// With `reveal` (Task 8), the actuals after the cutoff as ink points over the fan.
 // The backtest scorecard is not drawn here: the answer card shows it (Ruling R-W2).
 import { computed, ref, watch } from "vue";
 import type uPlot from "uplot";
 import type { FanData, Num } from "../../../lib/payload";
+import type { RevealSeries } from "../../../lib/reveal";
 import { fanLayers, type ContourLayer, type FanLayer, type LineLayer, type RuleLayer } from "../../../lib/fan";
 import { dateLabel } from "../../../lib/chartTime";
 import { formatCompact } from "../../../lib/format";
@@ -17,14 +19,14 @@ import ChartTooltip from "../ChartTooltip.vue";
 import LegendKey from "../LegendKey.vue";
 
 const props = withDefaults(
-  defineProps<{ data: FanData; height?: number; yRange?: [number, number] | null; compact?: boolean }>(),
-  { height: 220, yRange: null, compact: false },
+  defineProps<{ data: FanData; height?: number; yRange?: [number, number] | null; compact?: boolean; reveal?: RevealSeries | null }>(),
+  { height: 220, yRange: null, compact: false, reveal: null },
 );
 const emit = defineEmits<{ drawn: [] }>();
 const host = ref<HTMLElement | null>(null);
 const showBaseline = ref(false);
 
-const layers = computed(() => fanLayers(props.data, { baseline: showBaseline.value }));
+const layers = computed(() => fanLayers(props.data, { baseline: showBaseline.value, reveal: props.reveal }));
 const has = (id: string) => layers.value.some((l) => l.id === id);
 
 const pick = <T extends FanLayer>(ls: FanLayer[], id: string) => ls.find((l) => l.id === id) as T | undefined;
@@ -71,9 +73,21 @@ function overlay(u: uPlot, tok: Tokens, ls: FanLayer[], xs: number[]): void {
     }
   }
 
+  // Revealed actuals (drawn last, below): their pixel positions, so a chip never hides one.
+  const revealed = pick<LineLayer>(ls, "revealed");
+  const dotR = (props.compact ? 2.5 : 3.5) * dpr;
+  const dots: [number, number][] = [];
+  revealed?.x.forEach((at, i) => {
+    const v = revealed.y[i];
+    if (v == null) return;
+    const px = u.valToPos(at, "x", true);
+    const py = u.valToPos(v, "y", true);
+    if (Number.isFinite(px) && Number.isFinite(py)) dots.push([px, py]);
+  });
+
   // Index labels on the upper contour of each range, set on a chip like a map's
   // index contour: paper outside the band, woodland inside it.
-  if (u.bbox.height / dpr >= 90) {
+  chips: if (u.bbox.height / dpr >= 90) {
     const c80 = pick<ContourLayer>(ls, "contour_80");
     const c95 = pick<ContourLayer>(ls, "contour_95");
     const n = c80?.x.length ?? 0;
@@ -93,10 +107,7 @@ function overlay(u: uPlot, tok: Tokens, ls: FanLayer[], xs: number[]): void {
         // A small panel's fan can be thinner than the chips; there the chips would hide
         // the very range they name, so the legend's contour key names it instead.
         const room = y95 != null && lo95 != null ? lo95 - y95 : 0;
-        if (props.compact && room < 2.5 * chipH) {
-          ctx.restore();
-          return;
-        }
+        if (props.compact && room < 2.5 * chipH) break chips;
         if (y80 != null) y80 = Math.min(Math.max(y80, top + chipH / 2), bottom - chipH / 2);
         if (y95 != null) {
           y95 = Math.min(Math.max(y95, top + chipH / 2), bottom - chipH / 2);
@@ -109,6 +120,9 @@ function overlay(u: uPlot, tok: Tokens, ls: FanLayer[], xs: number[]): void {
         for (const [c, y] of [[c95, y95], [c80, y80]] as const) {
           if (y == null) continue;
           const w = ctx.measureText(c.label).width + 6 * dpr;
+          const pad = dotR + 2 * dpr;
+          // A revealed actual under the chip wins: the legend still names the range.
+          if (dots.some(([px, py]) => Math.abs(px - x) < w / 2 + pad && Math.abs(py - y) < chipH / 2 + pad)) continue;
           ctx.fillStyle = tok[c.chip]!;
           ctx.fillRect(Math.round(x - w / 2), Math.round(y - chipH / 2), Math.round(w), chipH);
           ctx.fillStyle = tok[c.stroke]!;
@@ -116,6 +130,18 @@ function overlay(u: uPlot, tok: Tokens, ls: FanLayer[], xs: number[]): void {
         }
       }
     }
+  }
+
+  // Revealed actuals sit on top of everything, chips included: ink dots ringed in paper.
+  for (const [px, py] of dots) {
+    ctx.beginPath();
+    ctx.arc(px, py, dotR + 1.5 * dpr, 0, Math.PI * 2);
+    ctx.fillStyle = tok["--paper"]!;
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(px, py, dotR, 0, Math.PI * 2);
+    ctx.fillStyle = tok[revealed!.stroke]!;
+    ctx.fill();
   }
   ctx.restore();
 }
@@ -141,6 +167,8 @@ const plot = useUplot(host, (tok) => {
   const lineSeries = (l: LineLayer): uPlot.Series => {
     const stroke = withAlpha(tok[l.stroke]!, l.opacity);
     const w = l.width === "hair" ? hair() : props.compact ? Math.max(1, l.width * 0.8) : l.width;
+    if (l.id === "revealed")
+      return { label: l.legend ?? l.id, show: l.visible, stroke, width: 0, paths: () => null, points: { show: false } };
     if (l.points)
       return {
         label: l.legend ?? l.id, show: l.visible, stroke, width: 0, paths: () => null,
@@ -190,7 +218,7 @@ const plot = useUplot(host, (tok) => {
   };
 });
 
-watch(() => [props.data, props.yRange, props.height, showBaseline.value], () => plot.redraw());
+watch(() => [props.data, props.yRange, props.height, showBaseline.value, props.reveal], () => plot.redraw());
 
 defineExpose(plot);
 </script>
@@ -206,6 +234,7 @@ defineExpose(plot);
       <LegendKey v-if="has('last_year')" form="dashed" color="var(--water)" label="last year" />
       <LegendKey form="contour" color="var(--contour)" label="contours: 80 / 95% range" />
       <LegendKey v-if="has('replay_actual')" form="points" color="var(--ink)" label="replay actual" />
+      <LegendKey v-if="has('revealed')" form="points" color="var(--ink)" label="actual (revealed)" />
       <LegendKey v-if="has('replay_yhat')" form="line" color="color-mix(in srgb, var(--red) 50%, transparent)" label="replay forecast" />
       <button
         v-if="has('baseline')"

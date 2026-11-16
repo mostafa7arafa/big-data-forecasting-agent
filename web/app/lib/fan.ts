@@ -7,6 +7,7 @@
 // token names, resolved against the current theme at draw time.
 import type { ChartPayload, FanData, Num } from "./payload";
 import { toEpoch } from "./chartTime";
+import { revealLayer, type RevealSeries } from "./reveal";
 
 export type Token = "--ink" | "--ink-2" | "--red" | "--water" | "--contour" | "--wood" | "--paper" | "--rule";
 
@@ -50,14 +51,18 @@ export type FanLayer = BandLayer | ContourLayer | LineLayer | RuleLayer;
 
 type FanPayload = Extract<ChartPayload, { kind: "forecast_fan" }>;
 
-export type FanOptions = { baseline?: boolean };
+export type FanOptions = {
+  baseline?: boolean;
+  /** Actuals after the cutoff, drawn as ink points (Task 8); kept in component memory only. */
+  reveal?: RevealSeries | null;
+};
 
 const xs = (iso: string[]) => iso.map(toEpoch);
 
 /**
  * Layers in draw order, bottom to top: woodland band (80), contours 80 and 95,
  * history, forecast, last year, baseline (hidden by default), replay actual and
- * predicted (only with data.replay), origin rule.
+ * predicted (only with data.replay), revealed actuals (only with opts.reveal), origin rule.
  */
 export function fanLayers(source: FanPayload | FanData, opts: FanOptions = {}): FanLayer[] {
   const d: FanData = "kind" in source ? source.data : source;
@@ -111,6 +116,7 @@ export function fanLayers(source: FanPayload | FanData, opts: FanOptions = {}): 
     layers.push(line({ id: "replay_actual", legend: "replay actual", x: rx, y: [...d.replay.actual], stroke: "--ink", width: 1, points: true }));
     layers.push(line({ id: "replay_yhat", legend: "replay forecast", x: rx, y: [...d.replay.yhat], stroke: "--red", width: 1.5, opacity: 0.5 }));
   }
+  if (opts.reveal) layers.push(revealLayer(opts.reveal));
   if (Number.isFinite(originAt))
     layers.push({
       id: "origin", type: "rule", legend: null, visible: true, at: originAt, stroke: "--ink", dash: [2, 3],

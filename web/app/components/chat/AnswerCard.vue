@@ -30,7 +30,12 @@ const props = defineProps<{
   live?: LiveText | null;
   /** Text that had streamed before an interruption. */
   partial?: string | null;
+  /** The thread has a past cutoff (Task 8): a finished answer's forecasts can be revealed. */
+  revealable?: boolean;
+  /** The trace panel shows this turn's trace. */
+  selected?: boolean;
 }>();
+const emit = defineEmits<{ select: [] }>();
 
 const loaded = shallowReactive(new Map<string, ChartPayload>());
 const onLoaded = (id: string, p: ChartPayload) => loaded.set(id, p);
@@ -64,6 +69,18 @@ const interruptedText = computed(() => answer.value?.narrative || props.partial 
       <span v-else-if="mode === 'streaming'" class="answer__label answer__label--working" role="status">
         {{ live?.kind === "commentary" ? live.text : live?.kind === "narrative" ? "writing the answer" : "working" }}
       </span>
+      <button
+        type="button"
+        class="answer__trace"
+        :aria-pressed="!!selected"
+        :title="selected ? 'The trace panel shows this run' : 'Show this run in the trace panel'"
+        @click="emit('select')"
+      >
+        <svg viewBox="0 0 14 10" width="14" height="10" aria-hidden="true">
+          <path d="M1 2h8M1 5h12M1 8h5" fill="none" stroke="currentColor" stroke-width="1.25" />
+        </svg>
+        trace
+      </button>
     </header>
 
     <template v-if="mode === 'streaming'">
@@ -80,7 +97,14 @@ const interruptedText = computed(() => answer.value?.narrative || props.partial 
       <Narrative :narrative="answer.narrative" :claims="answer.claims" />
 
       <figure v-for="id in answer.charts" :key="id" class="answer__figure">
-        <ChartCard :dataset="dataset" :segment="segment" :chart-id="id" :api-url="apiUrl" @loaded="(p) => onLoaded(id, p)" />
+        <ChartCard
+          :dataset="dataset"
+          :segment="segment"
+          :chart-id="id"
+          :api-url="apiUrl"
+          :revealable="!!revealable && mode === 'answered'"
+          @loaded="(p) => onLoaded(id, p)"
+        />
         <Scorecard v-if="fanScorecard(loaded.get(id))" :scorecard="fanScorecard(loaded.get(id))!" />
         <div v-else-if="facetScorecards(loaded.get(id)).length" class="answer__facets">
           <Scorecard v-for="f in facetScorecards(loaded.get(id))" :key="f.name" :scorecard="f.scorecard" :name="f.name" compact />
@@ -97,6 +121,20 @@ const interruptedText = computed(() => answer.value?.narrative || props.partial 
 .answer { display: flex; flex-direction: column; gap: 10px; max-width: 760px; }
 .answer__head { display: flex; align-items: center; gap: 10px; min-height: 26px; }
 .swarm-slot { flex: none; width: 34px; height: 26px; }
+.answer__trace {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  padding: 2px 7px;
+  border: var(--hair) solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+.answer__trace:hover { color: var(--ink); border-color: var(--rule); }
+.answer__trace[aria-pressed="true"] { color: var(--ink); border-color: var(--ink); }
 .answer__label {
   font-size: 12px;
   font-weight: 600;

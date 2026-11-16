@@ -23,8 +23,12 @@ import type { RunTrace } from "../lib/trace";
 import { textOf, turnsFrom, type Message, type Turn } from "../lib/turns";
 import { emptyLive, foldLive, liveText, type LiveState, type LiveText } from "../lib/live";
 import type { RunContext } from "./useThreads";
+import type { AsyncTask } from "./useBackgroundTasks";
 
 export type SubmitMode = "new" | "steer" | "queue";
+
+/** How long a sent question may wait for its run to start before it stops reading as in progress. */
+export const AWAIT_RUN_MS = 30_000;
 export type Strategy = "interrupt" | "enqueue" | undefined;
 
 export function strategyOf(mode: SubmitMode): Strategy {
@@ -62,7 +66,7 @@ export function customPayload(data: unknown): unknown {
 }
 
 type ProtocolEvent = { method?: string; params?: { namespace?: string[]; data?: unknown } };
-type ThreadValues = { messages?: Message[]; trace?: RunTrace[] };
+export type ThreadValues = { messages?: Message[]; trace?: RunTrace[]; async_tasks?: Record<string, AsyncTask> };
 
 const isRoot = (e: ProtocolEvent) => (e.params?.namespace ?? []).length === 0;
 
@@ -160,7 +164,30 @@ export function useAgent(opts: UseAgentOptions) {
   /** A run just ended and the state that holds its answer is being read: until it
    * lands, the last turn is still in progress, not interrupted. */
   const settling = shallowRef(false);
-  const busy = computed(() => isLoading.value || isThreadLoading.value || settling.value);
+  const busy = computed(
+    () => isLoading.value || isThreadLoading.value || settling.value || (awaitingRun.value && failure.value === null),
+  );
+  /** Stop was pressed: the run's turn reads interrupted at once, not when the cancel lands. */
+  const stopped = shallowRef(false);
+  /** A question was sent and its run has not started streaming yet. A steer cancels the
+   * running run first, and the stream attaches to the new one seconds later; meanwhile
+   * the new question is in progress, not interrupted. Capped, so it never spins forever. */
+  const awaitingRun = shallowRef(false);
+  let awaitTimer: ReturnType<typeof setTimeout> | null = null;
+  const setAwaiting = (on: boolean) => {
+    if (awaitTimer) clearTimeout(awaitTimer);
+    awaitTimer = on ? setTimeout(() => (awaitingRun.value = false), AWAIT_RUN_MS) : null;
+    awaitingRun.value = on;
+  };
+  onScopeDispose(() => {
+    if (awaitTimer) clearTimeout(awaitTimer);
+  });
+  watch(isLoading, (now, was) => {
+    if (now && !was) {
+      stopped.value = false;
+      setAwaiting(false);
+    }
+  });
 
   // Turns come from the thread's state as GET /threads/{id}/state returns it, not
   // from stream.values: the v2 protocol's `values` events strip additional_kwargs
@@ -217,7 +244,23 @@ export function useAgent(opts: UseAgentOptions) {
     void pull().finally(() => {
       settling.value = false;
     });
+    // A run ended. If a sent question is still waiting for its run, ask the server
+    // whether any run is still pending or running on the thread: none means the wait
+    // is over (its run came and went without the stream showing a fresh start); one
+    // means a steer's hand-over, so the wait stays.
+    if (awaitingRun.value) void settleAwaiting();
   });
+  async function settleAwaiting() {
+    const id = opts.threadId.value;
+    if (!id) return setAwaiting(false);
+    try {
+      const runs = await stream.client.runs.list(id, { limit: 10 });
+      if (opts.threadId.value !== id || !awaitingRun.value) return;
+      if (!runs.some((r: { status?: string }) => r.status === "pending" || r.status === "running")) setAwaiting(false);
+    } catch {
+      /* the cap still ends the wait */
+    }
+  }
   watch(isThreadLoading, (now, was) => {
     if (was && !now) void pull();
   });
@@ -230,11 +273,25 @@ export function useAgent(opts: UseAgentOptions) {
       runError.value = null;
       localError.value = null;
       staleError.value = stream.error.value;
+      stopped.value = false;
+      setAwaiting(false);
       if (old !== undefined) pending.value = [];
       serverState.value = null;
       void pull();
     },
     { immediate: true },
+  );
+
+  // An answer for the last question ends any wait for its run.
+  watch(
+    () => {
+      const v = serverState.value?.messages;
+      const last = Array.isArray(v) ? v.at(-1) : undefined;
+      return last?.type === "ai" && !(last.tool_calls?.length) && pending.value.length === 0;
+    },
+    (answered) => {
+      if (answered && awaitingRun.value) setAwaiting(false);
+    },
   );
 
   const turns = computed<Turn[]>(() => {
@@ -243,7 +300,7 @@ export function useAgent(opts: UseAgentOptions) {
     const out = turnsFrom(messages, Array.isArray(v.trace) ? v.trace : []);
     // The last question of a run still streaming is not interrupted: it is in progress.
     const last = out.at(-1);
-    if (last && last.answer === null && busy.value) last.interrupted = false;
+    if (last && last.answer === null && busy.value && !stopped.value) last.interrupted = false;
     return out;
   });
 
@@ -257,6 +314,7 @@ export function useAgent(opts: UseAgentOptions) {
     localError.value = null;
     runError.value = null;
     staleError.value = stream.error.value;
+    stopped.value = false;
     let threadId: string;
     try {
       threadId = await opts.ensureThread(question);
@@ -275,7 +333,10 @@ export function useAgent(opts: UseAgentOptions) {
     }
     const multitaskStrategy = strategyOf(mode);
     // A queued question shows in the queue until its run starts; others show at once.
-    if (mode !== "queue") pending.value = [...pending.value, pendingOf(question, serverState.value)];
+    if (mode !== "queue") {
+      pending.value = [...pending.value, pendingOf(question, serverState.value)];
+      if (!isLoading.value || mode === "steer") setAwaiting(true);
+    }
     try {
       await stream.submit(
         { messages: [{ type: "human", content: question }] },
@@ -298,6 +359,8 @@ export function useAgent(opts: UseAgentOptions) {
    * any run still active on the thread is cancelled through the runs API as well. */
   async function stop() {
     const threadId = opts.threadId.value;
+    stopped.value = true;
+    setAwaiting(false);
     await stream.stop().catch(() => undefined);
     if (!threadId) return;
     try {
@@ -315,6 +378,10 @@ export function useAgent(opts: UseAgentOptions) {
     isThreadLoading,
     busy,
     customEvents,
+    /** The thread's state as GET /threads/{id}/state last returned it. */
+    values: computed(() => serverState.value),
+    /** Re-read the thread's state (a run the page did not start, such as a task's result). */
+    refresh: () => void pull(),
     live: liveNow,
     error,
     queue: queue.entries,

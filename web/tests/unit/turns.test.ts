@@ -61,4 +61,90 @@ describe("turnsFrom", () => {
     expect(turns.map((t) => t.question)).toEqual(["q1", "q2"]);
     expect(turns[1]!.answer!.narrative).toBe("A2");
   });
+  it("a background task's notification opens its own result turn, keyed by the task id", () => {
+    const note: Message = {
+      type: "human",
+      id: "n",
+      content: [{ type: "text", text: "<task-notification>…</task-notification>" }],
+      additional_kwargs: { lc_source: "async_subagent", lc_data: { task_id: "task-1", agent_name: "worker", status: "success" } },
+    };
+    const turns = turnsFrom(
+      [
+        human("start it"),
+        ai("Started.", { additional_kwargs: { analyst_answer: answer, analyst_run_id: "r1" } }),
+        note,
+        { type: "human", content: "retry", id: "v", additional_kwargs: { source: "verify" } },
+        ai("Done.", { additional_kwargs: { analyst_answer: { ...answer, narrative: "Done." }, analyst_run_id: "r2" } }),
+      ],
+      [],
+    );
+    expect(turns).toHaveLength(2);
+    expect(turns[0]!.taskId).toBeUndefined();
+    expect(turns[1]).toMatchObject({ question: "", taskId: "task-1", runId: "r2" });
+    expect(turns[1]!.answer!.narrative).toBe("Done.");
+  });
+  it("a notification inside a running turn joins that turn instead of splitting it", () => {
+    const note: Message = {
+      type: "human", id: "n", content: "<task-notification>…",
+      additional_kwargs: { lc_source: "async_subagent", lc_data: { task_id: "task-2", agent_name: "worker", status: "success" } },
+    };
+    const turns = turnsFrom(
+      [
+        human("How many trips in May?"),
+        ai("", { tool_calls: [{ name: "query_metrics", args: {}, id: "1" }] }),
+        tool(),
+        note,
+        ai("May had 4.09M.", { additional_kwargs: { analyst_answer: { ...answer, narrative: "May had 4.09M." }, analyst_run_id: "r3" } }),
+      ],
+      [],
+    );
+    expect(turns).toHaveLength(1);
+    expect(turns[0]!.question).toBe("How many trips in May?");
+    expect(turns[0]!.interrupted).toBe(false);
+    expect(turns[0]!.taskId).toBeUndefined();
+    expect(turns[0]!.taskResults).toEqual(["task-2"]);
+  });
+  it("an interrupted question, then a notification run: two turns (its interrupted record tells them apart)", () => {
+    const note: Message = {
+      type: "human", id: "n", content: "<task-notification>…",
+      additional_kwargs: { lc_source: "async_subagent", lc_data: { task_id: "task-3", agent_name: "worker", status: "success" } },
+    };
+    const turns = turnsFrom(
+      [
+        human("Start the backtest"),
+        ai("Started.", { additional_kwargs: { analyst_answer: answer, analyst_run_id: "r1" } }),
+        human("And May?"),
+        ai("", { tool_calls: [{ name: "query_metrics", args: {}, id: "1" }] }),
+        tool(), // repaired: cancelled by the user
+        note,
+        ai("Backtest done.", { additional_kwargs: { analyst_answer: { ...answer, narrative: "Backtest done." }, analyst_run_id: "r4" } }),
+      ],
+      [trace({ run_id: "r1" }), trace({ run_id: null, interrupted: true }), trace({ run_id: "r4" })],
+    );
+    expect(turns.map((t) => t.question)).toEqual(["Start the backtest", "And May?", ""]);
+    expect(turns[1]!.interrupted).toBe(true);
+    expect(turns[1]!.answer).toBeNull();
+    expect(turns[1]!.taskResults).toBeUndefined();
+    expect(turns[2]).toMatchObject({ taskId: "task-3", runId: "r4", interrupted: false });
+  });
+  it("an earlier interruption's record is consumed by its own boundary, so a later mid-turn notification still merges", () => {
+    const note: Message = {
+      type: "human", id: "n", content: "<task-notification>…",
+      additional_kwargs: { lc_source: "async_subagent", lc_data: { task_id: "task-4", agent_name: "worker", status: "success" } },
+    };
+    const turns = turnsFrom(
+      [
+        human("Stopped one"),
+        human("Next"),
+        tool(),
+        note,
+        ai("Answer.", { additional_kwargs: { analyst_answer: answer, analyst_run_id: "r2" } }),
+      ],
+      [trace({ run_id: null, interrupted: true }), trace({ run_id: "r2" })],
+    );
+    expect(turns.map((t) => t.question)).toEqual(["Stopped one", "Next"]);
+    expect(turns[0]!.interrupted).toBe(true);
+    expect(turns[1]!.taskResults).toEqual(["task-4"]);
+    expect(turns[1]!.answer).toEqual(answer);
+  });
 });

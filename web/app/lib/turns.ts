@@ -38,7 +38,24 @@ export type Turn = {
   trace: RunTrace | null;
   interrupted: boolean;
   runId: string | null;
+  /** Set when the turn answers a background task's notification, not a question. */
+  taskId?: string;
+  /** Tasks whose notification arrived inside this turn's run (deepagents checks tasks
+   * before model calls), so this turn's answer also carries their results. */
+  taskResults?: string[];
 };
+
+/** A background task's notification (deepagents: lc_source "async_subagent", its
+ * TaskEvent in lc_data): the task id it reports on, else null. */
+export function notificationTaskId(m: Message): string | null {
+  const kw = m.additional_kwargs ?? {};
+  if (kw.lc_source !== "async_subagent" && kw.source !== "async_subagent" && !kw.deepagents_notification) return null;
+  for (const key of ["lc_data", "deepagents_notification"]) {
+    const ev = kw[key] as { task_id?: unknown } | undefined;
+    if (ev && typeof ev.task_id === "string") return ev.task_id;
+  }
+  return null;
+}
 
 export function textOf(content: Message["content"]): string {
   if (typeof content === "string") return content;
@@ -52,10 +69,35 @@ const CHIP = /\n\n(?:Verified|Not verified)[^\n]*$/;
 export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
   const turns: Turn[] = [];
   let cur: Turn | null = null;
+  // The backend (graph.py `compact`) saves one interrupted record (interrupted, no run id)
+  // at the start of every run that follows an unanswered run, in thread order. A run
+  // boundary after an unanswered turn consumes one; a notification that deepagents
+  // inserts inside a running turn is no run start and has none.
+  const interruptions = traces.filter((t) => t && t.interrupted === true && t.run_id === null).length;
+  let boundaries = 0;
   for (const m of messages) {
     if (m.type === "human") {
+      // A background task's notification opens its result turn; its text is for the model.
+      const taskId = notificationTaskId(m);
+      if (taskId !== null) {
+        if (cur && cur.answer === null) {
+          if (boundaries < interruptions) {
+            // The open turn was stopped or steered and this notification started a run
+            // of its own: the interrupted turn stays as it is, the result gets its turn.
+            boundaries += 1;
+          } else {
+            // Inside the open turn's run (deepagents checks tasks before model calls).
+            cur.taskResults = [...(cur.taskResults ?? []), taskId];
+            continue;
+          }
+        }
+        cur = { question: "", answer: null, trace: null, interrupted: false, runId: null, taskId };
+        turns.push(cur);
+        continue;
+      }
       // Internal prompts the graph injects (plan, verification retry) are not questions.
       if (typeof m.additional_kwargs?.source === "string") continue;
+      if (cur && cur.answer === null) boundaries += 1;
       cur = { question: textOf(m.content), answer: null, trace: null, interrupted: false, runId: null };
       turns.push(cur);
       continue;

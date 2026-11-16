@@ -181,3 +181,83 @@ describe("theme redraw", () => {
     expect(instances.length).toBe(instances.indexOf(now) + 1); // unsubscribed: no redraw after unmount
   });
 });
+
+describe("ChartCard reveal (Task 8)", () => {
+  const revealBody = (x: string[]) => ({
+    series: [{ series_id: "a", x, actual: [3_880_000, null], yhat: [3_930_000, 3_950_000], inside_80: [true, null], inside_95: [true, null] }],
+  });
+
+  function mountFan(revealable: boolean, reveal: unknown, status = 200) {
+    const p = fixture("forecast_fan");
+    const x = p.data.forecast.x.slice(0, 2);
+    const fetch = vi.fn(async (url: string) =>
+      String(url).includes("/reveal") ? jsonResponse(status, reveal ?? revealBody(x)) : jsonResponse(200, p),
+    );
+    vi.stubGlobal("fetch", fetch);
+    const w = mount(ChartCard, {
+      props: { dataset: "demo", segment: "2026-06-30", chartId: "c_fan", apiUrl: "http://api.test", revealable },
+    });
+    return { w, fetch };
+  }
+
+  it("offers 'Reveal what happened' only when revealable", async () => {
+    const off = mountFan(false, null);
+    await flushPromises();
+    expect(off.w.find("[data-part=reveal]").exists()).toBe(false);
+    const on = mountFan(true, null);
+    await flushPromises();
+    expect(on.w.find("[data-part=reveal] button").text()).toBe("Reveal what happened");
+    expect(on.fetch.mock.calls.some((c) => String(c[0]).includes("/reveal"))).toBe(false);
+  });
+
+  it("revealing fetches the actuals, draws them as ink points and states the error under the chart", async () => {
+    const { w, fetch } = mountFan(true, null);
+    await flushPromises();
+    await w.find("[data-part=reveal] button").trigger("click");
+    await flushPromises();
+    const calls = fetch.mock.calls.map((c) => c as unknown[]);
+    const get = calls.find((c) => String(c[0]).includes("/reveal"))!;
+    expect(String(get[0])).toBe("http://api.test/charts/demo/2026-06-30/c_fan/reveal");
+    expect((get[1] as RequestInit | undefined)?.method ?? "GET").toBe("GET");
+    // Nothing is ever posted back.
+    expect(calls.every((c) => ((c[1] as RequestInit | undefined)?.method ?? "GET") === "GET")).toBe(true);
+    expect(w.find("[data-part=reveal-statement]").text()).toBe(
+      "actual 3.88M, forecast 3.93M, inside the 80% range; 1 of 1 month inside the 80% range, 1 not complete yet",
+    );
+    expect(w.text()).toContain("actual (revealed)");
+  });
+
+  it("small multiples of fans: one statement per facet, matched by series_id", async () => {
+    const p = fixture("small_multiples");
+    const facets = p.data.facets as { name: string; data: { series_id: string; forecast: { x: string[] } } }[];
+    // Served in the reverse order, so a positional match would pair them wrongly.
+    const series = [...facets].reverse().map((f, i) => ({
+      series_id: f.data.series_id, x: f.data.forecast.x.slice(0, 1), actual: [1_000 * (i + 1)], yhat: [900],
+      inside_80: [false], inside_95: [i === 0],
+    }));
+    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+      String(url).includes("/reveal") ? jsonResponse(200, { series }) : jsonResponse(200, p),
+    ));
+    const w = mount(ChartCard, {
+      props: { dataset: "demo", segment: "2026-06-30", chartId: "c_sm", apiUrl: "http://api.test", revealable: true },
+    });
+    await flushPromises();
+    await w.find("[data-part=reveal] button").trigger("click");
+    await flushPromises();
+    const items = w.findAll("[data-part=reveal-statement] li").map((li) => li.text());
+    expect(items).toHaveLength(facets.length);
+    const last = series.length - 1;
+    // facets[0] is series[last] (reversed): its actual is 1000 * series.length.
+    expect(items[0]).toBe(`${facets[0]!.name} actual ${1_000 * series.length / 1000}K, forecast 900, ${last === 0 ? "inside the 95% range" : "outside the 95% range"}`);
+    expect(items[facets.length - 1]).toBe(`${facets[facets.length - 1]!.name} actual 1K, forecast 900, inside the 95% range`);
+  });
+
+  it("a failed reveal shows its reason and leaves the chart drawn", async () => {
+    const { w } = mountFan(true, { error: "this forecast predates reveal support", hint: "" }, 404);
+    await flushPromises();
+    await w.find("[data-part=reveal] button").trigger("click");
+    await flushPromises();
+    expect(w.find("[data-part=reveal]").text()).toContain("this forecast predates reveal support");
+    expect(w.attributes("data-state")).toBe("ready");
+  });
+});

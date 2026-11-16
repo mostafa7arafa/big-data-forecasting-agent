@@ -9,6 +9,12 @@
 // server's error and hint, or the payload's problem) and ready, so a broken chart
 // never takes the rest of the answer with it. Emits loaded(payload) when ready, so
 // the answer card can show the forecast scorecard (Ruling R-W2).
+//
+// "Reveal what happened" (Task 8, spec §6b): with `revealable` (the thread has a past
+// cutoff and the turn has finished), a forecast chart offers the actuals after the
+// cutoff. They come from GET .../reveal, draw as ink points over the fan with the
+// forecast's error stated under the chart, and stay in this component's memory only:
+// nothing is emitted, stored or posted anywhere.
 import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { API_URL, useChart, type ChartSource } from "../../composables/useChart";
 import type { XRange } from "../../composables/useUplot";
@@ -16,6 +22,9 @@ import type { BarData, ChartPayload, FanData, LineData, ScatterData } from "../.
 import { widthBucket } from "../../lib/chartWidth";
 import { isoOf } from "../../lib/chartTime";
 import { handleOf } from "../../lib/chartData";
+import { ApiError, api } from "../../lib/api";
+import type { RevealPayload } from "../../lib/payload";
+import { revealStatement } from "../../lib/reveal";
 import ChartFrame from "./ChartFrame.vue";
 import ChartSkeleton from "./ChartSkeleton.vue";
 import Line from "./renderers/Line.vue";
@@ -43,6 +52,8 @@ const props = defineProps<{
   /** Shapes the loading skeleton before the payload says what it is. */
   kind?: string;
   apiUrl?: string;
+  /** Offer "Reveal what happened" on a forecast chart. */
+  revealable?: boolean;
 }>();
 const emit = defineEmits<{ loaded: [payload: ChartPayload] }>();
 
@@ -120,6 +131,54 @@ onBeforeUnmount(() => {
 });
 
 const errorText = computed(() => chart.error.value);
+
+// --- reveal: component memory only ---
+const isFan = computed(() => {
+  const pl = p.value;
+  return pl?.kind === "forecast_fan" || (pl?.kind === "small_multiples" && pl.data.inner_kind === "forecast_fan");
+});
+const canReveal = computed(() => !!props.revealable && !fixture.value && chart.state.value === "ready" && isFan.value);
+const reveal = ref<RevealPayload | null>(null);
+const revealState = ref<"idle" | "loading" | "ready" | "error">("idle");
+const revealError = ref<string | null>(null);
+watch(
+  () => [props.dataset, props.segment, props.chartId],
+  () => {
+    reveal.value = null;
+    revealState.value = "idle";
+    revealError.value = null;
+  },
+);
+async function doReveal() {
+  if (!canReveal.value || revealState.value === "loading") return;
+  revealState.value = "loading";
+  revealError.value = null;
+  try {
+    reveal.value = await api(apiUrl.value).reveal(props.dataset ?? "", props.segment ?? "", props.chartId ?? "");
+    revealState.value = "ready";
+  } catch (e) {
+    revealError.value = e instanceof ApiError ? [e.error, e.hint].filter(Boolean).join(". ") : String(e);
+    revealState.value = "error";
+  }
+}
+const fanReveal = computed(() => {
+  const pl = p.value;
+  const r = reveal.value;
+  if (!r || pl?.kind !== "forecast_fan") return null;
+  return r.series.find((s) => s.series_id === pl.data.series_id) ?? r.series[0] ?? null;
+});
+const statements = computed<{ name: string | null; text: string }[]>(() => {
+  const pl = p.value;
+  const r = reveal.value;
+  if (!r || !pl) return [];
+  if (pl.kind === "forecast_fan") return fanReveal.value ? [{ name: null, text: revealStatement(fanReveal.value, pl.data.forecast) }] : [];
+  if (pl.kind !== "small_multiples") return [];
+  return pl.data.facets.flatMap((f) => {
+    const fd = f.data as FanData;
+    const s = r.series.find((x) => x.series_id === fd.series_id);
+    return s ? [{ name: f.name, text: revealStatement(s, fd.forecast) }] : [];
+  });
+});
 </script>
 
 <template>
@@ -158,11 +217,12 @@ const errorText = computed(() => chart.error.value);
           @range="onRange"
           @drawn="drawn = true"
         />
-        <ForecastFan v-else-if="p.kind === 'forecast_fan'" :data="p.data as FanData" @drawn="drawn = true" />
+        <ForecastFan v-else-if="p.kind === 'forecast_fan'" :data="p.data as FanData" :reveal="fanReveal" @drawn="drawn = true" />
         <SmallMultiples
           v-else-if="p.kind === 'small_multiples'"
           :data="p.data"
           :stacked="(p.spec.inner as Record<string, unknown> | undefined)?.stacked === true"
+          :reveal="reveal"
           @drawn="drawn = true"
         />
         <Kpi v-else-if="p.kind === 'kpi'" :data="p.data" @drawn="drawn = true" />
@@ -177,6 +237,27 @@ const errorText = computed(() => chart.error.value);
         </div>
       </template>
     </ChartFrame>
+
+    <div v-if="canReveal" class="reveal" data-part="reveal" :data-state="revealState">
+      <button
+        v-if="revealState !== 'ready'"
+        type="button"
+        class="reveal__button"
+        :disabled="revealState === 'loading'"
+        @click="doReveal"
+      >
+        {{ revealState === "loading" ? "Revealing…" : "Reveal what happened" }}
+      </button>
+      <p v-if="revealState === 'error'" class="reveal__error" role="alert">Could not reveal: {{ revealError }}</p>
+      <template v-if="revealState === 'ready'">
+        <p v-if="!statements.length" class="reveal__statement" data-part="reveal-statement">No actuals after the cutoff for this chart yet.</p>
+        <p v-else-if="statements.length === 1 && !statements[0]!.name" class="reveal__statement" data-part="reveal-statement">{{ statements[0]!.text }}</p>
+        <ul v-else class="reveal__list" data-part="reveal-statement">
+          <li v-for="st in statements" :key="st.name ?? ''"><span class="reveal__name">{{ st.name }}</span> {{ st.text }}</li>
+        </ul>
+        <p class="reveal__note">Shown only here: the agent never sees what happened after the cutoff.</p>
+      </template>
+    </div>
   </div>
 </template>
 
@@ -194,4 +275,22 @@ const errorText = computed(() => chart.error.value);
 .chart-card__head { display: flex; align-items: center; gap: 7px; color: var(--ink); font-weight: 600; }
 .chart-card__reason { color: var(--ink); }
 .chart-card__hint { color: var(--ink-2); }
+
+.reveal { display: flex; flex-direction: column; gap: 3px; padding-top: 6px; font-size: 13px; }
+.reveal__button {
+  align-self: flex-start;
+  padding: 3px 9px;
+  border: var(--hair) solid var(--ink);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+}
+.reveal__button:hover:not(:disabled) { background: var(--water-tint); }
+.reveal__button:disabled { color: var(--ink-2); border-color: var(--rule); }
+.reveal__statement { color: var(--ink); font-weight: 500; }
+.reveal__list { display: flex; flex-direction: column; gap: 1px; color: var(--ink); }
+.reveal__name { font-weight: 600; }
+.reveal__note { color: var(--ink-2); font-size: 12px; }
+.reveal__error { color: var(--ink); overflow-wrap: anywhere; }
 </style>

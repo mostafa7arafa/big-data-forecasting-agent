@@ -82,6 +82,51 @@ export function foldTrace(events: TraceEvent[], startedAt: number): LiveTrace {
   };
 }
 
+/** The trace events among a run's custom stream chunks (progress and plan chunks dropped). */
+export function traceEventsOf(chunks: unknown[]): TraceEvent[] {
+  return chunks.filter(
+    (c): c is TraceEvent =>
+      !!c && typeof c === "object" && (c as TraceEvent).type === "trace" &&
+      !!(c as TraceEvent).step && typeof (c as TraceEvent).step.id === "string",
+  );
+}
+
+/** The earliest step start, in ms; null when no step has one. */
+export function runStart(steps: StepTrace[]): number | null {
+  let min: number | null = null;
+  for (const s of steps) {
+    const t = s.started_at ? Date.parse(s.started_at) : NaN;
+    if (Number.isFinite(t) && (min === null || t < min)) min = t;
+  }
+  return min;
+}
+
+/** The latest step end, in ms; null when no step has ended. */
+export function runEnd(steps: StepTrace[]): number | null {
+  let max: number | null = null;
+  for (const s of steps) {
+    const t = s.ended_at ? Date.parse(s.ended_at) : NaN;
+    if (Number.isFinite(t) && (max === null || t > max)) max = t;
+  }
+  return max;
+}
+
+/** Seconds a step took; a running step counts up to `now` (ms), else null. */
+export function stepSeconds(s: StepTrace, now: number | null): number | null {
+  const a = s.started_at ? Date.parse(s.started_at) : NaN;
+  if (!Number.isFinite(a)) return null;
+  const b = s.ended_at ? Date.parse(s.ended_at) : now;
+  if (b === null || !Number.isFinite(b)) return null;
+  return Math.max(0, (b - a) / 1000);
+}
+
+/** Thousands with a k: 24,000 -> "24k", 1,050,000 -> "1,050k"; under 1,000 as is. */
+export function formatK(n: number | null): string {
+  if (n === null || !Number.isFinite(n)) return "—";
+  if (Math.abs(n) < 1000) return String(Math.round(n));
+  return `${Math.round(n / 1000).toLocaleString("en-US")}k`;
+}
+
 export function contextFill(
   trace: { context_tokens: number | null },
   window: number | null,
