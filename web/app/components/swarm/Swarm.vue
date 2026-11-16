@@ -3,7 +3,8 @@
 // one, where 300 smudge into a clump), each state a target pose the dots ease toward
 // (critically damped, about 400 ms). A swarm of points, never a blob. Ink dots, and
 // red only while forecasting (red is reserved for what the agent predicts). Large on
-// the empty start screen, small beside an answer.
+// the empty start screen (240 × 180), small beside an answer. The eyes are drawn a
+// size up from the body's dots so they read at a glance.
 //
 // Reduced motion draws one static pose per state and starts no loop. The loop pauses
 // while the canvas is off-screen (IntersectionObserver) or the tab is hidden, stops
@@ -15,10 +16,13 @@ import { useTheme } from "../../composables/useTheme";
 import { machine, nextMachine, type Machine } from "../../lib/swarm/machine";
 import {
   DOTS,
+  EYE_RADIUS,
+  LARGE_BOX,
   SEED,
   SMALL_DOTS,
   breathPhases,
   createDots,
+  eyeDots,
   isAnimated,
   place,
   poseAt,
@@ -33,7 +37,7 @@ import type { SwarmState } from "../../lib/swarm/states";
 
 const props = withDefaults(defineProps<{ state: SwarmState; size?: "large" | "small" }>(), { size: "large" });
 
-const BOX: Record<"large" | "small", Size> = { large: { w: 160, h: 120 }, small: { w: 36, h: 32 } };
+const BOX: Record<"large" | "small", Size> = { large: { ...LARGE_BOX }, small: { w: 36, h: 32 } };
 const DOT_R: Record<"large" | "small", number> = { large: 1.55, small: 0.8 };
 /** The small canvas draws fewer dots: 300 of them at 36×32 smudge into one clump. */
 const COUNT: Record<"large" | "small", number> = { large: DOTS, small: SMALL_DOTS };
@@ -98,13 +102,21 @@ function paint(x: Float32Array): void {
   if (!ctx) return;
   ctx.clearRect(0, 0, dim.w, dim.h);
   ctx.fillStyle = shown.value === "forecasting" ? red : ink;
-  const r = DOT_R[props.size];
+  // The eyes, where the pose has them, are drawn a size up so they read.
+  const eyes = eyeDots(shown.value, x.length / 2);
+  const isEye = (i: number) => eyes !== null && i >= eyes[0] && i < eyes[1];
+  const body = DOT_R[props.size];
+  const eye = EYE_RADIUS[props.size];
   if (props.size === "small") {
-    for (let i = 0; i < x.length; i += 2) ctx.fillRect(x[i]! - r, x[i + 1]! - r, r * 2, r * 2);
+    for (let i = 0; i < x.length; i += 2) {
+      const r = isEye(i >> 1) ? eye : body;
+      ctx.fillRect(x[i]! - r, x[i + 1]! - r, r * 2, r * 2);
+    }
     return;
   }
   ctx.beginPath();
   for (let i = 0; i < x.length; i += 2) {
+    const r = isEye(i >> 1) ? eye : body;
     ctx.moveTo(x[i]! + r, x[i + 1]!);
     ctx.arc(x[i]!, x[i + 1]!, r, 0, Math.PI * 2);
   }
@@ -253,6 +265,6 @@ onBeforeUnmount(() => {
 <style scoped>
 /* The canvas is drawn for the device pixel ratio; CSS fixes the size it takes. */
 .swarm { display: block; flex: none; }
-.swarm[data-size="large"] { width: 160px; height: 120px; }
+.swarm[data-size="large"] { width: 240px; height: 180px; }
 .swarm[data-size="small"] { width: 36px; height: 32px; }
 </style>

@@ -4,21 +4,15 @@
 import { computed } from "vue";
 import PanelHeading from "../survey/PanelHeading.vue";
 import type { StepTrace } from "../../lib/trace";
+import { reasoningParts as parts } from "../../lib/reasoning";
 
 const props = defineProps<{ steps: StepTrace[]; running?: boolean }>();
 
 const models = computed(() => props.steps.filter((s) => s.kind === "model"));
 const said = computed(() => models.value.filter((s) => typeof s.reasoning === "string" && s.reasoning.trim()));
 const finished = computed(() => models.value.some((s) => s.ended_at !== null));
-
-/** Paragraphs of a summary; a "**Heading**" paragraph (OpenAI's summary titles) is a label. */
-const TITLE = /^\*\*(.+)\*\*$/;
-const parts = (text: string) =>
-  text
-    .split(/\n\s*\n/)
-    .map((p) => p.trim())
-    .filter(Boolean)
-    .map((p) => (TITLE.test(p) ? { title: true, text: p.replace(TITLE, "$1") } : { title: false, text: p }));
+// Summaries are markdown; lib/reasoning.ts turns them into titles and plain paragraphs,
+// rendered as text interpolation only (never v-html).
 </script>
 
 <template>

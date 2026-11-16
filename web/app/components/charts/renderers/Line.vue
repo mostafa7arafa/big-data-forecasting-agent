@@ -5,15 +5,15 @@
 import { computed, ref, watch } from "vue";
 import type uPlot from "uplot";
 import type { LineData } from "../../../lib/payload";
-import { toEpoch, dateLabel } from "../../../lib/chartTime";
+import { epochs, dateLabel } from "../../../lib/chartTime";
 import { formatCompact } from "../../../lib/format";
 import { align, sheetAxes, tzUTC, useUplot, type Tokens, type XRange } from "../../../composables/useUplot";
 import ChartTooltip from "../ChartTooltip.vue";
 import LegendKey from "../LegendKey.vue";
 
 const props = withDefaults(
-  defineProps<{ data: LineData; height?: number; yRange?: [number, number] | null; compact?: boolean; zoomable?: boolean }>(),
-  { height: 200, yRange: null, compact: false, zoomable: false },
+  defineProps<{ data: LineData; height?: number; yRange?: [number, number] | null; compact?: boolean; zoomable?: boolean; memoryKey?: string }>(),
+  { height: 200, yRange: null, compact: false, zoomable: false, memoryKey: "plot" },
 );
 const emit = defineEmits<{ range: [r: XRange]; drawn: [] }>();
 
@@ -27,12 +27,14 @@ const legendColor = (name: string, i: number, n: number) =>
   name === "other" ? "var(--ink-2)" : n === 1 ? "var(--ink)" : `var(--cat-${(i % 6) + 1})`;
 
 const series = computed(() => props.data.series);
+// Parsed and aligned once per payload, not on every theme or font redraw.
+const aligned = computed(() => align(series.value.map((s) => ({ x: epochs(s.x), y: s.y }))));
 
 const plot = useUplot(
   host,
   (tok) => {
     const ss = series.value;
-    const { x, ys } = align(ss.map((s) => ({ x: s.x.map(toEpoch), y: s.y })));
+    const { x, ys } = aligned.value;
     const n = ss.length;
     return {
       data: [x, ...ys] as uPlot.AlignedData,
@@ -68,7 +70,7 @@ const plot = useUplot(
       }),
     };
   },
-  props.zoomable ? { onRange: (r) => emit("range", r) } : {},
+  props.zoomable ? { onRange: (r) => emit("range", r), memoryKey: props.memoryKey } : {},
 );
 
 watch(() => [props.data, props.yRange, props.height], () => plot.redraw(), { deep: false });

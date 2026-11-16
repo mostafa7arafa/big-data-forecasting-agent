@@ -80,13 +80,14 @@ function bars(d: BarData) {
     <div class="multiples__grid">
       <section v-for="f in data.facets" :key="f.name" class="multiples__facet">
         <h4 class="multiples__name">{{ f.name }}</h4>
-        <Line v-if="data.inner_kind === 'line'" :data="f.data as LineData" :y-range="yRange" :height="130" compact @drawn="facetDrawn" />
+        <Line v-if="data.inner_kind === 'line'" :data="f.data as LineData" :y-range="yRange" :height="130" :memory-key="`facet:${f.name}`" compact @drawn="facetDrawn" />
         <Area
           v-else-if="data.inner_kind === 'area'"
           :data="f.data as LineData"
           :stacked="stacked"
           :y-range="yRange"
           :height="130"
+          :memory-key="`facet:${f.name}`"
           compact
           @drawn="facetDrawn"
         />
@@ -96,6 +97,7 @@ function bars(d: BarData) {
           :y-range="yRange"
           :height="140"
           :reveal="revealFor(f)"
+          :memory-key="`facet:${f.name}`"
           compact
           @drawn="facetDrawn"
         />

@@ -12,6 +12,8 @@ import { FakeUPlot, instances } from "./helpers/fakeUplot";
 vi.mock("uplot", () => ({ default: FakeUPlot }));
 
 import ChartCard from "../../app/components/charts/ChartCard.vue";
+// The instance ChartCard subscribes to (a test below resets modules for its own copy).
+import { useTheme as cardTheme } from "../../app/composables/useTheme";
 import Line from "../../app/components/charts/renderers/Line.vue";
 import { widthBucket, MAX_WIDTH, MIN_WIDTH, DEFAULT_WIDTH } from "../../app/lib/chartWidth";
 
@@ -259,5 +261,235 @@ describe("ChartCard reveal (Task 8)", () => {
     await flushPromises();
     expect(w.find("[data-part=reveal]").text()).toContain("this forecast predates reveal support");
     expect(w.attributes("data-state")).toBe("ready");
+  });
+});
+
+describe("forecast fan window (Task 10a)", () => {
+  it("opens on the recent history plus the horizon; a double-click shows the full history", async () => {
+    const p = fixture("forecast_fan");
+    const w = mount(ChartCard, { props: { payload: p }, attachTo: document.body });
+    await flushPromises();
+    const u = instances.at(-1)!;
+    const xs: number[] = u.data[0];
+    const range = u.opts.scales.x.range as (u: unknown, a: number, b: number) => [number, number];
+    const [lo, hi] = range(u, xs[0]!, xs.at(-1)!);
+    // The window starts inside the history and ends at the last forecast point.
+    expect(lo).toBeGreaterThan(xs[0]!);
+    expect(hi).toBe(xs.at(-1)!);
+    const origin = Date.parse(`${p.data.origin}Z`) / 1000;
+    expect((hi - origin) / (hi - lo)).toBeGreaterThanOrEqual(0.19);
+
+    const set = vi.spyOn(u, "setScale");
+    w.find("[data-renderer=forecast_fan] .renderer__plot").element.dispatchEvent(new MouseEvent("dblclick"));
+    await new Promise((r) => requestAnimationFrame(() => r(null)));
+    expect(set).toHaveBeenCalledWith("x", { min: xs[0], max: xs.at(-1) });
+    // And a rebuild (theme, data) keeps the full view the user asked for.
+    expect(range(u, xs[0]!, xs.at(-1)!)).toEqual([xs[0], xs.at(-1)]);
+    w.unmount();
+  });
+});
+
+describe("freeze and thaw off screen (Task 10a)", () => {
+  type Cb = (entries: { isIntersecting: boolean; target?: Element }[]) => void;
+  let observers: { cb: Cb; margin: string | undefined; targets: Element[]; root: Element | null }[] = [];
+  beforeEach(() => {
+    observers = [];
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        o: { cb: Cb; margin: string | undefined; targets: Element[]; root: Element | null };
+        constructor(cb: Cb, opts?: { rootMargin?: string; root?: Element | null }) {
+          this.o = { cb, margin: opts?.rootMargin, targets: [], root: opts?.root ?? null };
+          observers.push(this.o);
+        }
+        observe(t: Element) {
+          this.o.targets.push(t);
+        }
+        unobserve(t: Element) {
+          this.o.targets = this.o.targets.filter((x) => x !== t);
+        }
+        disconnect() {}
+      },
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue("data:image/png;base64,AAAA");
+    // happy-dom lays nothing out: give canvases a size so there is something to capture.
+    vi.spyOn(HTMLCanvasElement.prototype, "getBoundingClientRect").mockReturnValue(
+      { left: 0, top: 0, right: 600, bottom: 200, width: 600, height: 200, x: 0, y: 0, toJSON: () => ({}) } as DOMRect,
+    );
+  });
+  const near = (on: boolean) => observers.find((o) => o.margin)!.cb([{ isIntersecting: on }]);
+  /** The canvas observer: the one watching canvases. */
+  const canvasesSeen = (on: boolean) => {
+    const o = observers.find((x) => x.targets.some((t) => t.tagName === "CANVAS"))!;
+    o.cb(o.targets.map((target) => ({ isIntersecting: on, target })));
+  };
+
+  it("out of reach, a drawn canvas chart becomes an image and its uPlot instance is destroyed; near again, it redraws", async () => {
+    const w = mount(ChartCard, { props: { payload: fixture("line") }, attachTo: document.body });
+    await flushPromises();
+    const u = instances.at(-1)!;
+    u.opts.hooks.draw[0](u); // the renderer reports its first draw
+    await flushPromises();
+    expect(w.attributes("data-drawn")).toBe("true");
+    near(false);
+    await flushPromises();
+    expect(w.attributes("data-frozen")).toBeDefined();
+    expect(u.destroyed).toBe(true);
+    expect(w.findAll("canvas")).toHaveLength(0);
+    expect(w.find("img.chart-card__shot").attributes("src")).toBe("data:image/png;base64,AAAA");
+    // Still reads as drawn while frozen (the image is the drawing).
+    expect(w.attributes("data-drawn")).toBe("true");
+
+    const before = instances.length;
+    near(true);
+    await flushPromises();
+    expect(w.attributes("data-frozen")).toBeUndefined();
+    expect(w.find("img.chart-card__shot").exists()).toBe(false);
+    expect(instances.length).toBe(before + 1);
+    expect(w.findAll("canvas")).toHaveLength(1);
+    w.unmount();
+  });
+
+  it("freezes when its last canvas leaves the viewport, and only after it has drawn", async () => {
+    const w = mount(ChartCard, { props: { payload: fixture("line") }, attachTo: document.body });
+    await flushPromises();
+    near(false); // out of reach before its first draw: nothing to capture yet
+    await flushPromises();
+    expect(w.attributes("data-frozen")).toBeUndefined();
+    near(true);
+    const u = instances.at(-1)!;
+    u.opts.hooks.draw[0](u);
+    await flushPromises();
+    expect(w.attributes("data-frozen")).toBeUndefined();
+    canvasesSeen(true);
+    canvasesSeen(false);
+    await flushPromises();
+    expect(w.attributes("data-frozen")).toBeDefined();
+    w.unmount();
+  });
+
+  it("a canvas replaced by a redraw (theme) never freezes a card that is on screen", async () => {
+    const w = mount(ChartCard, { props: { payload: fixture("line") }, attachTo: document.body });
+    await flushPromises();
+    const u = instances.at(-1)!;
+    u.opts.hooks.draw[0](u);
+    await flushPromises();
+    const o = observers.find((x) => x.targets.some((t) => t.tagName === "CANVAS"))!;
+    const old = o.targets[0]!;
+    o.cb([{ isIntersecting: true, target: old }]);
+    // The theme rebuilds the plot: the old canvas leaves the document, a new one comes,
+    // and (as SmallMultiples does) no new "drawn" follows.
+    cardTheme().toggle();
+    await flushPromises();
+    expect(old.isConnected).toBe(false);
+    o.cb([{ isIntersecting: false, target: old }]); // a removed target reports "not intersecting"
+    await flushPromises();
+    expect(w.attributes("data-frozen")).toBeUndefined();
+    w.unmount();
+  });
+
+  it("observes against the nearest scrolling ancestor, so the thaw margin works in the chat's scroller", async () => {
+    const scroller = document.createElement("div");
+    scroller.style.overflowY = "auto";
+    document.body.appendChild(scroller);
+    const w = mount(ChartCard, { props: { payload: fixture("line") }, attachTo: scroller });
+    await flushPromises();
+    const n = observers.find((x) => x.margin)!;
+    expect(n.root).toBe(scroller);
+    w.unmount();
+    scroller.remove();
+  });
+
+  /** Draw the newest plot, freeze the card, thaw it: the renderer remounts afresh. */
+  const roundTrip = async () => {
+    const u = instances.at(-1)!;
+    u.opts.hooks.draw[0](u);
+    near(false);
+    await flushPromises();
+    expect(u.destroyed).toBe(true);
+    near(true);
+    await flushPromises();
+    return instances.at(-1)!;
+  };
+
+  it("keeps the fan's seasonal-naive toggle through freeze and thaw", async () => {
+    const w = mount(ChartCard, { props: { payload: fixture("forecast_fan") }, attachTo: document.body });
+    await flushPromises();
+    await w.get("button[aria-pressed]").trigger("click");
+    expect(w.get("button[aria-pressed]").attributes("aria-pressed")).toBe("true");
+    await roundTrip();
+    expect(w.get("button[aria-pressed]").attributes("aria-pressed")).toBe("true");
+    w.unmount();
+  });
+
+  it("keeps a local zoom through freeze and thaw", async () => {
+    const w = mount(ChartCard, { props: { payload: fixture("forecast_fan") }, attachTo: document.body });
+    await flushPromises();
+    const u = instances.at(-1)!;
+    const xs: number[] = u.data[0];
+    // Drag-select a window: uPlot reports the selection, the chart zooms to it.
+    u.select = { left: 10, width: 40, top: 0, height: 0 };
+    u.posToVal = (px: number) => xs[0]! + px * 1000;
+    u.opts.hooks.setSelect[0](u);
+    const zoomed = [xs[0]! + 10_000, xs[0]! + 50_000];
+    const after = await roundTrip();
+    const range = after.opts.scales.x.range as (u: unknown, a: number, b: number) => [number, number];
+    expect(range(after, xs[0]!, xs.at(-1)!)).toEqual(zoomed);
+    w.unmount();
+  });
+
+  it("a reveal arriving while frozen drops the image (it would lack the revealed points)", async () => {
+    const reveal = {
+      series: [{ series_id: fixture("forecast_fan").data.series_id, x: ["2024-01-01T00:00:00"], actual: [30], yhat: [30], inside_80: [true], inside_95: [true] }],
+    };
+    let land: () => void = () => {};
+    const landed = new Promise<void>((r) => (land = r));
+    const fetch = vi.fn(async (url: string) => {
+      if (!String(url).includes("/reveal")) return jsonResponse(200, fixture("forecast_fan"));
+      await landed; // the reveal is slow: it lands after the card has frozen
+      return jsonResponse(200, reveal);
+    });
+    vi.stubGlobal("fetch", fetch);
+    const w = mount(ChartCard, {
+      props: { dataset: "demo", segment: "2023-12-31", chartId: "c_0123456789", apiUrl: "http://api.test", revealable: true },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    await w.get("button.reveal__button").trigger("click"); // asked for, then scrolled away before it landed
+    const u = instances.at(-1)!;
+    u.opts.hooks.draw[0](u);
+    near(false);
+    await flushPromises();
+    expect(w.attributes("data-frozen")).toBeDefined();
+    expect(w.find("img.chart-card__shot").exists()).toBe(true);
+    land();
+    await flushPromises();
+    expect(w.attributes("data-frozen")).toBeDefined();
+    expect(w.find("img.chart-card__shot").exists()).toBe(false);
+    w.unmount();
+  });
+
+  it("never freezes a chart without a canvas (SVG)", async () => {
+    const w = mount(ChartCard, { props: { payload: fixture("bar") }, attachTo: document.body });
+    await flushPromises();
+    near(false);
+    await flushPromises();
+    expect(w.attributes("data-frozen")).toBeUndefined();
+    w.unmount();
+  });
+
+  it("a theme change drops a frozen image rather than show stale colours", async () => {
+    const w = mount(ChartCard, { props: { payload: fixture("line") }, attachTo: document.body });
+    await flushPromises();
+    const u = instances.at(-1)!;
+    u.opts.hooks.draw[0](u);
+    near(false);
+    await flushPromises();
+    expect(w.find("img.chart-card__shot").exists()).toBe(true);
+    cardTheme().toggle();
+    await flushPromises();
+    expect(w.attributes("data-frozen")).toBeDefined();
+    expect(w.find("img.chart-card__shot").exists()).toBe(false);
+    w.unmount();
   });
 });

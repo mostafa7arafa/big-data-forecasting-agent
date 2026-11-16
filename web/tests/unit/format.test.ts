@@ -26,6 +26,14 @@ describe("format", () => {
     expect(formatCost(null)).toBe("cost n/a");
     expect(formatCost(1.5)).toBe("$1.50");
   });
+  it("formatCost marks a cost under a twentieth of a cent as <$0.001, never $0.000", () => {
+    expect(formatCost(0.0004)).toBe("<$0.001");
+    expect(formatCost(0.00001)).toBe("<$0.001");
+    expect(formatCost(0.0005)).toBe("$0.001");
+    expect(formatCost(0.0012)).toBe("$0.001");
+    expect(formatCost(0)).toBe("$0.000");
+    expect(formatCost(null)).toBe("cost n/a");
+  });
   it("formatTokens", () => {
     expect(formatTokens(18412)).toBe("18,412");
     expect(formatTokens(null)).toBe("—");

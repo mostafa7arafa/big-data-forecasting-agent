@@ -15,9 +15,12 @@
 // cutoff. They come from GET .../reveal, draw as ink points over the fan with the
 // forecast's error stated under the chart, and stay in this component's memory only:
 // nothing is emitted, stored or posted anywhere.
-import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from "vue";
+//
+// Off screen, the card freezes (Task 10a, composables/useFreeze.ts): its canvases become
+// images, its renderer unmounts, and it thaws just before it scrolls back into view.
+import { computed, inject, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
 import { API_URL, useChart, type ChartSource } from "../../composables/useChart";
-import type { XRange } from "../../composables/useUplot";
+import { CHART_MEMORY, type XRange } from "../../composables/useUplot";
 import type { BarData, ChartPayload, FanData, LineData, ScatterData } from "../../lib/payload";
 import { widthBucket } from "../../lib/chartWidth";
 import { isoOf } from "../../lib/chartTime";
@@ -25,6 +28,7 @@ import { handleOf } from "../../lib/chartData";
 import { ApiError, api } from "../../lib/api";
 import type { RevealPayload } from "../../lib/payload";
 import { revealStatement } from "../../lib/reveal";
+import { useFreeze } from "../../composables/useFreeze";
 import ChartFrame from "./ChartFrame.vue";
 import ChartSkeleton from "./ChartSkeleton.vue";
 import Line from "./renderers/Line.vue";
@@ -82,15 +86,30 @@ const IMPLEMENTED = new Set([
   "bar", "histogram", "box", "heatmap", "map", "scatter",
 ]);
 const drawn = ref(false);
+// The renderers' user state (zoom, toggles), kept here: they unmount while frozen.
+const memory = new Map<string, unknown>();
+provide(CHART_MEMORY, memory);
+const plotBox = ref<HTMLElement | null>(null);
+const freeze = useFreeze(plotBox, () => chart.state.value === "ready" && drawn.value);
+const frozen = computed(() => freeze.frozen.value);
 
 watch(
   () => [chart.state.value, p.value] as const,
   ([s, pl]) => {
     drawn.value = false;
+    freeze.release();
     if (s === "ready" && pl) emit("loaded", pl);
   },
   { immediate: true },
 );
+// A thawed renderer mounts afresh: the card has drawn again once it says so.
+watch(frozen, (f, was) => {
+  if (!f && was) drawn.value = false;
+});
+function onDrawn(): void {
+  drawn.value = true;
+  freeze.drawn();
+}
 
 const meta = computed(() => {
   const pl = p.value;
@@ -144,6 +163,7 @@ const revealError = ref<string | null>(null);
 watch(
   () => [props.dataset, props.segment, props.chartId],
   () => {
+    memory.clear(); // another chart: its own view and toggles
     reveal.value = null;
     revealState.value = "idle";
     revealError.value = null;
@@ -161,6 +181,8 @@ async function doReveal() {
     revealState.value = "error";
   }
 }
+// A reveal that lands while the plot is frozen: the image lacks its points, so drop it.
+watch(reveal, () => freeze.invalidate());
 const fanReveal = computed(() => {
   const pl = p.value;
   const r = reveal.value;
@@ -182,7 +204,7 @@ const statements = computed<{ name: string | null; text: string }[]>(() => {
 </script>
 
 <template>
-  <div ref="root" class="chart-card" :data-state="chart.state.value" :data-kind="p?.kind ?? kind" :data-drawn="drawn || undefined">
+  <div ref="root" class="chart-card" :data-state="chart.state.value" :data-kind="p?.kind ?? kind" :data-drawn="drawn || undefined" :data-frozen="frozen ? '' : undefined">
     <ChartFrame
       :title="p?.title ?? null"
       :meta="meta"
@@ -208,30 +230,48 @@ const statements = computed<{ name: string | null; text: string }[]>(() => {
       </div>
 
       <template v-else-if="p">
-        <Line v-if="p.kind === 'line'" :data="p.data" :zoomable="!fixture" @range="onRange" @drawn="drawn = true" />
-        <Area
-          v-else-if="p.kind === 'area'"
-          :data="p.data as LineData"
-          :stacked="p.spec.stacked === true"
-          :zoomable="!fixture"
-          @range="onRange"
-          @drawn="drawn = true"
-        />
-        <ForecastFan v-else-if="p.kind === 'forecast_fan'" :data="p.data as FanData" :reveal="fanReveal" @drawn="drawn = true" />
-        <SmallMultiples
-          v-else-if="p.kind === 'small_multiples'"
-          :data="p.data"
-          :stacked="(p.spec.inner as Record<string, unknown> | undefined)?.stacked === true"
-          :reveal="reveal"
-          @drawn="drawn = true"
-        />
-        <Kpi v-else-if="p.kind === 'kpi'" :data="p.data" @drawn="drawn = true" />
-        <Bar v-else-if="p.kind === 'bar'" :data="(p.data as BarData)" :spec="p.spec" @drawn="drawn = true" />
-        <Histogram v-else-if="p.kind === 'histogram'" :data="(p.data as HistogramData)" @drawn="drawn = true" />
-        <Box v-else-if="p.kind === 'box'" :data="(p.data as BoxData)" @drawn="drawn = true" />
-        <Heatmap v-else-if="p.kind === 'heatmap'" :data="(p.data as HeatmapData)" @drawn="drawn = true" />
-        <MapChart v-else-if="p.kind === 'map'" :data="(p.data as MapData)" :dataset="p.dataset" :api-url="apiUrl" @drawn="drawn = true" />
-        <Scatter v-else-if="p.kind === 'scatter'" :data="(p.data as ScatterData)" @drawn="drawn = true" />
+        <div
+          ref="plotBox"
+          class="chart-card__plot"
+          :style="frozen ? { height: `${frozen.height}px` } : undefined"
+        >
+          <template v-if="!frozen">
+            <Line v-if="p.kind === 'line'" :data="p.data" :zoomable="!fixture" @range="onRange" @drawn="onDrawn" />
+            <Area
+              v-else-if="p.kind === 'area'"
+              :data="p.data as LineData"
+              :stacked="p.spec.stacked === true"
+              :zoomable="!fixture"
+              @range="onRange"
+              @drawn="onDrawn"
+            />
+            <ForecastFan v-else-if="p.kind === 'forecast_fan'" :data="p.data as FanData" :reveal="fanReveal" @drawn="onDrawn" />
+            <SmallMultiples
+              v-else-if="p.kind === 'small_multiples'"
+              :data="p.data"
+              :stacked="(p.spec.inner as Record<string, unknown> | undefined)?.stacked === true"
+              :reveal="reveal"
+              @drawn="onDrawn"
+            />
+            <Kpi v-else-if="p.kind === 'kpi'" :data="p.data" @drawn="onDrawn" />
+            <Bar v-else-if="p.kind === 'bar'" :data="(p.data as BarData)" :spec="p.spec" @drawn="onDrawn" />
+            <Histogram v-else-if="p.kind === 'histogram'" :data="(p.data as HistogramData)" @drawn="onDrawn" />
+            <Box v-else-if="p.kind === 'box'" :data="(p.data as BoxData)" @drawn="onDrawn" />
+            <Heatmap v-else-if="p.kind === 'heatmap'" :data="(p.data as HeatmapData)" @drawn="onDrawn" />
+            <MapChart v-else-if="p.kind === 'map'" :data="(p.data as MapData)" :dataset="p.dataset" :api-url="apiUrl" @drawn="onDrawn" />
+            <Scatter v-else-if="p.kind === 'scatter'" :data="(p.data as ScatterData)" @drawn="onDrawn" />
+          </template>
+          <template v-else>
+            <img
+              v-for="(shot, i) in frozen.shots"
+              :key="i"
+              class="chart-card__shot"
+              :src="shot.src"
+              alt=""
+              :style="{ left: `${shot.left}px`, top: `${shot.top}px`, width: `${shot.width}px`, height: `${shot.height}px` }"
+            />
+          </template>
+        </div>
         <div v-if="!IMPLEMENTED.has(p.kind)" class="chart-card__problem">
           <p class="chart-card__hint">No renderer for {{ p.kind }} charts yet.</p>
         </div>
@@ -263,6 +303,8 @@ const statements = computed<{ name: string | null; text: string }[]>(() => {
 
 <style scoped>
 .chart-card { min-width: 0; }
+.chart-card__plot { position: relative; min-width: 0; }
+.chart-card__shot { position: absolute; display: block; max-width: none; }
 .chart-card__problem {
   display: flex;
   flex-direction: column;

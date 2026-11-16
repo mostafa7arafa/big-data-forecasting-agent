@@ -10,6 +10,9 @@
 // change), a token inside an ISO date, and a unitless token with fewer than 3
 // significant digits and no thousands separator ("12 months", "3 weeks").
 // Exception: a 4-digit token in 1900..2100 with no suffix beside a month name is a year.
+// Ranges: in "a–b unit" or "a to b unit" ("3.83–4.31 million", "3.83-4.31M") the bare
+// lower bound shares the upper bound's unit, then the rule above applies to it. A "%"
+// is never passed on.
 
 import type { Claim } from "./turns";
 
@@ -41,6 +44,16 @@ function matches(digits: string, unit: string | undefined, values: number[]): bo
   return values.some((v) => Number.isFinite(v) && Number((v / scale).toFixed(decimals)) === shown);
 }
 
+const RANGE_JOIN = /^\s*(?:[–—-]|to)\s*$/;
+
+/** The unit a bare lower bound shares with the bound right after it, joined by a dash or "to". */
+function rangeUnit(text: string, end: number, next: RegExpMatchArray | undefined): string | undefined {
+  if (!next) return undefined;
+  const unit = next[2] ?? next[4];
+  if (!unit || unit === "%") return undefined;
+  return RANGE_JOIN.test(text.slice(end, next.index!)) ? unit : undefined;
+}
+
 export function highlightPredicted(narrative: string, claims: Claim[]): Segment[] {
   const values = claims.filter((c) => c.type === "forecast").flatMap((c) => c.values);
   const out: Segment[] = [];
@@ -51,17 +64,18 @@ export function highlightPredicted(narrative: string, claims: Claim[]): Segment[
     else out.push({ text, predicted });
   };
   const iso = [...narrative.matchAll(ISO_DATE)].map((d) => [d.index!, d.index! + d[0].length] as const);
+  const tokens = [...narrative.matchAll(TOKEN)];
   let cursor = 0;
-  for (const m of narrative.matchAll(TOKEN)) {
+  tokens.forEach((m, i) => {
     const start = m.index!;
     const end = start + m[0].length;
-    const unit = m[2] ?? m[4];
+    const unit = m[2] ?? m[4] ?? rangeUnit(narrative, end, tokens[i + 1]);
     const inIso = iso.some(([a, b]) => start >= a && start < b);
     const hit = values.length > 0 && !inIso && !isDate(narrative, start, end, m[1]!, unit !== undefined) && matches(m[1]!, unit, values);
     push(narrative.slice(cursor, start), false);
     push(m[0], hit);
     cursor = end;
-  }
+  });
   push(narrative.slice(cursor), false);
   return out;
 }

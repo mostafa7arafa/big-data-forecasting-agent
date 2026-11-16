@@ -31,6 +31,8 @@ export function formatTokens(n: number | null): string {
 
 export function formatCost(usd: number | null): string {
   if (usd === null) return "cost n/a";
+  // Rounds to $0.000 but is not free: say it is under a tenth of a cent.
+  if (usd > 0 && usd < 0.0005) return "<$0.001";
   return usd >= 1 ? `$${usd.toFixed(2)}` : `$${usd.toFixed(3)}`;
 }
 

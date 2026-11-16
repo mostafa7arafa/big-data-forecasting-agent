@@ -7,27 +7,56 @@
 // origin as a dotted rule with its date and a benchmark triangle on the x axis.
 // With `reveal` (Task 8), the actuals after the cutoff as ink points over the fan.
 // The backtest scorecard is not drawn here: the answer card shows it (Ruling R-W2).
-import { computed, ref, watch } from "vue";
-import type uPlot from "uplot";
+// It opens on fanWindow(): the recent history plus the horizon, so a short horizon is
+// never a sliver at the right edge. Ctrl+wheel zooms (out to the whole history),
+// shift+wheel pans, drag selects, and a double-click shows the full history.
+import { computed, inject, ref, watch } from "vue";
+import uPlot from "uplot";
 import type { FanData, Num } from "../../../lib/payload";
 import type { RevealSeries } from "../../../lib/reveal";
-import { fanLayers, type ContourLayer, type FanLayer, type LineLayer, type RuleLayer } from "../../../lib/fan";
+import { fanLayers, fanWindow, type ContourLayer, type FanLayer, type LineLayer, type RuleLayer } from "../../../lib/fan";
 import { dateLabel } from "../../../lib/chartTime";
 import { formatCompact } from "../../../lib/format";
-import { LABEL_FONT, FONT, align, hair, sheetAxes, tzUTC, useUplot, withAlpha, type Tokens, type TipRow } from "../../../composables/useUplot";
+import { CHART_MEMORY, LABEL_FONT, FONT, align, hair, lowerBound, sheetAxes, tzUTC, useUplot, withAlpha, type Tokens, type TipRow } from "../../../composables/useUplot";
 import ChartTooltip from "../ChartTooltip.vue";
 import LegendKey from "../LegendKey.vue";
 
 const props = withDefaults(
-  defineProps<{ data: FanData; height?: number; yRange?: [number, number] | null; compact?: boolean; reveal?: RevealSeries | null }>(),
-  { height: 220, yRange: null, compact: false, reveal: null },
+  defineProps<{
+    data: FanData;
+    height?: number;
+    yRange?: [number, number] | null;
+    compact?: boolean;
+    reveal?: RevealSeries | null;
+    /** This fan's key in the card's memory (a facet's name in small multiples). */
+    memoryKey?: string;
+  }>(),
+  { height: 220, yRange: null, compact: false, reveal: null, memoryKey: "fan" },
 );
 const emit = defineEmits<{ drawn: [] }>();
 const host = ref<HTMLElement | null>(null);
-const showBaseline = ref(false);
+// The baseline toggle lives in the card's memory, so a fan that thaws after scrolling
+// back keeps what the user turned on.
+const memory = inject(CHART_MEMORY, null);
+const baselineKey = `${props.memoryKey}:baseline`;
+const showBaseline = ref(memory?.get(baselineKey) === true);
+watch(showBaseline, (on) => memory?.set(baselineKey, on));
 
 const layers = computed(() => fanLayers(props.data, { baseline: showBaseline.value, reveal: props.reveal }));
 const has = (id: string) => layers.value.some((l) => l.id === id);
+
+/** Whether sorted `xs` holds `v` (binary search: the x axis can be a million long). */
+function holds(xs: number[], v: number): boolean {
+  let lo = 0;
+  let hi = xs.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (xs[mid] === v) return true;
+    if (xs[mid]! < v) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return false;
+}
 
 const pick = <T extends FanLayer>(ls: FanLayer[], id: string) => ls.find((l) => l.id === id) as T | undefined;
 
@@ -94,7 +123,7 @@ function overlay(u: uPlot, tok: Tokens, ls: FanLayer[], xs: number[]): void {
     if (c80 && c95 && n >= 2) {
       const k = Math.max(1, Math.round((n - 1) * 0.66));
       const at = c80.x[k]!;
-      if (xs.includes(at)) {
+      if (holds(xs, at)) {
         const x = u.valToPos(at, "x", true);
         ctx.font = LABEL_FONT.replace("10px", `${10 * dpr}px`);
         ctx.textAlign = "center";
@@ -146,7 +175,8 @@ function overlay(u: uPlot, tok: Tokens, ls: FanLayer[], xs: number[]): void {
   ctx.restore();
 }
 
-const plot = useUplot(host, (tok) => {
+/** The layers' series on one x, in draw order: 95 lo/hi, 80 lo/hi, then the lines. */
+const aligned = computed(() => {
   const ls = layers.value;
   const c80 = pick<ContourLayer>(ls, "contour_80")!;
   const c95 = pick<ContourLayer>(ls, "contour_95")!;
@@ -161,10 +191,31 @@ const plot = useUplot(host, (tok) => {
     { x: c80.x, y: c80.hi },
     ...lines.map((l) => ({ x: l.x, y: l.y })),
   ]);
-  const contour = (label: string, c: ContourLayer): uPlot.Series => ({
-    label, stroke: tok[c.stroke], width: hair(), spanGaps: false, points: { show: false }, show: c.visible,
+  // Where each series has data on the shared x: the ranges and the forecast hold a
+  // horizon's worth of points at the end of a history that can be a million long.
+  const sources = [c95.x, c95.x, c80.x, c80.x, ...lines.map((l) => l.x)];
+  const bounds = sources.map((sx): [number, number] =>
+    sx.length ? [lowerBound(x, sx[0]!), lowerBound(x, sx[sx.length - 1]!)] : [0, -1],
+  );
+  return { ls, c80, c95, lines, x, ys, bounds };
+});
+
+const plot = useUplot(host, (tok) => {
+  const { ls, c80, c95, lines, x, ys, bounds } = aligned.value;
+  // uPlot's line builder looks for a series' first and last value by scanning from the
+  // window's edges; across a million empty history slots that scan is most of a redraw.
+  // Each series' builder starts at its own data instead.
+  const linear = uPlot.paths.linear!();
+  const bounded = (k: number): uPlot.Series.PathBuilder => (u, si, i0, i1) => {
+    const [a, b] = bounds[k]!;
+    const lo = Math.max(i0, a);
+    const hi = Math.min(i1, b);
+    return hi >= lo ? linear(u, si, lo, hi) : null;
+  };
+  const contour = (label: string, c: ContourLayer, k: number): uPlot.Series => ({
+    label, stroke: tok[c.stroke], width: hair(), spanGaps: false, points: { show: false }, show: c.visible, paths: bounded(k),
   });
-  const lineSeries = (l: LineLayer): uPlot.Series => {
+  const lineSeries = (l: LineLayer, k: number): uPlot.Series => {
     const stroke = withAlpha(tok[l.stroke]!, l.opacity);
     const w = l.width === "hair" ? hair() : props.compact ? Math.max(1, l.width * 0.8) : l.width;
     if (l.id === "revealed")
@@ -174,7 +225,10 @@ const plot = useUplot(host, (tok) => {
         label: l.legend ?? l.id, show: l.visible, stroke, width: 0, paths: () => null,
         points: { show: true, size: 5, width: 1, stroke, fill: stroke },
       };
-    return { label: l.legend ?? l.id, show: l.visible, stroke, width: w, dash: l.dash ?? undefined, spanGaps: false, points: { show: false } };
+    return {
+      label: l.legend ?? l.id, show: l.visible, stroke, width: w, dash: l.dash ?? undefined, spanGaps: false,
+      points: { show: false }, paths: bounded(4 + k),
+    };
   };
   const band = ls.find((l) => l.type === "band");
 
@@ -185,11 +239,14 @@ const plot = useUplot(host, (tok) => {
       tzDate: tzUTC,
       legend: { show: false },
       padding: [props.compact ? 10 : 18, 18, 0, 0],
-      cursor: { y: false, points: { show: false }, drag: { x: false, y: false } },
+      // The hovered index as is: uPlot's default searches every series for its nearest
+      // non-null point, and the range and forecast series are empty across the whole
+      // history (a million-long scan per series per pointer move). The tooltip skips gaps.
+      cursor: { y: false, points: { show: false }, drag: { x: false, y: false }, dataIdx: (_u, _s, idx) => idx },
       scales: { x: { time: true }, y: props.yRange ? { range: props.yRange } : {} },
       axes: sheetAxes(tok),
       bands: band && band.type === "band" ? [{ series: [4, 3], fill: tok[band.fill] }] : [],
-      series: [{}, contour("95 lo", c95), contour("95 hi", c95), contour("80 lo", c80), contour("80 hi", c80), ...lines.map(lineSeries)],
+      series: [{}, contour("95 lo", c95, 0), contour("95 hi", c95, 1), contour("80 lo", c80, 2), contour("80 hi", c80, 3), ...lines.map((l, i) => lineSeries(l, i))],
       hooks: {
         draw: [
           (u: uPlot) => {
@@ -216,7 +273,7 @@ const plot = useUplot(host, (tok) => {
       return rows.length ? { title: dateLabel(x[idx]!), rows } : null;
     },
   };
-});
+}, { zoom: true, window: () => fanWindow(layers.value), memoryKey: props.memoryKey });
 
 watch(() => [props.data, props.yRange, props.height, showBaseline.value, props.reveal], () => plot.redraw());
 

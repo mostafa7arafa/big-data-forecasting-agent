@@ -6,7 +6,7 @@
 import { computed, ref, watch } from "vue";
 import type uPlot from "uplot";
 import type { LineData } from "../../../lib/payload";
-import { toEpoch, dateLabel } from "../../../lib/chartTime";
+import { epochs, dateLabel } from "../../../lib/chartTime";
 import { formatCompact } from "../../../lib/format";
 import { align, sheetAxes, tzUTC, useUplot, withAlpha, type Tokens, type XRange } from "../../../composables/useUplot";
 import ChartTooltip from "../ChartTooltip.vue";
@@ -20,12 +20,16 @@ const props = withDefaults(
     yRange?: [number, number] | null;
     compact?: boolean;
     zoomable?: boolean;
+    /** This chart's key in the card's memory (a facet's name in small multiples). */
+    memoryKey?: string;
   }>(),
-  { stacked: false, height: 200, yRange: null, compact: false, zoomable: false },
+  { stacked: false, height: 200, yRange: null, compact: false, zoomable: false, memoryKey: "plot" },
 );
 const emit = defineEmits<{ range: [r: XRange]; drawn: [] }>();
 const host = ref<HTMLElement | null>(null);
 const series = computed(() => props.data.series);
+// Parsed and aligned once per payload, not on every theme or font redraw.
+const aligned = computed(() => align(series.value.map((s) => ({ x: epochs(s.x), y: s.y }))));
 
 function color(tok: Tokens, name: string, i: number, n: number): string {
   if (name === "other") return tok["--ink-2"]!;
@@ -41,7 +45,7 @@ const plot = useUplot(
   (tok) => {
     const ss = series.value;
     const n = ss.length;
-    const { x, ys } = align(ss.map((s) => ({ x: s.x.map(toEpoch), y: s.y })));
+    const { x, ys } = aligned.value;
     let drawn: V[][] = ys;
     if (props.stacked) {
       const sums = new Array<number>(x.length).fill(0);
@@ -94,7 +98,7 @@ const plot = useUplot(
       }),
     };
   },
-  props.zoomable ? { onRange: (r) => emit("range", r) } : {},
+  props.zoomable ? { onRange: (r) => emit("range", r), memoryKey: props.memoryKey } : {},
 );
 
 watch(() => [props.data, props.stacked, props.yRange, props.height], () => plot.redraw());

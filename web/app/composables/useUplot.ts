@@ -6,10 +6,11 @@
 // `redraw(tokens)` is the one way a chart is (re)drawn; the theme subscription calls it
 // through the returned object, so tests can spy on it.
 import uPlot from "uplot";
-import { onBeforeUnmount, onMounted, shallowRef, type Ref } from "vue";
+import { inject, onBeforeUnmount, onMounted, shallowRef, type InjectionKey, type Ref } from "vue";
 import { useTheme } from "./useTheme";
 import { formatCompact } from "../lib/format";
 import { timeTicks } from "../lib/chartTime";
+import { panBy, zoomAt, type View } from "../lib/chartZoom";
 
 export type Tokens = Record<string, string>;
 
@@ -85,13 +86,33 @@ export type XRange = { from: number; to: number } | null;
 
 export type PlotOptions = {
   /**
-   * Zoom and pan on the time axis: drag selects a range, shift+wheel (or a sideways
-   * wheel) pans, double-click returns to the full extent. Each move is applied locally
-   * at once and reported here (epoch seconds; null = full extent) so the card can ask
-   * the server for that window at the same width.
+   * Zoom and pan on the time axis, reported: each move is applied locally at once and
+   * reported here (epoch seconds; null = full extent) so the card can ask the server
+   * for that window at the same width. Implies `zoom`.
    */
   onRange?: (r: XRange) => void;
+  /**
+   * Local zoom and pan on the time axis: drag selects a range, ctrl+wheel (a trackpad
+   * pinch) zooms around the pointer, shift+wheel (or a sideways wheel) pans, and a
+   * double-click returns to the full extent. A plain wheel scrolls the page.
+   */
+  zoom?: boolean;
+  /** The x window the chart opens on (null: the full extent). Zooming out shows all. */
+  window?: () => View | null;
+  /** Where in the card's memory (CHART_MEMORY) the user's view is kept. */
+  memoryKey?: string;
 };
+
+/**
+ * A chart card's memory of its renderers' user state (the x view, the fan's baseline
+ * toggle). ChartCard provides it and outlives its renderers, which unmount while the
+ * card is frozen off screen (useFreeze); a thawed renderer reads its state back.
+ * Keys are "<memoryKey>:<what>"; small multiples key each facet by its name.
+ */
+export const CHART_MEMORY: InjectionKey<Map<string, unknown>> = Symbol("chart-memory");
+
+/** Ctrl+wheel zoom: a factor per wheel delta unit. */
+const ZOOM_PER_DELTA = 1.0015;
 
 export function useUplot(
   host: Ref<HTMLElement | null>,
@@ -100,14 +121,70 @@ export function useUplot(
 ): PlotHandle {
   const theme = useTheme();
   const tip = shallowRef<Tip | null>(null);
+  const interactive = !!options.onRange || !!options.zoom;
+  /** The user's x view: null opens on the default window, "full" on the whole extent. */
+  const memory = inject(CHART_MEMORY, null);
+  const viewKey = `${options.memoryKey ?? "plot"}:view`;
+  let view: View | "full" | null = (memory?.get(viewKey) as View | "full" | undefined) ?? null;
   let u: uPlot | null = null;
   let width = 0;
   let tok: Tokens = {};
   let ro: ResizeObserver | null = null;
   let off: (() => void) | null = null;
   let alive = true;
+  let raf = 0;
 
   const measure = () => Math.floor(host.value?.clientWidth || 0) || 600;
+
+  /** The x range on (re)build and on autoscale: the user's view, else the default window. */
+  function rangeX(dmin: number | null, dmax: number | null): uPlot.Range.MinMax {
+    if (view && view !== "full") return [view.min, view.max];
+    if (view === null) {
+      const w = options.window?.();
+      if (w) return [w.min, w.max];
+    }
+    if (dmin == null || dmax == null) return [dmin, dmax];
+    return dmin === dmax ? [dmin - 1, dmax + 1] : [dmin, dmax];
+  }
+
+  function extent(): View | null {
+    const xs = u?.data[0];
+    return xs && xs.length ? { min: xs[0]!, max: xs[xs.length - 1]! } : null;
+  }
+
+  /** Applies the view on the next frame: input events arrive faster than frames. */
+  function schedule(): void {
+    if (raf || typeof requestAnimationFrame === "undefined") {
+      if (!raf) apply();
+      return;
+    }
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      apply();
+    });
+  }
+  function apply(): void {
+    if (!u) return;
+    if (view === "full" || view === null) {
+      const e = extent();
+      const r = view === null ? rangeX(e?.min ?? null, e?.max ?? null) : [e?.min ?? null, e?.max ?? null];
+      if (r[0] != null && r[1] != null) u.setScale("x", { min: r[0], max: r[1] });
+    } else u.setScale("x", { min: view.min, max: view.max });
+  }
+
+  /** The view now on screen. */
+  function current(): View | null {
+    if (view && view !== "full") return view;
+    const sc = u?.scales.x;
+    return sc && sc.min != null && sc.max != null ? { min: sc.min, max: sc.max } : null;
+  }
+
+  function setView(next: View | null): void {
+    view = next ?? "full";
+    memory?.set(viewKey, view);
+    schedule();
+    options.onRange?.(next ? { from: next.min, to: next.max } : null);
+  }
 
   function mount(): void {
     const el = host.value;
@@ -139,8 +216,11 @@ export function useUplot(
       ];
     }
     let cursor = b.opts.cursor;
-    if (options.onRange) {
-      const report = options.onRange;
+    let scales = b.opts.scales;
+    if (interactive || options.window) {
+      scales = { ...scales, x: { ...scales?.x, range: (_self, dmin, dmax) => rangeX(dmin, dmax) } };
+    }
+    if (interactive) {
       cursor = { ...cursor, drag: { x: true, y: false, setScale: false } };
       hooks.setSelect = [
         ...(hooks.setSelect ?? []),
@@ -150,32 +230,43 @@ export function useUplot(
           const from = self.posToVal(left, "x");
           const to = self.posToVal(left + w, "x");
           self.setSelect({ left: 0, top: 0, width: 0, height: 0 }, false);
-          self.setScale("x", { min: from, max: to });
-          report({ from, to });
+          setView({ min: from, max: to });
         },
       ];
     }
-    u = new uPlot({ ...b.opts, cursor, hooks, width }, b.data, el);
+    u = new uPlot({ ...b.opts, scales, cursor, hooks, width }, b.data, el);
   }
 
   function onWheel(e: WheelEvent): void {
-    if (!u || !options.onRange) return;
+    if (!u || !interactive) return;
     const sideways = Math.abs(e.deltaX) > Math.abs(e.deltaY);
-    if (!e.shiftKey && !sideways) return; // a plain wheel scrolls the page
+    const zoom = e.ctrlKey || e.metaKey;
+    if (!e.shiftKey && !sideways && !zoom) return; // a plain wheel scrolls the page
     e.preventDefault();
-    const { min, max } = u.scales.x ?? {};
-    if (min == null || max == null) return;
+    const v = current();
+    if (!v) return;
+    // Server-backed charts may move past what they hold: the card fetches that window.
+    const bound = options.onRange ? null : extent();
+    if (zoom) {
+      const rect = u.over.getBoundingClientRect();
+      const anchor = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
+      setView(zoomAt(v, anchor, Math.pow(ZOOM_PER_DELTA, e.deltaY), bound, minSpan()));
+      return;
+    }
     const delta = sideways ? e.deltaX : e.deltaY;
-    const shift = ((max - min) * delta) / Math.max(1, u.bbox.width / (window.devicePixelRatio || 1));
-    u.setScale("x", { min: min + shift, max: max + shift });
-    options.onRange({ from: min + shift, to: max + shift });
+    const plotW = Math.max(1, u.bbox.width / (window.devicePixelRatio || 1));
+    setView(panBy(v, delta / plotW, bound));
+  }
+
+  /** Never zoom in closer than four data steps. */
+  function minSpan(): number {
+    const xs = u?.data[0];
+    return xs && xs.length > 1 ? (4 * (xs[xs.length - 1]! - xs[0]!)) / (xs.length - 1) : 0;
   }
 
   function onDblClick(): void {
-    if (!u || !options.onRange) return;
-    const xs = u.data[0];
-    if (xs.length) u.setScale("x", { min: xs[0]!, max: xs[xs.length - 1]! });
-    options.onRange(null);
+    if (!u || !interactive) return;
+    setView(null);
   }
 
   const handle: PlotHandle = {
@@ -191,7 +282,7 @@ export function useUplot(
 
   onMounted(() => {
     handle.redraw();
-    if (options.onRange && host.value) {
+    if (interactive && host.value) {
       host.value.addEventListener("wheel", onWheel, { passive: false });
       host.value.addEventListener("dblclick", onDblClick);
     }
@@ -222,6 +313,7 @@ export function useUplot(
   onBeforeUnmount(() => {
     alive = false;
     off?.();
+    if (raf) cancelAnimationFrame(raf);
     host.value?.removeEventListener("wheel", onWheel);
     host.value?.removeEventListener("dblclick", onDblClick);
     ro?.disconnect();
@@ -235,8 +327,78 @@ export function useUplot(
 /**
  * Aligns series with their own x arrays onto one sorted x. A position a series does
  * not have is `undefined` (uPlot joins over it); the series' own nulls stay null (a gap).
+ * Series whose x is strictly increasing (the server's) merge in one linear pass, and a
+ * lone one keeps its own arrays: a million points must not go through a Set and a sort.
  */
 export function align(series: { x: number[]; y: (number | null)[] }[]): { x: number[]; ys: (number | null | undefined)[][] } {
+  const increasing = (x: number[]) => {
+    for (let i = 0; i < x.length; i++) if (!Number.isFinite(x[i]!) || (i > 0 && !(x[i]! > x[i - 1]!))) return false;
+    return true;
+  };
+  if (!series.every((s) => increasing(s.x))) return alignGeneral(series);
+  if (series.length === 1) {
+    const s = series[0]!;
+    return { x: s.x, ys: [s.y.length === s.x.length ? s.y : s.x.map((_, i) => s.y[i] ?? null)] };
+  }
+  // The union of the distinct x arrays, merged pairwise (series often share one).
+  const distinct: number[][] = [];
+  for (const s of series) if (!distinct.some((d) => d === s.x)) distinct.push(s.x);
+  let x: number[] = [];
+  for (const d of distinct) x = mergeUnique(x, d);
+  const ys = series.map((s) => {
+    // A series on every position of the union (the history, usually) keeps its own y.
+    if (s.x.length === x.length && s.y.length === x.length) return s.y;
+    // Holes read as undefined, which uPlot joins over; not filling saves a pass per series.
+    const out: (number | null | undefined)[] = new Array(x.length);
+    if (!s.x.length) return out;
+    let k = lowerBound(x, s.x[0]!);
+    for (let i = 0; i < s.x.length; i++) {
+      const v = s.x[i]!;
+      while (x[k]! < v) k++;
+      out[k] = s.y[i] ?? null;
+    }
+    return out;
+  });
+  return { x, ys };
+}
+
+/** The first index of sorted `xs` not below `v`. */
+export function lowerBound(xs: number[], v: number): number {
+  let lo = 0;
+  let hi = xs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (xs[mid]! < v) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function mergeUnique(a: number[], b: number[]): number[] {
+  if (!a.length) return b; // read only: the caller never writes to the union
+  if (!b.length) return a;
+  // The usual case: one array after the other, perhaps sharing the joining point (the
+  // forecast starts at the origin's history point).
+  if (b[0]! >= a[a.length - 1]!) return a.concat(b[0] === a[a.length - 1] ? b.slice(1) : b);
+  if (a[0]! >= b[b.length - 1]!) return b.concat(a[0] === b[b.length - 1] ? a.slice(1) : a);
+  const out: number[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < a.length || j < b.length) {
+    const va = i < a.length ? a[i]! : Infinity;
+    const vb = j < b.length ? b[j]! : Infinity;
+    if (va < vb) out.push(a[i++]!);
+    else if (vb < va) out.push(b[j++]!);
+    else {
+      out.push(va);
+      i++;
+      j++;
+    }
+  }
+  return out;
+}
+
+function alignGeneral(series: { x: number[]; y: (number | null)[] }[]): { x: number[]; ys: (number | null | undefined)[][] } {
   const all = new Set<number>();
   for (const s of series) for (const v of s.x) if (Number.isFinite(v)) all.add(v);
   const x = [...all].sort((a, b) => a - b);

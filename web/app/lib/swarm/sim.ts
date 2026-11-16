@@ -9,8 +9,15 @@ import type { SwarmState } from "./states";
 export const DOTS = 300;
 /** Dots on the small canvas beside an answer: fewer, or they smudge into a clump. */
 export const SMALL_DOTS = 120;
-/** Dots in each eye of the idle and settled poses. */
-export const EYE_DOTS = 11;
+/** Dots in each eye of the idle and settled poses: dense enough to read at a glance. */
+export const EYE_DOTS = 14;
+/**
+ * Eye dots on the large canvas are drawn a size up from the body's (1.55 px), so the eyes read on
+ * the start screen; still separate points, never a filled disc.
+ */
+export const EYE_RADIUS = { large: 2.2, small: 0.8 } as const;
+/** The large canvas (CSS px): the start screen and an empty thread. */
+export const LARGE_BOX = { w: 240, h: 180 } as const;
 /** Spring stiffness (rad/s): critical damping settles in a little under 400 ms. */
 export const STIFFNESS = 14;
 /** The default seed: the same creature on every load. */
@@ -73,8 +80,8 @@ const clamp01 = (u: number) => (u < 0 ? 0 : u > 1 ? 1 : u);
 
 /**
  * The target pose of a state: `n` dots as x, y pairs inside `size`. Deterministic for
- * a seed. In `idle` (and `done`) the last `2 * EYE_DOTS` dots are the eyes: the first
- * `EYE_DOTS` of them the left eye, the next `EYE_DOTS` the right.
+ * a seed. In `idle` and `done` a run of `2 * EYE_DOTS` dots are the eyes (see eyeDots):
+ * the first `EYE_DOTS` of them the left eye, the next `EYE_DOTS` the right.
  */
 export function targets(state: SwarmState, n: number, size: Size, seed: number = SEED): Float32Array {
   const out = new Float32Array(Math.max(0, n) * 2);
@@ -180,7 +187,7 @@ export function targets(state: SwarmState, n: number, size: Size, seed: number =
     }
     case "done": {
       // The same volume, smaller and denser toward its middle, with a smile under the eyes.
-      const smile = Math.min(10, Math.max(0, n - eyes));
+      const smile = Math.min(SMILE_DOTS, Math.max(0, n - eyes));
       const body = n - eyes - smile;
       const strays = Math.round(body * STRAYS * 0.5);
       for (let i = 0; i < body; i++) {
@@ -215,6 +222,24 @@ export function targets(state: SwarmState, n: number, size: Size, seed: number =
       return out;
     }
   }
+}
+
+/** Dots in the settled pose's smile, drawn after its eyes. */
+const SMILE_DOTS = 10;
+
+/**
+ * The index range [from, to) of the eye dots in a state's pose, or null when the pose
+ * has no eyes: in `idle` the last 2 * EYE_DOTS dots, in `done` the ones before its smile.
+ */
+export function eyeDots(state: SwarmState, n: number): [number, number] | null {
+  const eyes = EYE_DOTS * 2;
+  if (n < eyes) return null;
+  if (state === "idle") return [n - eyes, n];
+  if (state === "done") {
+    const smile = Math.min(SMILE_DOTS, n - eyes);
+    return [n - eyes - smile, n - smile];
+  }
+  return null;
 }
 
 /** A dot set at rest: no velocity, a stiffness within a tenth of the nominal one. */

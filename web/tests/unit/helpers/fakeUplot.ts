@@ -8,7 +8,11 @@ export class FakeUPlot {
   static paths = { bars: () => () => null, linear: () => () => null };
   root = document.createElement("div");
   over = document.createElement("div");
-  ctx = {} as CanvasRenderingContext2D;
+  // Any drawing call is a no-op (the fan's overlay draws through the context).
+  ctx = new Proxy({} as Record<string, unknown>, {
+    get: (t, k) => (k in t ? t[k as string] : () => ({ width: 0 })),
+    set: (t, k, v) => ((t[k as string] = v), true),
+  }) as unknown as CanvasRenderingContext2D;
   bbox = { left: 0, top: 0, width: 100, height: 100 };
   cursor = { idx: null as number | null, left: -1, top: -1 };
   select = { left: 0, width: 0, top: 0, height: 0 };
@@ -20,6 +24,7 @@ export class FakeUPlot {
     public data: any,
     target: HTMLElement,
   ) {
+    this.root.appendChild(document.createElement("canvas"));
     this.root.appendChild(this.over);
     target.appendChild(this.root);
     instances.push(this);

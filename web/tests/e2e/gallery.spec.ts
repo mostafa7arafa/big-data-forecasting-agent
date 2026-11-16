@@ -46,6 +46,14 @@ test("gallery: every implemented kind in both themes matches its golden, with no
     for (const k of [...IMPLEMENTED, ...STATES]) {
       const frame = page.locator(`section[data-theme=${t}] .lab-charts__frame[data-kind=${k}]`);
       await frame.scrollIntoViewIfNeeded();
+      // Off-screen cards are frozen to images (useFreeze): the capture is of the card
+      // thawed and drawn afresh.
+      const card = frame.locator(".chart-card");
+      if ((await card.count()) && (await card.getAttribute("data-state")) === "ready") {
+        await expect(card).not.toHaveAttribute("data-frozen");
+        await expect(card).toHaveAttribute("data-drawn", "true");
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      }
       await expect(frame).toHaveScreenshot(`${k}-${t}.png`);
     }
   }

@@ -6,7 +6,7 @@
 // dashed, the baseline is faint and dotted, replay actuals are points. Colours are
 // token names, resolved against the current theme at draw time.
 import type { ChartPayload, FanData, Num } from "./payload";
-import { toEpoch } from "./chartTime";
+import { epochs, toEpoch } from "./chartTime";
 import { revealLayer, type RevealSeries } from "./reveal";
 
 export type Token = "--ink" | "--ink-2" | "--red" | "--water" | "--contour" | "--wood" | "--paper" | "--rule";
@@ -57,7 +57,7 @@ export type FanOptions = {
   reveal?: RevealSeries | null;
 };
 
-const xs = (iso: string[]) => iso.map(toEpoch);
+const xs = (iso: string[]) => epochs(iso);
 
 /**
  * Layers in draw order, bottom to top: woodland band (80), contours 80 and 95,
@@ -102,7 +102,7 @@ export function fanLayers(source: FanPayload | FanData, opts: FanOptions = {}): 
   const line = (l: Omit<LineLayer, "type" | "visible" | "opacity" | "points" | "dash"> & Partial<LineLayer>): LineLayer => ({
     type: "line", visible: true, opacity: 1, points: false, dash: null, ...l,
   });
-  layers.push(line({ id: "history", legend: "history", x: hx, y: [...d.history.y], stroke: "--ink", width: 2 }));
+  layers.push(line({ id: "history", legend: "history", x: hx, y: d.history.y, stroke: "--ink", width: 2 }));
   layers.push(line({ id: "forecast", legend: "forecast", x: fX, y: lead(f.yhat), stroke: "--red", width: 2.5 }));
   if (d.last_year)
     layers.push(line({ id: "last_year", legend: "last year", x: xs(d.last_year.x), y: [...d.last_year.y], stroke: "--water", width: 1.5, dash: [4, 3] }));
@@ -123,4 +123,39 @@ export function fanLayers(source: FanPayload | FanData, opts: FanOptions = {}): 
       label: `origin ${new Date(originAt * 1000).toISOString().slice(0, 10)}`, triangle: true,
     });
   return layers;
+}
+
+/** History periods a fan opens on, at most. */
+export const WINDOW_HISTORY = 24;
+/** The horizon's least share of the default window's width. */
+export const WINDOW_HORIZON_SHARE = 0.2;
+
+/**
+ * The x window (epoch seconds) a fan opens on, or null for the full extent. A short
+ * horizon after a long history would draw the fan as a sliver at the right edge, so
+ * the window keeps the most recent history (at most WINDOW_HISTORY periods, fewer if
+ * needed) with the horizon taking at least WINDOW_HORIZON_SHARE of the width. Months
+ * differ in length, so the share is met within half a percent.
+ */
+export function fanWindow(layers: FanLayer[]): { min: number; max: number } | null {
+  const history = layers.find((l): l is LineLayer => l.id === "history");
+  const forecast = layers.find((l): l is LineLayer => l.id === "forecast");
+  const origin = layers.find((l): l is RuleLayer => l.type === "rule" && l.id === "origin");
+  if (!history || !forecast || !origin || forecast.x.length === 0) return null;
+  const max = forecast.x[forecast.x.length - 1]!;
+  const at = origin.at;
+  if (!(max > at)) return null;
+  const hx = history.x;
+  let oi = -1;
+  for (let i = hx.length - 1; i >= 0; i--)
+    if (hx[i]! <= at) {
+      oi = i;
+      break;
+    }
+  if (oi <= 0) return null;
+  const share = (k: number) => (max - at) / (max - hx[oi - k]!);
+  let k = Math.min(WINDOW_HISTORY, oi);
+  while (k > 1 && share(k) < WINDOW_HORIZON_SHARE - 0.005) k--;
+  if (k === oi) return null; // the full history already leaves the horizon its share
+  return { min: hx[oi - k]!, max };
 }

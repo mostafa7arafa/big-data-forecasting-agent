@@ -1,17 +1,30 @@
 <script setup lang="ts">
-// Renderer perf harness (Plan W2 Task 1). Lab only: /lab/perf?points=<n>
+// Performance harness (Plan W2 Tasks 1 and 10). Lab only. Three modes:
 //
-// Generates <n> points (a seeded random walk on a minute-resolution time axis) in
-// memory, mounts one uPlot line chart and records, in window.__perf:
-//   genMs     data generation (not part of the render budget)
-//   renderMs  mount to the first completed draw, closed by a 1-pixel readback so
-//             queued raster work is included
-// The spike also measured a WebGL candidate (webgl-plot); it was removed after the
-// decision recorded in docs/superpowers/plans/2026-11-15-plan-w2-followups.md.
-// Pan and zoom: drag pans, wheel zooms around the pointer. Redraws are coalesced
-// into requestAnimationFrame; __perf.startFrames()/stopFrames() count frames and
-// redraws over a scripted sequence (driven by tests/e2e/perf.spec.ts).
-import { onBeforeUnmount, onMounted, ref } from "vue";
+//   /lab/perf?renderer=line&points=<n>   the real Line renderer
+//   /lab/perf?renderer=fan&points=<n>    the real ForecastFan renderer (n history points)
+//   /lab/perf?thread=<n>                 n ChartCards from the payload fixtures, mixed kinds,
+//                                        in a panel that scrolls (as the chat column does)
+//
+// Renderer modes build a payload of the chart contract in memory (ISO-string x, as the
+// server sends it: a seeded random walk on a minute axis) and record in window.__perf:
+//   genMs     payload generation (not part of the render budget)
+//   renderMs  from handing the payload to the renderer to its first completed draw,
+//             closed by a 1-pixel readback so queued raster work counts. It includes
+//             what the renderer does to a payload: ISO parsing, alignment, the fan's
+//             layers, uPlot's build and draw.
+// Pan and zoom go through the renderer's own input handlers (ctrl+wheel zoom,
+// shift+wheel pan, double-click full extent); __perf.startFrames()/stopFrames() count
+// requestAnimationFrame frames and the renderer's draws over a scripted sequence
+// (tests/e2e/perf.spec.ts). Thread mode is driven by tests/e2e/scroll.spec.ts.
+// The Task 1 spike drew raw uPlot and webgl-plot here; its numbers are kept in
+// docs/superpowers/plans/2026-11-15-plan-w2-followups.md.
+import { onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
+import Line from "../../components/charts/renderers/Line.vue";
+import ForecastFan from "../../components/charts/renderers/ForecastFan.vue";
+import ChartCard from "../../components/charts/ChartCard.vue";
+import type { FanData, LineData } from "../../lib/payload";
+import { rememberGeometry } from "../../lib/geo";
 
 interface FrameStats {
   frames: number;
@@ -19,15 +32,15 @@ interface FrameStats {
   ms: number;
   fps: number;
   maxGapMs: number;
-  view: [number, number];
 }
 
 interface PerfRecord {
+  renderer: string;
   points: number;
   genMs: number;
   renderMs: number | null;
   ready: boolean;
-  view: () => [number, number];
+  draws: () => number;
   startFrames: () => void;
   stopFrames: () => FrameStats;
 }
@@ -40,16 +53,16 @@ declare global {
 
 const labEnabled = Boolean(useRuntimeConfig().public.lab);
 const route = useRoute();
+const threadParam = Number(route.query.thread ?? NaN);
+const threadCount = Number.isFinite(threadParam) && threadParam > 0 ? Math.min(200, Math.floor(threadParam)) : 0;
+const rendererKind = route.query.renderer === "fan" ? "fan" : "line";
 const pointsParam = Number(route.query.points ?? 100_000);
 const pointCount = Number.isFinite(pointsParam) && pointsParam >= 2 ? Math.floor(pointsParam) : 100_000;
 
-const host = ref<HTMLDivElement | null>(null);
-const status = ref("rendering…");
-
-const WIDTH = 960;
 const HEIGHT = 360;
-const START_EPOCH_S = 1_700_000_000; // fixed origin so runs are identical
-const STEP_S = 60;
+const START_MS = Date.UTC(2023, 10, 14, 22, 13, 0); // fixed origin so runs are identical
+const STEP_MS = 60_000;
+const HORIZON = 120; // forecast steps after the history (fan mode)
 
 // mulberry32: small, fast, seeded.
 function rng(seed: number): () => number {
@@ -63,35 +76,72 @@ function rng(seed: number): () => number {
   };
 }
 
-function generate(n: number): { xs: Float64Array; ys: Float64Array } {
+const iso = (ms: number) => new Date(ms).toISOString().slice(0, 19);
+
+function walk(n: number): { x: string[]; y: number[] } {
   const next = rng(20261115);
-  const xs = new Float64Array(n);
-  const ys = new Float64Array(n);
-  let y = 0;
+  const x = new Array<string>(n);
+  const y = new Array<number>(n);
+  let v = 1000;
   for (let i = 0; i < n; i++) {
-    xs[i] = START_EPOCH_S + i * STEP_S;
-    y += next() - 0.5;
-    ys[i] = y;
+    x[i] = iso(START_MS + i * STEP_MS);
+    v += next() - 0.5;
+    y[i] = v;
   }
-  return { xs, ys };
+  return { x, y };
 }
 
-interface Mounted {
-  setView: (min: number, max: number) => void;
-  destroy: () => void;
+function linePayload(n: number): LineData {
+  const { x, y } = walk(n);
+  return { series: [{ name: "value", x, y }] };
 }
 
-let mounted: Mounted | null = null;
+function fanPayload(n: number): FanData {
+  const h = walk(n);
+  const last = h.y[n - 1]!;
+  const fx: string[] = [];
+  const yhat: number[] = [];
+  const lo80: number[] = [];
+  const hi80: number[] = [];
+  const lo95: number[] = [];
+  const hi95: number[] = [];
+  for (let i = 1; i <= HORIZON; i++) {
+    fx.push(iso(START_MS + (n - 1 + i) * STEP_MS));
+    const s = Math.sqrt(i) * 0.6;
+    yhat.push(last);
+    lo80.push(last - 1.28 * s);
+    hi80.push(last + 1.28 * s);
+    lo95.push(last - 1.96 * s);
+    hi95.push(last + 1.96 * s);
+  }
+  return {
+    series_id: "perf",
+    history: h,
+    forecast: { x: fx, yhat, lo_80: lo80, hi_80: hi80, lo_95: lo95, hi_95: hi95 },
+    origin: h.x[n - 1]!,
+    last_year: null,
+    baseline: null,
+    replay: null,
+    model: null,
+    scorecard: { mase: null, relative_mae: null, coverage_80: null, coverage_95: null },
+  } as unknown as FanData;
+}
+
+// --- renderer modes -------------------------------------------------------------
+const lineData = shallowRef<LineData | null>(null);
+const fanData = shallowRef<FanData | null>(null);
+const host = ref<HTMLDivElement | null>(null);
+const status = ref("rendering…");
+
 let rafId = 0;
-let dirty = false;
 let counting = false;
 let frames = 0;
-let redraws = 0;
+let draws = 0;
+let drawsAtStart = 0;
 let countStart = 0;
 let lastFrameAt = 0;
 let maxGapMs = 0;
-let view: [number, number] = [0, 1];
-let full: [number, number] = [0, 1];
+let firstDraw: ((at: number) => void) | null = null;
 
 function frameLoop(now: number): void {
   if (counting) {
@@ -99,143 +149,123 @@ function frameLoop(now: number): void {
     if (lastFrameAt > 0) maxGapMs = Math.max(maxGapMs, now - lastFrameAt);
     lastFrameAt = now;
   }
-  if (dirty && mounted) {
-    dirty = false;
-    mounted.setView(view[0], view[1]);
-    if (counting) redraws++;
-  }
   rafId = requestAnimationFrame(frameLoop);
 }
 
-function setView(min: number, max: number): void {
-  const span = Math.max(max - min, STEP_S * 4);
-  const fullSpan = full[1] - full[0];
-  const clampedSpan = Math.min(span, fullSpan);
-  const lo = Math.max(full[0], Math.min(min, full[1] - clampedSpan));
-  if (lo === view[0] && lo + clampedSpan === view[1]) return; // clamped: nothing to redraw
-  view = [lo, lo + clampedSpan];
-  dirty = true;
+function onDrawn(): void {
+  draws++;
+  if (firstDraw) {
+    const resolve = firstDraw;
+    firstDraw = null;
+    host.value?.querySelector("canvas")?.getContext("2d")?.getImageData(0, 0, 1, 1); // flush queued raster work
+    resolve(performance.now());
+  }
 }
 
-async function mountUplot(xs: Float64Array, ys: Float64Array, el: HTMLElement, t0: number): Promise<number> {
-  const { default: uPlot } = await import("uplot");
-  await import("uplot/dist/uPlot.min.css");
-  return new Promise<number>((resolve) => {
-    let first = true;
-    const chart = new uPlot(
-      {
-        width: WIDTH,
-        height: HEIGHT,
-        legend: { show: false },
-        cursor: { drag: { x: false, y: false, setScale: false }, points: { show: false } },
-        scales: { x: { time: true } },
-        series: [{}, { stroke: "#1d1d1b", width: 1 }],
-        hooks: {
-          draw: [
-            (u) => {
-              if (!first) return;
-              first = false;
-              u.ctx.getImageData(0, 0, 1, 1); // flush queued raster work
-              resolve(performance.now() - t0);
-            },
-          ],
-        },
-      },
-      [xs as unknown as number[], ys as unknown as number[]],
-      el,
-    );
-    mounted = {
-      setView: (min, max) => chart.setScale("x", { min, max }),
-      destroy: () => chart.destroy(),
-    };
-  });
-}
-
-// --- pointer input -------------------------------------------------------------
-let dragX: number | null = null;
-
-function onPointerDown(e: PointerEvent): void {
-  dragX = e.clientX;
-}
-function onPointerMove(e: PointerEvent): void {
-  if (dragX === null) return;
-  const dx = e.clientX - dragX;
-  dragX = e.clientX;
-  const perPx = (view[1] - view[0]) / WIDTH;
-  setView(view[0] - dx * perPx, view[1] - dx * perPx);
-}
-function onPointerUp(): void {
-  dragX = null;
-}
-function onWheel(e: WheelEvent): void {
-  e.preventDefault();
-  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-  const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-  const anchor = view[0] + frac * (view[1] - view[0]);
-  const factor = Math.pow(1.0015, e.deltaY);
-  setView(anchor - (anchor - view[0]) * factor, anchor + (view[1] - anchor) * factor);
-}
-
-onMounted(async () => {
-  if (!labEnabled || !host.value) return;
+async function runRenderer(): Promise<void> {
   const g0 = performance.now();
-  const { xs, ys } = generate(pointCount);
+  const payload = rendererKind === "fan" ? fanPayload(pointCount) : linePayload(pointCount);
   const genMs = performance.now() - g0;
-  full = [xs[0]!, xs[pointCount - 1]!];
-  view = [full[0], full[1]];
-
   const record: PerfRecord = {
+    renderer: rendererKind,
     points: pointCount,
     genMs,
     renderMs: null,
     ready: false,
-    view: () => [view[0], view[1]],
+    draws: () => draws,
     startFrames: () => {
       frames = 0;
-      redraws = 0;
       maxGapMs = 0;
       lastFrameAt = 0;
+      drawsAtStart = draws;
       counting = true;
       countStart = performance.now();
     },
     stopFrames: () => {
       counting = false;
       const ms = performance.now() - countStart;
-      return { frames, redraws, ms, fps: (frames * 1000) / ms, maxGapMs, view: [view[0], view[1]] };
+      return { frames, redraws: draws - drawsAtStart, ms, fps: (frames * 1000) / ms, maxGapMs };
     },
   };
   window.__perf = record;
-
+  // Let the generation's garbage settle before the clock starts.
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const drawn = new Promise<number>((r) => (firstDraw = r));
   const t0 = performance.now();
-  const el = host.value;
-  record.renderMs = await mountUplot(xs, ys, el, t0);
+  if (rendererKind === "fan") fanData.value = payload as FanData;
+  else lineData.value = payload as LineData;
+  record.renderMs = (await drawn) - t0;
   record.ready = true;
-  status.value = `uPlot: ${pointCount.toLocaleString("en-US")} points, first draw ${record.renderMs.toFixed(1)} ms`;
+  status.value = `${rendererKind}: ${pointCount.toLocaleString("en-US")} points, first draw ${record.renderMs.toFixed(1)} ms`;
   rafId = requestAnimationFrame(frameLoop);
+}
+
+// --- thread mode ----------------------------------------------------------------
+const THREAD_KINDS = [
+  "line", "forecast_fan", "bar", "heatmap", "small_multiples", "area",
+  "map", "scatter", "histogram", "kpi", "box",
+] as const;
+const thread = shallowRef<{ key: string; payload: unknown }[] | null>(null);
+
+function square(x: number, name: string) {
+  return {
+    type: "Feature" as const,
+    properties: { area: name },
+    geometry: { type: "Polygon" as const, coordinates: [[[x, 0], [x, 1], [x + 1, 1], [x + 1, 0], [x, 0]]] },
+  };
+}
+
+async function runThread(): Promise<void> {
+  const loaders = import.meta.glob<Record<string, unknown>>("../../../../tests/fixtures/charts/*.json", { import: "default" });
+  const fixtures: Record<string, Record<string, unknown>> = {};
+  for (const [path, load] of Object.entries(loaders)) fixtures[path.split("/").pop()!.replace(/\.json$/, "")] = await load();
+  rememberGeometry("demo", "areas", { type: "FeatureCollection", features: [square(0, "A"), square(2, "B"), square(4, "C")] });
+  const kpiTrend = JSON.parse(JSON.stringify(fixtures.kpi)) as Record<string, any>;
+  const s = (fixtures.line as any).data.series[0];
+  kpiTrend.data.trend = { x: s.x, y: s.y };
+  const items: { key: string; payload: unknown }[] = [];
+  for (let i = 0; i < threadCount; i++) {
+    const kind = THREAD_KINDS[i % THREAD_KINDS.length]!;
+    const p = kind === "kpi" ? kpiTrend : fixtures[kind];
+    items.push({ key: `${i}-${kind}`, payload: { ...p, title: `${i + 1}. ${(p as { title: string }).title}` } });
+  }
+  thread.value = items;
+}
+
+onMounted(() => {
+  if (!labEnabled) return;
+  if (threadCount) void runThread();
+  else void runRenderer();
 });
 
 onBeforeUnmount(() => {
   cancelAnimationFrame(rafId);
-  mounted?.destroy();
-  mounted = null;
   delete window.__perf;
 });
 </script>
 
 <template>
-  <main v-if="labEnabled" class="lab-perf">
+  <main v-if="labEnabled && threadCount" class="lab-thread" data-testid="thread">
+    <header class="lab-thread__head">
+      <h1>Thread of {{ threadCount }} charts</h1>
+      <p class="label">illustrative data — the backend's payload fixtures, repeated</p>
+    </header>
+    <!-- Scrolls in its own panel, as the workspace's chat column does. -->
+    <div class="lab-thread__scroller" data-testid="thread-scroller">
+      <div class="lab-thread__column">
+        <article v-for="item in thread ?? []" :key="item.key" class="lab-thread__answer">
+          <ChartCard :payload="item.payload" />
+        </article>
+      </div>
+    </div>
+  </main>
+  <main v-else-if="labEnabled" class="lab-perf">
     <h1>Renderer perf</h1>
     <p class="label">illustrative data — a seeded random walk generated in the browser</p>
-    <div
-      ref="host"
-      class="chart-host"
-      data-testid="chart-host"
-      @pointerdown="onPointerDown"
-      @pointermove="onPointerMove"
-      @pointerup="onPointerUp"
-      @pointerleave="onPointerUp"
-      @wheel="onWheel"
-    />
+    <div ref="host" class="chart-host" data-testid="chart-host">
+      <Line v-if="lineData" :data="lineData" :height="HEIGHT" zoomable @drawn="onDrawn" />
+      <ForecastFan v-else-if="fanData" :data="fanData" :height="HEIGHT" @drawn="onDrawn" />
+    </div>
     <p class="status" data-testid="status">{{ status }}</p>
   </main>
   <main v-else class="lab-disabled" data-testid="lab-disabled">
@@ -246,18 +276,34 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .lab-perf,
+.lab-thread,
 .lab-disabled {
   padding: 24px;
-  font-family: system-ui, sans-serif;
+  background: var(--paper);
+  color: var(--ink);
 }
 .label {
   font-size: 12px;
-  color: #55544f;
+  color: var(--ink-2);
 }
 .chart-host {
   width: 960px;
-  height: 360px;
-  touch-action: none;
+  min-height: 360px;
   user-select: none;
+}
+.lab-thread {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 0;
+}
+.lab-thread__head { flex: none; padding-bottom: 12px; }
+.lab-thread__scroller { flex: 1; min-height: 0; overflow-y: auto; }
+.lab-thread__column {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  max-width: 760px;
+  margin: 16px auto 0;
 }
 </style>

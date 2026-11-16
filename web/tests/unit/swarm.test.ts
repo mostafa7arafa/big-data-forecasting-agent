@@ -26,6 +26,9 @@ import {
   settled,
   stepDots,
   targets,
+  eyeDots,
+  EYE_RADIUS,
+  LARGE_BOX,
   type Body,
 } from "../../app/lib/swarm/sim";
 import { swarmStateFor, type StreamChunk, type SwarmState } from "../../app/lib/swarm/states";
@@ -190,6 +193,29 @@ describe("targets", () => {
     expect(Math.abs(l[1] - r[1])).toBeLessThan(2);
     // In the upper third of the body.
     expect(l[1]).toBeLessThan(BOX.h * 0.5);
+  });
+
+  it("makes the idle eyes legible: more dots, drawn a size up, only where there are eyes", () => {
+    expect(EYE_DOTS).toBeGreaterThanOrEqual(13);
+    // The eye dots are drawn larger than the body's, but still as dots, not a filled disc.
+    expect(EYE_RADIUS.large).toBeGreaterThan(1.55 * 1.2);
+    expect(EYE_RADIUS.large).toBeLessThan(3);
+    expect(EYE_RADIUS.small).toBe(0.8); // the small swarm beside an answer is unchanged
+    // Which dots are eyes: the last 2 * EYE_DOTS in the poses with eyes, none elsewhere.
+    expect(eyeDots("idle", 300)).toEqual([300 - 2 * EYE_DOTS, 300]);
+    // The settled pose puts its smile (10 dots) after the eyes.
+    expect(eyeDots("done", 120)).toEqual([120 - 2 * EYE_DOTS - 10, 120 - 10]);
+    const t = targets("done", 120, BOX, SEED);
+    const [a] = eyeDots("done", 120)!;
+    expect(t[(a + 1) * 2 + 1]!).toBeLessThan(BOX.h * 0.5); // an eye, high in the body
+    for (const s of ["thinking", "querying", "forecasting", "comparing", "heatmap", "unsure"] as const)
+      expect(eyeDots(s, 300), s).toBeNull();
+    expect(eyeDots("idle", 2 * EYE_DOTS - 1)).toBeNull();
+  });
+
+  it("draws the start-screen swarm larger than it was (160 × 120)", () => {
+    expect(LARGE_BOX.w).toBeGreaterThanOrEqual(220);
+    expect(LARGE_BOX.h / LARGE_BOX.w).toBeCloseTo(0.75, 2);
   });
 
   it("fills the body as a volume, not a ring around its edge", () => {
@@ -562,7 +588,7 @@ describe("Swarm.vue", () => {
 
     const drawn = ctx.points.slice(first.length);
     expect(drawn.length).toBe(DOTS);
-    const t = targets("forecasting", DOTS, BOX, SEED);
+    const t = targets("forecasting", DOTS, LARGE_BOX, SEED);
     for (let i = 0; i < DOTS; i++) {
       expect(drawn[i]![0], `dot ${i}`).toBeCloseTo(t[i * 2]!, 2);
       expect(drawn[i]![1], `dot ${i}`).toBeCloseTo(t[i * 2 + 1]!, 2);

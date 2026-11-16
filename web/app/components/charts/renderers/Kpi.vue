@@ -6,7 +6,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import type uPlot from "uplot";
 import type { Num, XY } from "../../../lib/payload";
-import { toEpoch, dateLabel } from "../../../lib/chartTime";
+import { epochs, dateLabel } from "../../../lib/chartTime";
 import { formatCompact } from "../../../lib/format";
 import { align, tzUTC, useUplot } from "../../../composables/useUplot";
 import ChartTooltip from "../ChartTooltip.vue";
@@ -27,7 +27,7 @@ const change = computed(() => {
 const host = ref<HTMLElement | null>(null);
 const plot = useUplot(host, (tok) => {
   const t = props.data.trend!;
-  const { x, ys } = align([{ x: t.x.map(toEpoch), y: t.y }]);
+  const { x, ys } = align([{ x: epochs(t.x), y: t.y }]);
   return {
     data: [x, ...ys] as uPlot.AlignedData,
     opts: {

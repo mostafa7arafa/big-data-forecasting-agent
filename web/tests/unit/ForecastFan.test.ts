@@ -1,7 +1,7 @@
 // The forecast fan's draw plan (Plan W2 Task 5), checked as data, not pixels:
 // fanLayers(payload) lists the layers in order with their colour roles and forms.
 import { describe, expect, it } from "vitest";
-import { fanLayers, type FanLayer, type LineLayer } from "../../app/lib/fan";
+import { fanLayers, fanWindow, type FanLayer, type LineLayer } from "../../app/lib/fan";
 import { parsePayload } from "../../app/lib/payload";
 import { timeTicks, toEpoch } from "../../app/lib/chartTime";
 import { fixture } from "./helpers/fixtures";
@@ -136,5 +136,65 @@ describe("timeTicks", () => {
     expect(timeTicks([t("2024-01-01T22:00:00"), t("2024-01-02T00:00:00"), t("2024-01-02T02:00:00")], 7200)).toEqual([
       "Jan 1 22:00", "Jan 2", "02:00",
     ]);
+  });
+});
+
+describe("fanWindow (the default x window)", () => {
+  const MONTH = (y: number, m: number) => `${y}-${String(m).padStart(2, "0")}-01T00:00:00`;
+  const months = (from: [number, number], n: number) =>
+    Array.from({ length: n }, (_, i) => {
+      const k = from[1] - 1 + i;
+      return MONTH(from[0] + Math.floor(k / 12), (k % 12) + 1);
+    });
+  /** A fan with `hist` monthly history points from 2022-01 and `h` forecast months after them. */
+  const shaped = (hist: number, h: number) =>
+    fan((j) => {
+      const hx = months([2022, 1], hist);
+      const fx = months([2022, 1], hist + h).slice(hist);
+      j.data.history = { x: hx, y: hx.map((_: string, i: number) => 100 + i) };
+      j.data.origin = hx[hx.length - 1];
+      const v = fx.map(() => 150);
+      j.data.forecast = { x: fx, yhat: v, lo_80: v, hi_80: v, lo_95: v, hi_95: v };
+      j.data.last_year = null;
+      j.data.replay = null;
+      j.data.baseline = null;
+    });
+  const share = (w: { min: number; max: number }, originIso: string) => (w.max - toEpoch(originIso)) / (w.max - w.min);
+
+  it("opens a 1-month forecast after 45 months of history on a short window, the horizon at least a fifth", () => {
+    const p = shaped(45, 1);
+    const w = fanWindow(fanLayers(p))!;
+    expect(w).not.toBeNull();
+    expect(w.max).toBe(toEpoch(p.data.forecast.x.at(-1)!));
+    expect(share(w, p.data.origin!)).toBeGreaterThanOrEqual(0.19);
+    // Still some history to read the forecast against.
+    expect(w.min).toBeLessThan(toEpoch(p.data.origin!));
+    expect(w.min).toBeGreaterThanOrEqual(toEpoch(p.data.history.x[0]!));
+  });
+
+  it("keeps at most 24 periods of history", () => {
+    const p = shaped(45, 12);
+    const w = fanWindow(fanLayers(p))!;
+    expect(w.min).toBe(toEpoch(p.data.history.x[44 - 24]!));
+    expect(share(w, p.data.origin!)).toBeGreaterThanOrEqual(0.19);
+  });
+
+  it("shows the full extent when it already gives the horizon its share", () => {
+    expect(fanWindow(fanLayers(shaped(12, 6)))).toBeNull();
+    expect(fanWindow(fanLayers(shaped(3, 1)))).toBeNull();
+  });
+
+  it("windows the payload fixture (3 months after 24) to a fifth or more", () => {
+    const p = fan();
+    const w = fanWindow(fanLayers(p))!;
+    expect(w).not.toBeNull();
+    expect(share(w, p.data.origin!)).toBeGreaterThanOrEqual(0.19);
+    expect(share(w, p.data.origin!)).toBeLessThan(0.5);
+  });
+
+  it("has no window without a forecast", () => {
+    const p = shaped(30, 1);
+    p.data.forecast = { x: [], yhat: [], lo_80: [], hi_80: [], lo_95: [], hi_95: [] };
+    expect(fanWindow(fanLayers(p))).toBeNull();
   });
 });
