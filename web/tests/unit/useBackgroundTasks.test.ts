@@ -39,7 +39,7 @@ function streamOf(chunks: unknown[]) {
   return { fn, signals };
 }
 
-const turn = (over: Partial<Turn>): Turn => ({ question: "q", answer: null, trace: null, interrupted: false, runId: null, ...over });
+const turn = (over: Partial<Turn>): Turn => ({ id: "turn", question: "q", answer: null, trace: null, interrupted: false, runId: null, ...over });
 
 let scope: ReturnType<typeof effectScope>;
 beforeEach(() => {

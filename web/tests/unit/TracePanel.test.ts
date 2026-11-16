@@ -18,7 +18,7 @@ const step = (over: Partial<StepTrace>): StepTrace => ({
   ...over,
 });
 const started = (s: StepTrace): TraceEvent => ({ type: "trace", event: "step_started", step: s });
-const finished = (s: StepTrace): TraceEvent => ({ type: "trace", event: "step_finished", step: s });
+const finished = (s: StepTrace, first: string | null = null): TraceEvent => ({ type: "trace", event: "step_finished", step: s, first_token_at: first });
 
 const model1 = step({
   id: "m1", name: "gpt", started_at: at(0), ended_at: at(2),
@@ -58,12 +58,13 @@ afterEach(() => {
 
 describe("TracePanel, live", () => {
   it("counts tokens in, out and cached, cost and first token from the finished model steps", () => {
-    const w = mountPanel({ running: true, events: [started(model1), finished(model1), started(fc), finished(fc), finished(qm), finished(model2)] });
+    const w = mountPanel({ running: true, events: [started(model1), finished(model1, at(0.8)), started(fc), finished(fc), finished(qm), finished(model2, at(9.3))] });
     expect(counter(w, "tokens_in")).toBe("42,000");
     expect(counter(w, "tokens_cached")).toBe("12,000");
     expect(counter(w, "tokens_out")).toBe("1,200");
     expect(counter(w, "cost")).toBe("$0.031");
-    expect(counter(w, "ttft")).toBe("2.0 s");
+    // The first streamed token (final review M1), not the end of the first model call.
+    expect(counter(w, "ttft")).toBe("0.8 s");
   });
 
   it("the elapsed time ticks while the run goes", async () => {

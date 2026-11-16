@@ -146,6 +146,47 @@ def test_trace_middleware_stamps_timing_and_emits_events(streaming):
         assert finished["tokens_in"] == 100 and finished["tokens_out"] == 10
 
 
+@pytest.mark.parametrize("streaming", [True, False])
+def test_live_first_token_matches_saved_ttft(streaming):
+    """Final review M1: a finished model step's live event carries its first token
+    time, so the live "First token" (earliest first token minus the earliest step
+    start) is the saved trace's ``ttft_s``, not the end of the first model call."""
+    model = StreamingModel(replies=_replies(), streaming=streaming)
+    events, state = _collect(model)
+    trace = [e for e in events if e.get("type") == "trace"]
+    finished = [e for e in trace if e["event"] == "step_finished"]
+    for e in finished:
+        assert "first_token_at" in e
+        if e["step"]["kind"] == "tool" or not streaming:
+            assert e["first_token_at"] is None
+    firsts = [datetime.fromisoformat(e["first_token_at"]) for e in finished if e["first_token_at"]]
+    starts = [datetime.fromisoformat(e["step"]["started_at"]) for e in finished]
+    live = (min(firsts) - min(starts)).total_seconds() if firsts else None
+    saved = build_trace(
+        [m for m in state["messages"] if not isinstance(m, HumanMessage)],
+        model="m", run_id=None, verification=None, events=[], compaction_trigger=1000,
+    )
+    if streaming:
+        assert live is not None and saved.ttft_s is not None
+        assert live == pytest.approx(saved.ttft_s)
+    else:
+        assert live is None and saved.ttft_s is None
+
+
+def test_timed_model_call_reports_its_first_token(monkeypatch):
+    from analyst.trace import middleware
+
+    seen: list = []
+    monkeypatch.setattr(middleware, "emit", lambda event, step, **kw: seen.append((event, step, kw)))
+
+    async def call():
+        return AIMessage("plan")
+
+    asyncio.run(middleware.atimed_model_call("plan", call))
+    done = [kw for e, _s, kw in seen if e == "step_finished"]
+    assert done and "first_token_at" in done[0]
+
+
 def test_trace_middleware_is_silent_outside_a_graph():
     """No graph context: no stream writer, nothing raised."""
     from analyst.trace.middleware import emit
@@ -642,7 +683,7 @@ def test_timed_model_call_prices_from_the_model_spec(monkeypatch):
 
     load_catalog()
     seen: list = []
-    monkeypatch.setattr(middleware, "emit", lambda event, step: seen.append((event, step)))
+    monkeypatch.setattr(middleware, "emit", lambda event, step, **_kw: seen.append((event, step)))
     model = StreamingModel(replies=[], metadata={MODEL_SPEC_KEY: LUNA})
 
     async def call():

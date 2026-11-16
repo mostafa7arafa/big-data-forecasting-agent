@@ -6,7 +6,16 @@
 import { computed, ref } from "vue";
 import type { SubmitMode } from "../../composables/useAgent";
 
-const props = defineProps<{ busy: boolean; disabledReason?: string | null }>();
+const props = withDefaults(
+  defineProps<{
+    /** A run is pending, streaming or settling: Enter queues, Steer and Queue show. */
+    busy: boolean;
+    /** A run is streaming, so Stop has something to cancel. */
+    canStop?: boolean;
+    disabledReason?: string | null;
+  }>(),
+  { canStop: true, disabledReason: null },
+);
 const emit = defineEmits<{ submit: [text: string, mode: SubmitMode]; stop: [] }>();
 
 const draft = ref("");
@@ -41,7 +50,7 @@ function onKey(e: KeyboardEvent) {
     <template v-if="busy">
       <button type="button" class="composer__btn" :disabled="empty || blocked" @click="send('steer')">Steer</button>
       <button type="button" class="composer__btn" :disabled="empty || blocked" @click="send('queue')">Queue</button>
-      <button type="button" class="composer__btn composer__btn--stop" @click="emit('stop')">Stop</button>
+      <button type="button" class="composer__btn composer__btn--stop" :disabled="!canStop" @click="emit('stop')">Stop</button>
     </template>
     <button v-else type="submit" class="composer__btn composer__btn--send" :disabled="empty || blocked">Send</button>
   </form>

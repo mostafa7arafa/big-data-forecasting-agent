@@ -35,6 +35,8 @@ const props = defineProps<{
    * They belong to the live card only — an older turn reads its own record.
    */
   events?: readonly unknown[];
+  /** Earlier turns were summarised (compaction): a quiet marker stands for them. */
+  compacted?: boolean;
 }>();
 const emit = defineEmits<{ select: [index: number] }>();
 
@@ -57,15 +59,41 @@ const streamingIndex = computed(() => {
   return props.busy && last && last.answer === null && !last.interrupted ? lastIndex.value : -1;
 });
 
-// Text that streamed before a run stopped stays with the turn it belonged to.
-const partials = ref(new Map<number, string>());
+const streamingId = computed(() => (streamingIndex.value >= 0 ? (props.turns[streamingIndex.value]?.id ?? null) : null));
+
+// Text that streamed before a run stopped stays with the turn it belonged to (by the
+// turn's id: the list can shrink when the thread is compacted).
+const partials = ref(new Map<string, string>());
 watch(
-  () => [props.live, streamingIndex.value] as const,
-  ([live, i]) => {
-    if (i >= 0 && live?.kind === "narrative") partials.value.set(i, live.text);
+  () => [props.live, streamingId.value] as const,
+  ([live, id]) => {
+    if (id !== null && live?.kind === "narrative") partials.value.set(id, live.text);
   },
 );
-watch(() => props.threadId, () => partials.value.clear());
+
+// For screen readers: the run's state changes (working, answered, stopped), not every
+// step it runs. The visible "working · step" label sits outside this region.
+const announcement = ref("");
+watch(
+  streamingId,
+  (id, was) => {
+    if (id !== null) {
+      announcement.value = "Working on the answer.";
+    } else if (was) {
+      // The turn by id; if its id changed on settling, the last turn is the one that ran.
+      const t = props.turns.find((x) => x.id === was) ?? props.turns.at(-1);
+      announcement.value = t && t.answer && !t.interrupted ? "The answer is ready." : "The run stopped before it answered.";
+    }
+  },
+  { immediate: true },
+);
+watch(
+  () => props.threadId,
+  () => {
+    partials.value.clear();
+    announcement.value = "";
+  },
+);
 
 // Keep the newest content in view while the reader is at the bottom.
 const root = ref<HTMLElement | null>(null);
@@ -146,7 +174,13 @@ watch(
 
     <p v-else-if="threadLoading && turns.length === 0" class="chat__quiet" role="status">Loading the thread…</p>
 
-    <template v-for="(t, i) in turns" :key="i">
+    <p v-if="compacted && turns.length" class="chat__summary">
+      <span class="chat__summary-rule" aria-hidden="true" />
+      Earlier conversation summarised to keep the context small; the analyst keeps its gist.
+      <span class="chat__summary-rule" aria-hidden="true" />
+    </p>
+
+    <template v-for="(t, i) in turns" :key="t.id">
       <QuestionBubble v-if="!t.taskId" :id="`turn-${i}`" :text="t.question" />
       <p v-else :id="`turn-${i}`" class="chat__task">
         <svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true">
@@ -162,7 +196,7 @@ watch(
         :api-url="apiUrl"
         :streaming="i === streamingIndex"
         :live="i === streamingIndex ? live : null"
-        :partial="partials.get(i) ?? null"
+        :partial="partials.get(t.id) ?? null"
         :events="i === streamingIndex ? events : undefined"
         :revealable="revealable"
         :selected="selected === i || (selected == null && i === lastIndex)"
@@ -171,6 +205,8 @@ watch(
     </template>
 
     <QuestionBubble v-for="(q, i) in queued" :key="`q${i}`" :text="q" queued />
+
+    <p class="visually-hidden" role="status">{{ announcement }}</p>
 
     <p v-if="error" class="chat__error" role="alert">
       <span class="chat__error-head">The run did not finish.</span>
@@ -193,6 +229,14 @@ watch(
   font-size: 12.5px;
   scroll-margin-top: 16px;
 }
+.chat__summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--ink-2);
+  font-size: 12.5px;
+}
+.chat__summary-rule { flex: 1; min-width: 16px; border-top: var(--hair) solid var(--rule); }
 .chat__error {
   max-width: 68ch;
   padding: 8px 0 8px 12px;

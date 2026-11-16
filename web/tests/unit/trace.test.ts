@@ -35,10 +35,26 @@ describe("foldTrace", () => {
     const c = { ...b, cost_usd: 0.02 };
     expect(foldTrace([ev("step_finished", a), ev("step_finished", c)], T0).cost_usd).toBeCloseTo(0.03);
   });
-  it("ttft is the first finished model step relative to start", () => {
+  // Final review M1: live "First token" means what the saved trace's ttft_s means — the
+  // earliest streamed first token (carried on step_finished) minus the run's start — so
+  // the counter does not jump when the run saves.
+  it("ttft is the earliest first token of the finished model steps, relative to start", () => {
+    const a = step({ id: "a", ended_at: "2026-01-01T00:00:04Z" });
+    const b = step({ id: "b", started_at: "2026-01-01T00:00:05Z", ended_at: "2026-01-01T00:00:07Z" });
+    const t = foldTrace(
+      [
+        ev("step_started", step({ id: "a" })),
+        { ...ev("step_finished", a), first_token_at: "2026-01-01T00:00:01.600Z" },
+        { ...ev("step_finished", b), first_token_at: "2026-01-01T00:00:05.200Z" },
+      ],
+      T0,
+    );
+    expect(t.ttft_s).toBeCloseTo(1.6);
+  });
+  it("ttft is unknown, not the end of a model call, when no step streamed a token", () => {
     const a = step({ id: "a", ended_at: "2026-01-01T00:00:02Z" });
-    const t = foldTrace([ev("step_started", step({ id: "a" })), ev("step_finished", a)], T0);
-    expect(t.ttft_s).toBeCloseTo(2);
+    expect(foldTrace([ev("step_finished", a)], T0).ttft_s).toBeNull();
+    expect(foldTrace([{ ...ev("step_finished", a), first_token_at: null }], T0).ttft_s).toBeNull();
   });
   it("ttft and totals are null before anything finishes", () => {
     const t = foldTrace([ev("step_started", step({}))], T0);

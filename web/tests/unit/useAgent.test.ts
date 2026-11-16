@@ -60,13 +60,14 @@ import { effectScope, nextTick, ref, shallowRef } from "vue";
 import { flushPromises } from "@vue/test-utils";
 
 type Effect = { channels: string[]; onEvent: (e: unknown) => void };
-const h = vi.hoisted(() => ({ effects: [] as Effect[], stream: null as any }));
+const h = vi.hoisted(() => ({ effects: [] as Effect[], stream: null as any, entries: null as any }));
 
 vi.mock("@langchain/vue", async () => {
   const { shallowRef: sr } = await import("vue");
+  h.entries = sr([]);
   return {
     useStream: () => h.stream,
-    useSubmissionQueue: () => ({ entries: sr([]) }),
+    useSubmissionQueue: () => ({ entries: h.entries }),
     useChannelEffect: (_s: unknown, channels: string[], opts: { onEvent: (e: unknown) => void }) => {
       h.effects.push({ channels, onEvent: opts.onEvent });
     },
@@ -120,7 +121,8 @@ describe("useAgent", () => {
     const { agent } = setup();
     await agent.submit("Trips next month?", "steer");
     const [input, options] = h.stream.submit.mock.calls[0];
-    expect(input).toEqual({ messages: [{ type: "human", content: "Trips next month?" }] });
+    // The message carries the id of its pending turn (final review I1/M3: stable turn keys).
+    expect(input).toEqual({ messages: [{ type: "human", content: "Trips next month?", id: expect.any(String) }] });
     expect(options.config).toEqual({ configurable: { dataset: "demo", cutoff: "2025-06-30", model: "p:m1" } });
     expect(options.multitaskStrategy).toBe("interrupt");
     expect(options.threadId).toBe("t1");
@@ -361,5 +363,136 @@ describe("useAgent after a failed dispatch", () => {
     await agent.submit("Hello?", "new");
     expect(agent.error.value).toBe("Unable to connect to LangGraph server.");
     expect(agent.isLoading.value).toBe(false);
+  });
+});
+
+// Final review I1: compaction replaces the thread with [digest, tail]. A question sent
+// before must still settle, so no ghost duplicate turn appears and the live card is the
+// running question's.
+describe("pending questions across a compaction", () => {
+  const digest: Message = {
+    type: "human", id: "d", content: "Summary of the conversation so far: …",
+    additional_kwargs: { lc_source: "compaction" },
+  };
+  const qa = (n: number): Message[] => [
+    { type: "human", content: `q${n}`, id: `h${n}` },
+    { type: "ai", content: `A${n}`, id: `a${n}`, additional_kwargs: { analyst_answer: { narrative: `A${n}`, claims: [], charts: [], sql: [], verification: null, background_tasks: [] }, analyst_run_id: `r${n}` } },
+  ];
+  const before = Array.from({ length: 10 }, (_, i) => qa(i + 1)).flat();
+
+  it("settles once the compacted state holds the question, with no duplicate or digest turn", () => {
+    const p = pendingOf("q11", { messages: before });
+    // The 11th run compacted: the digest, the last three answered turns, then q11 running.
+    const after = [digest, ...qa(8), ...qa(9), ...qa(10), { type: "human", content: "q11", id: "h11" }];
+    const left = settlePending([p], after);
+    expect(left).toEqual([]);
+    const turns = turnsFrom(withPending(after, left), []);
+    expect(turns.map((t) => t.question)).toEqual(["q8", "q9", "q10", "q11"]);
+    expect(turns.at(-1)!.answer).toBeNull();
+  });
+
+  it("the next question after a compaction settles too (no ghost turn binds the live card)", () => {
+    const compacted = [digest, ...qa(8), ...qa(9), ...qa(10), ...qa(11)];
+    const p = pendingOf("q12", { messages: compacted });
+    const left = settlePending([p], [...compacted, { type: "human", content: "q12", id: "h12" }]);
+    expect(left).toEqual([]);
+  });
+});
+
+describe("useAgent turn ids and compaction", () => {
+  beforeEach(() => {
+    h.effects.length = 0;
+    h.stream = makeStream();
+  });
+
+  it("a pending question keeps its turn id once the state holds it (no remount of the live card)", async () => {
+    const { agent } = setup();
+    await flushPromises();
+    h.stream.isLoading.value = true;
+    await agent.submit("Trips?", "new");
+    await nextTick();
+    const id = agent.turns.value.at(-1)!.id;
+    expect(typeof id).toBe("string");
+    const sent = h.stream.submit.mock.calls[0][0].messages[0];
+    expect(sent.id).toBe(id);
+    h.stream.client.threads.getState.mockResolvedValueOnce({ values: { messages: [{ ...sent }], trace: [] } });
+    agent.refresh();
+    await flushPromises();
+    expect(agent.turns.value).toHaveLength(1);
+    expect(agent.turns.value[0]!.id).toBe(id);
+  });
+
+  it("after a compacting run the running question is the last turn, and the chat knows it was summarised", async () => {
+    const { agent } = setup();
+    const digest = { type: "human", id: "d", content: "Summary…", additional_kwargs: { lc_source: "compaction" } };
+    const q = (n: number) => ({ type: "human", content: `q${n}`, id: `h${n}` });
+    const a = (n: number) => ({ type: "ai", content: `A${n}`, id: `a${n}`, additional_kwargs: { analyst_answer: { narrative: `A${n}`, claims: [], charts: [], sql: [], verification: null, background_tasks: [] }, analyst_run_id: `r${n}` } });
+    h.stream.client.threads.getState.mockResolvedValueOnce({ values: { messages: [q(1), a(1), q(2), a(2), q(3), a(3)], trace: [] } });
+    agent.refresh();
+    await flushPromises();
+    h.stream.isLoading.value = true;
+    await agent.submit("q4", "new");
+    // The server may not keep the client's message id: the copy in the state has its own.
+    h.stream.client.threads.getState.mockResolvedValueOnce({ values: { messages: [digest, q(3), a(3), { type: "human", content: "q4", id: "server-4" }], trace: [] } });
+    agent.refresh();
+    await flushPromises();
+    expect(agent.turns.value.map((t) => t.question)).toEqual(["q3", "q4"]);
+    expect(agent.turns.value.at(-1)!.interrupted).toBe(false);
+    expect(agent.compacted.value).toBe(true);
+  });
+});
+
+// Final review M2: in the gap after a submit (awaitingRun) or while the end-of-run read
+// settles, the composer is busy and Enter queues. A question queued with no run in the
+// client's view is dispatched directly, so the SDK's queue never lists it: it must
+// still show, as a queued question, until the state holds it.
+describe("useAgent queue in the gap after a submit", () => {
+  beforeEach(() => {
+    h.effects.length = 0;
+    h.stream = makeStream();
+  });
+
+  it("busy while the first run has not started; a queued question shows as queued, then settles", async () => {
+    const { agent } = setup();
+    await flushPromises();
+    await agent.submit("First?", "new");
+    expect(agent.isLoading.value).toBe(false);
+    expect(agent.busy.value).toBe(true);
+    await agent.submit("Second?", "queue");
+    expect(h.stream.submit.mock.calls[1][1].multitaskStrategy).toBe("enqueue");
+    expect(agent.turns.value.map((t) => t.question)).toEqual(["First?"]);
+    expect(agent.queued.value).toEqual(["Second?"]);
+    h.stream.client.threads.getState.mockResolvedValueOnce({
+      values: { messages: [{ type: "human", content: "First?", id: "1" }, { type: "ai", content: "A", id: "a" }, { type: "human", content: "Second?", id: "2" }], trace: [] },
+    });
+    agent.refresh();
+    await flushPromises();
+    expect(agent.queued.value).toEqual([]);
+    expect(agent.turns.value.map((t) => t.question)).toEqual(["First?", "Second?"]);
+  });
+
+  it("a gap-queued question the SDK's queue lists after all is shown once", async () => {
+    h.entries.value = [];
+    const { agent } = setup();
+    await flushPromises();
+    await agent.submit("First?", "new");
+    await agent.submit("Second?", "queue");
+    const sent = h.stream.submit.mock.calls[1][0];
+    // The steer's or first submit's run was still live in the SDK: it queued it itself.
+    h.entries.value = [{ id: "e1", values: sent }];
+    await nextTick();
+    expect(agent.queued.value).toEqual([]);
+    h.entries.value = [];
+  });
+
+  it("a gap-queued question whose submit fails stops reading as queued", async () => {
+    const { agent } = setup();
+    await flushPromises();
+    await agent.submit("First?", "new");
+    h.stream.submit.mockImplementationOnce(async (_i: unknown, o: { onError: (e: unknown) => void }) => {
+      o.onError(new Error("rejected"));
+    });
+    await agent.submit("Second?", "queue");
+    expect(agent.queued.value).toEqual([]);
   });
 });

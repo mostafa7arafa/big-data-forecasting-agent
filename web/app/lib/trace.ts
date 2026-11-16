@@ -36,8 +36,14 @@ export type RunTrace = {
   interrupted: boolean;
 };
 
-/** Custom stream chunk from the backend trace middleware. */
-export type TraceEvent = { type: "trace"; event: "step_started" | "step_finished"; step: StepTrace };
+/** Custom stream chunk from the backend trace middleware. A step_finished carries the
+ * step's first streamed token (ISO; null when it streamed none or is not a model call). */
+export type TraceEvent = {
+  type: "trace";
+  event: "step_started" | "step_finished";
+  step: StepTrace;
+  first_token_at?: string | null;
+};
 
 export type LiveTrace = {
   steps: StepTrace[];
@@ -45,7 +51,8 @@ export type LiveTrace = {
   tokens_out: number | null;
   tokens_cached: number | null;
   cost_usd: number | null;
-  /** Seconds from `startedAt` to the end of the first finished model step. */
+  /** Seconds from `startedAt` to the earliest first streamed token of a finished model
+   * step: what the saved trace's ttft_s means. Null when no step streamed a token. */
   ttft_s: number | null;
   /** Input tokens of the last finished model step. */
   context_tokens: number | null;
@@ -66,11 +73,21 @@ function total(steps: StepTrace[], pick: (s: StepTrace) => number | null): numbe
 /** Folds events into steps keyed by step id; a step_finished replaces its started record. */
 export function foldTrace(events: TraceEvent[], startedAt: number): LiveTrace {
   const byId = new Map<string, StepTrace>();
-  for (const e of events) if (e.step) byId.set(e.step.id, e.step);
+  const firstToken = new Map<string, number>();
+  for (const e of events) {
+    if (!e.step) continue;
+    byId.set(e.step.id, e.step);
+    const t = e.event === "step_finished" && e.first_token_at ? Date.parse(e.first_token_at) : NaN;
+    if (Number.isFinite(t)) firstToken.set(e.step.id, t);
+  }
   const steps = [...byId.values()];
   const done = steps.filter((s) => s.kind === "model" && s.ended_at !== null);
-  const first = done[0];
-  const ttft = first?.ended_at ? (Date.parse(first.ended_at) - startedAt) / 1000 : null;
+  let earliest: number | null = null;
+  for (const s of done) {
+    const t = firstToken.get(s.id);
+    if (t !== undefined && (earliest === null || t < earliest)) earliest = t;
+  }
+  const ttft = earliest !== null ? (earliest - startedAt) / 1000 : null;
   return {
     steps,
     tokens_in: total(done, (s) => s.tokens_in),

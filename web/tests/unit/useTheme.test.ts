@@ -110,3 +110,13 @@ describe("useTheme", () => {
     expect(Object.keys(t.tokens())).toEqual(expect.arrayContaining(["--ink", "--red", "--cat-6", "--seq-8"]));
   });
 });
+
+describe("the theme boot snippet", () => {
+  it("reads the same storage key as useTheme (it runs before the app, so it repeats the key)", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { THEME_KEY } = await import("../../app/composables/useTheme");
+    // vitest runs from web/ (happy-dom gives import.meta.url a non-file scheme).
+    const config = readFileSync(`${process.cwd()}/nuxt.config.ts`, "utf8");
+    expect(config).toContain(`localStorage.getItem("${THEME_KEY}")`);
+  });
+});

@@ -73,6 +73,14 @@ describe("Composer", () => {
     expect(button(w, "Queue").attributes("disabled")).toBeDefined();
   });
 
+  it("busy before its run streams (final review M2): Enter queues and Stop waits for the run", async () => {
+    const w = mount(Composer, { props: { busy: true, canStop: false } });
+    expect(button(w, "Stop").attributes("disabled")).toBeDefined();
+    await w.find("textarea").setValue("Next one");
+    await w.find("textarea").trigger("keydown", { key: "Enter" });
+    expect(w.emitted("submit")).toEqual([["Next one", "queue"]]);
+  });
+
   it("disabled (no run context yet) says why and sends nothing", async () => {
     const w = mount(Composer, { props: { busy: false, disabledReason: "Waiting for the server's datasets and models." } });
     await w.find("textarea").setValue("Hello");

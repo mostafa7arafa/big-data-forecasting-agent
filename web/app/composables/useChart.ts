@@ -58,6 +58,9 @@ export function useChart(source: MaybeRefOrGetter<ChartSource>) {
       return;
     }
     if (src.width === null) return; // not measured yet
+    // Not known yet (on a reload the thread's context resolves after the cards mount):
+    // never request `/charts//full/…`; stay loading until every path part is there.
+    if (!src.dataset || !src.segment || !src.id) return;
     // Keep the drawn chart while a zoom or resize fetch is in flight.
     if (!payload.value) state.value = "loading";
     try {

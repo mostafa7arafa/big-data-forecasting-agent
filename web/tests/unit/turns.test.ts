@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RunTrace } from "../../app/lib/trace";
-import { type Message, turnsFrom } from "../../app/lib/turns";
+import { compactedIn, type Message, turnsFrom } from "../../app/lib/turns";
 
 const human = (content: string, id = "h"): Message => ({ type: "human", content, id });
 const tool = (id = "t"): Message => ({ type: "tool", content: "{}", id });
@@ -146,5 +146,63 @@ describe("turnsFrom", () => {
     expect(turns[0]!.interrupted).toBe(true);
     expect(turns[1]!.taskResults).toEqual(["task-4"]);
     expect(turns[1]!.answer).toEqual(answer);
+  });
+});
+
+// Final review I1: once compaction runs, the thread starts with a digest (a human
+// message with additional_kwargs.lc_source "compaction" and no `source`). It is not a
+// question: no bubble, never INTERRUPTED; the chat shows a quiet marker instead.
+describe("turnsFrom after compaction", () => {
+  const digest: Message = {
+    type: "human",
+    id: "d",
+    content: "Summary of the conversation so far: …",
+    additional_kwargs: { lc_source: "compaction", lc_data: { compacted_messages: 40, handles: [] } },
+  };
+  const answered = (n: number): Message[] => [
+    human(`q${n}`, `h${n}`),
+    ai(`A${n}`, { id: `a${n}`, additional_kwargs: { analyst_answer: { ...answer, narrative: `A${n}` }, analyst_run_id: `r${n}` } }),
+  ];
+
+  it("the digest is not a question and opens no turn", () => {
+    const turns = turnsFrom([digest, ...answered(8), ...answered(9)], []);
+    expect(turns.map((t) => t.question)).toEqual(["q8", "q9"]);
+    expect(turns.every((t) => !t.interrupted)).toBe(true);
+  });
+
+  it("reports that earlier turns were summarised", () => {
+    expect(compactedIn([digest, ...answered(8)])).toBe(true);
+    expect(compactedIn(answered(8))).toBe(false);
+  });
+
+  it("an answer whose question was summarised away attaches to nothing", () => {
+    const orphan = ai("A7", { id: "a7", additional_kwargs: { analyst_answer: { ...answer, narrative: "A7" }, analyst_run_id: "r7" } });
+    const turns = turnsFrom([digest, tool("t7"), orphan, ...answered(8)], []);
+    expect(turns.map((t) => t.question)).toEqual(["q8"]);
+    expect(turns[0]!.answer!.narrative).toBe("A8");
+  });
+
+  it("interrupted records of summarised turns do not split a running turn", () => {
+    const note: Message = {
+      type: "human", id: "n", content: "<task-notification>…",
+      additional_kwargs: { lc_source: "async_subagent", lc_data: { task_id: "task-9", agent_name: "worker", status: "success" } },
+    };
+    // Two stopped runs before the compaction left interrupted records; their turns are
+    // gone. The compacting run's own record reports the compaction.
+    const traces = [
+      trace({ run_id: null, interrupted: true }),
+      trace({ run_id: null, interrupted: true }),
+      trace({ run_id: "r8", events: [{ type: "compaction" }] }),
+    ];
+    const turns = turnsFrom([digest, ...answered(8), human("q9", "h9"), tool("t9"), note], traces);
+    expect(turns.map((t) => t.question)).toEqual(["q8", "q9"]);
+    expect(turns[1]!.taskResults).toEqual(["task-9"]);
+  });
+
+  it("each turn carries a stable id: its question's message id, unique within the thread", () => {
+    const turns = turnsFrom([digest, ...answered(8), ...answered(9)], []);
+    expect(turns.map((t) => t.id)).toEqual(["h8", "h9"]);
+    const dup = turnsFrom([human("a", "x"), human("b", "x")], []);
+    expect(new Set(dup.map((t) => t.id)).size).toBe(2);
   });
 });

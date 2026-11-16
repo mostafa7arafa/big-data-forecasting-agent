@@ -8,9 +8,11 @@ message's ``response_metadata["analyst_trace"]`` as ISO strings
 stamped on the ``ToolMessage`` (inside a ``Command`` update too).
 
 Live events go through LangGraph's stream writer as ``{"type": "trace",
-"event": "step_started" | "step_finished", "step": <StepTrace dict>}``; they
-are visible to a ``stream_mode="custom"`` consumer and silently dropped
-outside a graph.
+"event": "step_started" | "step_finished", "step": <StepTrace dict>}``; a
+``step_finished`` also carries ``"first_token_at"`` (ISO or ``None``), so a
+live client reports time to first token as the saved trace does. They are
+visible to a ``stream_mode="custom"`` consumer and silently dropped outside a
+graph.
 
 Time to first token: the agent loop calls the model with no per-call config,
 so a callback cannot be attached to the request itself (``with_config`` is
@@ -107,19 +109,25 @@ _first_token: ContextVar[BaseCallbackHandler | None] = ContextVar(
 register_configure_hook(_first_token, inheritable=False)
 
 
-def emit(event: str, step: StepTrace | None) -> None:
-    """Write a trace event to the graph's custom stream; a no-op outside a graph."""
+def emit(event: str, step: StepTrace | None, *, first_token_at: str | None = None) -> None:
+    """Write a trace event to the graph's custom stream; a no-op outside a graph.
+
+    A ``step_finished`` event carries ``first_token_at`` (ISO, ``None`` when the
+    step streamed no token or is not a model call), so a live client computes
+    time to first token the way the saved trace does.
+    """
     try:
         writer = get_stream_writer()
     except RuntimeError:  # not inside a runnable context
         return
-    writer(
-        {
-            "type": "trace",
-            "event": event,
-            "step": step.model_dump(mode="json") if step is not None else None,
-        }
-    )
+    payload: dict[str, Any] = {
+        "type": "trace",
+        "event": event,
+        "step": step.model_dump(mode="json") if step is not None else None,
+    }
+    if event == "step_finished":
+        payload["first_token_at"] = first_token_at
+    writer(payload)
 
 
 def run_id_of(runtime: Any) -> str | None:
@@ -251,6 +259,7 @@ async def atimed_model_call(
     ended = _now()
     raw = raw_of(result)
     if not isinstance(raw, AIMessage):
+        # No AI message: the saved trace has no step for it, so no first token either.
         emit("step_finished", step.model_copy(update={"ended_at": ended}))
         return result, None
     marks = {
@@ -261,7 +270,7 @@ async def atimed_model_call(
         "name": name,
     }
     stamped = _stamped(raw, marks)
-    emit("step_finished", model_step(stamped, _live_info(model)))
+    emit("step_finished", model_step(stamped, _live_info(model)), first_token_at=marks["first_token_at"])
     return result, stamped
 
 
@@ -338,7 +347,7 @@ class TraceMiddleware(AgentMiddleware):
             )
         else:
             done = step.model_copy(update={"ended_at": ended})
-        emit("step_finished", done)
+        emit("step_finished", done, first_token_at=marks["first_token_at"])
         return result
 
     def _failed(self, step: StepTrace, exc: BaseException) -> None:

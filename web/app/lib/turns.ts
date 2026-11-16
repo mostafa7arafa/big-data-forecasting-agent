@@ -33,6 +33,9 @@ export type Message = {
 };
 
 export type Turn = {
+  /** Stable within the thread: the question's (or notification's) message id, so
+   * per-turn UI state survives a compaction or a pending question settling. */
+  id: string;
   question: string;
   answer: Answer | null;
   trace: RunTrace | null;
@@ -57,6 +60,47 @@ export function notificationTaskId(m: Message): string | null {
   return null;
 }
 
+/** The compaction digest (graph `compact`): a human message the backend marks with
+ * `lc_source: "compaction"` and no `source`. It stands for the turns it replaced. */
+export function isCompactionSummary(m: Message): boolean {
+  return m.type === "human" && m.additional_kwargs?.lc_source === "compaction";
+}
+
+/** Whether the thread's earlier turns were summarised (it holds a compaction digest). */
+export function compactedIn(messages: Message[]): boolean {
+  return messages.some(isCompactionSummary);
+}
+
+/** A human message the graph injected that is not a question: an internal prompt
+ * (`source`: plan, verification retry) or a marked message such as the compaction
+ * digest (`lc_source` other than a task notification). */
+export function isInternalHuman(m: Message): boolean {
+  const kw = m.additional_kwargs ?? {};
+  if (typeof kw.source === "string") return true;
+  return typeof kw.lc_source === "string" && kw.lc_source !== "async_subagent";
+}
+
+/** Interrupted records (interrupted, no run id) that belong to the turns in `messages`.
+ * After a compaction, the records of summarised turns are left in the trace list; only
+ * those saved after the last run that reports a compaction count. A heuristic: while a
+ * compacting run is still going (or if it was interrupted, so its record reports no
+ * compaction), the cut falls at the previous compaction's record — none on a thread's
+ * first compaction, the records since the previous one on a later compaction. */
+function interruptionsFor(messages: Message[], traces: RunTrace[]): number {
+  let from = 0;
+  if (compactedIn(messages)) {
+    from = traces.length;
+    for (let i = traces.length - 1; i >= 0; i--) {
+      const evs = traces[i]?.events;
+      if (Array.isArray(evs) && evs.some((e) => e && (e as { type?: unknown }).type === "compaction")) {
+        from = i + 1;
+        break;
+      }
+    }
+  }
+  return traces.slice(from).filter((t) => t && t.interrupted === true && t.run_id === null).length;
+}
+
 export function textOf(content: Message["content"]): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -73,10 +117,23 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
   // at the start of every run that follows an unanswered run, in thread order. A run
   // boundary after an unanswered turn consumes one; a notification that deepagents
   // inserts inside a running turn is no run start and has none.
-  const interruptions = traces.filter((t) => t && t.interrupted === true && t.run_id === null).length;
+  const interruptions = interruptionsFor(messages, traces);
   let boundaries = 0;
+  const used = new Set<string>();
+  const idFor = (m: Message): string => {
+    let id = m.id ?? `turn-${turns.length}`;
+    if (used.has(id)) id = `${id}#${turns.length}`;
+    used.add(id);
+    return id;
+  };
   for (const m of messages) {
     if (m.type === "human") {
+      // The compaction digest replaces the turns before it: answers after it whose
+      // question was summarised away attach to nothing.
+      if (isCompactionSummary(m)) {
+        cur = null;
+        continue;
+      }
       // A background task's notification opens its result turn; its text is for the model.
       const taskId = notificationTaskId(m);
       if (taskId !== null) {
@@ -91,14 +148,14 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
             continue;
           }
         }
-        cur = { question: "", answer: null, trace: null, interrupted: false, runId: null, taskId };
+        cur = { id: idFor(m), question: "", answer: null, trace: null, interrupted: false, runId: null, taskId };
         turns.push(cur);
         continue;
       }
       // Internal prompts the graph injects (plan, verification retry) are not questions.
-      if (typeof m.additional_kwargs?.source === "string") continue;
+      if (isInternalHuman(m)) continue;
       if (cur && cur.answer === null) boundaries += 1;
-      cur = { question: textOf(m.content), answer: null, trace: null, interrupted: false, runId: null };
+      cur = { id: idFor(m), question: textOf(m.content), answer: null, trace: null, interrupted: false, runId: null };
       turns.push(cur);
       continue;
     }

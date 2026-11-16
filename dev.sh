@@ -85,7 +85,7 @@ say "agent server ready: http://127.0.0.1:$AGENT_PORT  (dashboard data: /meta)"
 # --- web dashboard (Plan W2) ---------------------------------------------------
 if [[ -f web/package.json ]]; then
   if command -v pnpm >/dev/null; then PNPM=(pnpm); else PNPM=(npx --yes pnpm@11.28.10); fi
-  [[ -d web/node_modules ]] || { say "installing web dependencies…"; (cd web && "${PNPM[@]}" install); }
+  [[ -d web/node_modules ]] || { say "installing web dependencies…"; (cd web && "${PNPM[@]}" install --frozen-lockfile); }
   say "starting the dashboard on :$WEB_PORT (log: $LOG_DIR/web.log)"
   (cd web && exec "${PNPM[@]}" dev --port "$WEB_PORT") >"$LOG_DIR/web.log" 2>&1 &
   PIDS+=($!)

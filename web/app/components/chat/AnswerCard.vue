@@ -92,7 +92,8 @@ const interruptedText = computed(() => answer.value?.narrative || props.partial 
       <Swarm :state="swarmState" size="small" />
       <SurveyMark v-if="mode === 'answered' && answer?.verification" :verification="answer.verification" />
       <span v-else-if="mode === 'interrupted'" class="answer__label">interrupted</span>
-      <span v-else-if="mode === 'streaming'" class="answer__label answer__label--working" role="status">
+      <!-- No live region here: ChatColumn announces the run's state, not each step. -->
+      <span v-else-if="mode === 'streaming'" class="answer__label answer__label--working">
         {{ workingLabel }}
       </span>
       <button

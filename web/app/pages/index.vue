@@ -73,15 +73,17 @@ const railThreads = computed(() =>
   threads.threads.value.map((t) => ({ id: t.id, title: t.title, cutoff: t.cutoff, model: modelLabel(t.model) })),
 );
 
-const queued = computed(() =>
-  agent.queue.value.map((entry) => {
+const queued = computed(() => [
+  ...agent.queue.value.map((entry) => {
     const msgs = (entry.values as { messages?: { content?: unknown }[] } | undefined)?.messages ?? [];
     return msgs.map((m) => textOf(m.content as never)).join(" ").trim();
   }).filter(Boolean),
-);
+  // Queued while no run was in the client's view (the SDK dispatched it directly).
+  ...agent.queued.value,
+]);
 
 const composerBlocked = computed(() => {
-  if (metaError.value) return "The server's datasets and models could not be loaded, so no question can run yet.";
+  if (metaError.value) return "The server's datasets and models could not be loaded, so no question can run yet. Retrying…";
   if (!ctx.value && !threads.activeId.value) return "Waiting for the server's datasets and models.";
   return null;
 });
@@ -93,14 +95,23 @@ const contextNote = computed(() => {
 });
 
 // --- the trace panel: the live run, or the turn chosen in the chat ---
-/** The turn whose trace is shown; null follows the latest. */
-const selected = ref<number | null>(null);
-watch(threadId, () => (selected.value = null));
+// Per-turn state is keyed by the turn's stable id, not its index: the list can shrink
+// when the thread is compacted, and indexes would then point at other turns.
+/** The id of the turn whose trace is shown; null follows the latest. */
+const selectedId = ref<string | null>(null);
+watch(threadId, () => (selectedId.value = null));
 const turns = computed(() => agent.turns.value);
 const shownIndex = computed(() => {
-  const n = turns.value.length;
-  const i = selected.value;
-  return i !== null && i >= 0 && i < n ? i : n - 1;
+  const id = selectedId.value;
+  const i = id === null ? -1 : turns.value.findIndex((t) => t.id === id);
+  return i >= 0 ? i : turns.value.length - 1;
+});
+/** The chosen turn's index for the chat; null follows the latest. */
+const selected = computed(() => {
+  const id = selectedId.value;
+  if (id === null) return null;
+  const i = turns.value.findIndex((t) => t.id === id);
+  return i >= 0 ? i : null;
 });
 const shown = computed(() => turns.value[shownIndex.value] ?? null);
 const shownIsLast = computed(() => shownIndex.value === turns.value.length - 1);
@@ -110,20 +121,20 @@ const traceRunning = computed(
 // Each streamed run's custom events, kept per turn in page memory: a run that is
 // steered or stopped saves a trace without its run id (and often without steps), so
 // its turn keeps showing what streamed. Gone on reload or thread change.
-const runEvents = shallowRef(new Map<number, unknown[]>());
+const runEvents = shallowRef(new Map<string, unknown[]>());
 watch(threadId, () => (runEvents.value = new Map()));
 watch(
   () => agent.customEvents.value,
   (evs) => {
-    const last = turns.value.length - 1;
-    if (!evs.length || last < 0 || !agent.isLoading.value) return;
+    const last = turns.value.at(-1);
+    if (!evs.length || !last || !agent.isLoading.value) return;
     const next = new Map(runEvents.value);
-    next.set(last, evs);
+    next.set(last.id, evs);
     runEvents.value = next;
   },
 );
 const shownEvents = computed(() =>
-  traceRunning.value ? agent.customEvents.value : (runEvents.value.get(shownIndex.value) ?? []),
+  traceRunning.value ? agent.customEvents.value : (runEvents.value.get(shown.value?.id ?? "") ?? []),
 );
 const contextWindow = computed(() => models.value.find((m) => m.spec === ctx.value?.model)?.context_window ?? null);
 const compactionTrigger = computed(() => {
@@ -133,7 +144,7 @@ const compactionTrigger = computed(() => {
 });
 
 function selectTurn(i: number) {
-  selected.value = i === turns.value.length - 1 ? null : i;
+  selectedId.value = i === turns.value.length - 1 ? null : (turns.value[i]?.id ?? null);
 }
 
 // --- background tasks: from the thread's state, polled while they run ---
@@ -151,7 +162,7 @@ async function openTaskTurn(i: number) {
 }
 
 function onSubmit(text: string, mode: SubmitMode) {
-  selected.value = null;
+  selectedId.value = null;
   void agent.submit(text, mode);
 }
 function onNew() {
@@ -202,13 +213,17 @@ function onNew() {
         :revealable="!!ctx?.cutoff"
         :selected="selected"
         :events="agent.customEvents.value"
+        :compacted="agent.compacted.value"
         @select="selectTurn"
       />
     </template>
 
     <template #composer>
+      <!-- The mode follows busy (a run pending, streaming or settling), so Enter queues
+           in the gap after a submit or steer; Stop needs a run the stream is on. -->
       <Composer
-        :busy="agent.isLoading.value"
+        :busy="agent.busy.value"
+        :can-stop="agent.isLoading.value"
         :disabled-reason="composerBlocked"
         @submit="onSubmit"
         @stop="agent.stop"

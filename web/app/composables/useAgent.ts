@@ -20,7 +20,7 @@
 import { computed, nextTick, onScopeDispose, shallowRef, watch, type Ref } from "vue";
 import { useChannelEffect, useStream, useSubmissionQueue } from "@langchain/vue";
 import type { RunTrace } from "../lib/trace";
-import { textOf, turnsFrom, type Message, type Turn } from "../lib/turns";
+import { compactedIn, isInternalHuman, notificationTaskId, textOf, turnsFrom, type Message, type Turn } from "../lib/turns";
 import { emptyLive, foldLive, liveText, type LiveState, type LiveText } from "../lib/live";
 import type { RunContext } from "./useThreads";
 import type { AsyncTask } from "./useBackgroundTasks";
@@ -35,25 +35,42 @@ export function strategyOf(mode: SubmitMode): Strategy {
   return mode === "steer" ? "interrupt" : mode === "queue" ? "enqueue" : undefined;
 }
 
-/** A question sent but not yet in the thread's state. */
-export type Pending = { text: string; humansBefore: number };
+/** A question sent but not yet in the thread's state. `id` is the message id it was
+ * sent with (and its turn's id, so the card keeps its state when it settles); `seen`
+ * holds the ids of the questions the state held when it was sent. */
+export type Pending = { id: string; text: string; seen: string[] };
 
 const questionsIn = (messages: Message[]) =>
-  messages.filter((m) => m.type === "human" && typeof m.additional_kwargs?.source !== "string");
+  messages.filter((m) => m.type === "human" && !isInternalHuman(m) && notificationTaskId(m) === null);
 
-export function pendingOf(text: string, state: ThreadValues | null): Pending {
-  return { text, humansBefore: questionsIn(Array.isArray(state?.messages) ? state.messages : []).length };
+let localSeq = 0;
+/** A fresh message id for a question sent from this page. */
+export function newMessageId(): string {
+  const c = globalThis.crypto as Crypto | undefined;
+  return typeof c?.randomUUID === "function" ? c.randomUUID() : `local-${Date.now().toString(36)}-${++localSeq}`;
 }
 
-/** Drop the pending questions the state now holds (a question after the ones it had). */
+export function pendingOf(text: string, state: ThreadValues | null, id: string = newMessageId()): Pending {
+  const messages = Array.isArray(state?.messages) ? state.messages : [];
+  return { id, text, seen: questionsIn(messages).flatMap((m) => (m.id ? [m.id] : [])) };
+}
+
+/** Drop the pending questions the state now holds: the message sent with its id, or a
+ * question with its text that was not in the state when it was sent. Matching by
+ * identity, not by position, survives a compaction that replaced the earlier turns. */
 export function settlePending(pending: Pending[], messages: Message[]): Pending[] {
   const questions = questionsIn(messages);
-  return pending.filter((p) => !questions.slice(p.humansBefore).some((m) => textOf(m.content).trim() === p.text));
+  return pending.filter(
+    (p) =>
+      !questions.some(
+        (m) => m.id === p.id || (textOf(m.content).trim() === p.text && !(m.id && p.seen.includes(m.id))),
+      ),
+  );
 }
 
 /** The state's messages with the pending questions after them. */
 export function withPending(messages: Message[], pending: Pending[]): Message[] {
-  return pending.length ? [...messages, ...pending.map((p) => ({ type: "human", content: p.text }))] : messages;
+  return pending.length ? [...messages, ...pending.map((p) => ({ type: "human", content: p.text, id: p.id }))] : messages;
 }
 
 /** A custom event's chunk. langgraph-api 0.18 sends the writer's chunk itself as
@@ -198,6 +215,8 @@ export function useAgent(opts: UseAgentOptions) {
   // state holds them.
   const serverState = shallowRef<ThreadValues | null>(null);
   const pending = shallowRef<Pending[]>([]);
+  /** Questions queued while no run was in the client's view (see submit). */
+  const queuedHere = shallowRef<Pending[]>([]);
   let pullGen = 0;
   let pullTimer: ReturnType<typeof setTimeout> | null = null;
   async function pull() {
@@ -212,7 +231,9 @@ export function useAgent(opts: UseAgentOptions) {
       if (gen !== pullGen || opts.threadId.value !== id) return;
       const values = (state.values ?? {}) as ThreadValues;
       serverState.value = values;
-      pending.value = settlePending(pending.value, Array.isArray(values.messages) ? values.messages : []);
+      const held = Array.isArray(values.messages) ? values.messages : [];
+      pending.value = settlePending(pending.value, held);
+      if (queuedHere.value.length) queuedHere.value = settlePending(queuedHere.value, held);
     } catch (e) {
       if (gen === pullGen && (e as { status?: number })?.status !== 404) localError.value = `Could not read the thread: ${messageOf(e)}`;
     }
@@ -275,7 +296,10 @@ export function useAgent(opts: UseAgentOptions) {
       staleError.value = stream.error.value;
       stopped.value = false;
       setAwaiting(false);
-      if (old !== undefined) pending.value = [];
+      if (old !== undefined) {
+        pending.value = [];
+        queuedHere.value = [];
+      }
       serverState.value = null;
       void pull();
     },
@@ -302,6 +326,12 @@ export function useAgent(opts: UseAgentOptions) {
     const last = out.at(-1);
     if (last && last.answer === null && busy.value && !stopped.value) last.interrupted = false;
     return out;
+  });
+
+  /** The thread's earlier turns were summarised (compaction): the chat says so. */
+  const compacted = computed(() => {
+    const v = serverState.value?.messages;
+    return Array.isArray(v) && compactedIn(v);
   });
 
   const liveNow = computed<LiveText | null>(() => liveText(live.value));
@@ -332,26 +362,39 @@ export function useAgent(opts: UseAgentOptions) {
       return;
     }
     const multitaskStrategy = strategyOf(mode);
-    // A queued question shows in the queue until its run starts; others show at once.
+    const entry = pendingOf(question, serverState.value);
     if (mode !== "queue") {
-      pending.value = [...pending.value, pendingOf(question, serverState.value)];
+      // Shows at once as the last turn.
+      pending.value = [...pending.value, entry];
       if (!isLoading.value || mode === "steer") setAwaiting(true);
+    } else if (!stream.isLoading.value) {
+      // Queued with no run in the client's view (the gap after a submit or a steer,
+      // or while the end-of-run read settles): the SDK dispatches it directly, so its
+      // queue never lists it. It shows as queued until the state holds it (and is not
+      // shown twice if the SDK, still holding a live run, queued it after all).
+      queuedHere.value = [...queuedHere.value, entry];
     }
+    const dropQueued = () => {
+      if (queuedHere.value.includes(entry)) queuedHere.value = queuedHere.value.filter((p) => p !== entry);
+    };
+    // Otherwise the SDK's queue lists it until its run starts.
     try {
       await stream.submit(
-        { messages: [{ type: "human", content: question }] },
+        { messages: [{ type: "human", content: question, id: entry.id }] },
         {
           threadId,
           config: { configurable: { dataset: ctx.dataset, cutoff: ctx.cutoff, model: ctx.model } },
           ...(multitaskStrategy ? { multitaskStrategy } : {}),
           onError: (e) => {
             localError.value = messageOf(e);
+            dropQueued();
           },
         },
       );
     } catch (e) {
       // Already reported through onError or stream.error; never an unhandled rejection.
       localError.value ??= messageOf(e);
+      dropQueued();
     }
   }
 
@@ -385,6 +428,17 @@ export function useAgent(opts: UseAgentOptions) {
     live: liveNow,
     error,
     queue: queue.entries,
+    /** Questions queued while no run was in the client's view, until the state holds them. */
+    queued: computed(() => {
+      const inSdk = new Set(
+        queue.entries.value.flatMap((e) => {
+          const msgs = (e.values as { messages?: { id?: unknown }[] } | undefined)?.messages ?? [];
+          return msgs.flatMap((m) => (typeof m.id === "string" ? [m.id] : []));
+        }),
+      );
+      return queuedHere.value.filter((p) => !inSdk.has(p.id)).map((p) => p.text);
+    }),
+    compacted,
     submit,
     stop,
   };

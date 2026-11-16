@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 // ThreadRail (Plan W2 Task 7, polished in Task 10): a thread's title is clamped to two
-// lines on screen, so the whole title is its button's tooltip.
+// lines on screen (CSS, not testable here), so the whole title is its button's
+// tooltip. These tests cover the tooltip, aria-current and selection, not the clamp.
 import { mount } from "@vue/test-utils";
 import { describe, expect, it } from "vitest";
 import ThreadRail from "../../app/components/shell/ThreadRail.vue";

@@ -59,6 +59,7 @@ const answer = (over: Partial<Answer> = {}): Answer => ({
   ...over,
 });
 const turn = (over: Partial<Turn> = {}): Turn => ({
+  id: "turn-1",
   question: "q", answer: null, trace: null, interrupted: false, runId: null, ...over,
 });
 
