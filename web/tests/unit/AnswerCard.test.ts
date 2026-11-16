@@ -243,4 +243,19 @@ describe("AnswerCard", () => {
     expect(w.find(".survey-mark").exists()).toBe(false);
     expect(w.text()).toContain("Expect about");
   });
+  it("while streaming, the label names the step that is running (the trace may be a closed drawer)", async () => {
+    const started = (id: string, name: string, at: string) => ({
+      type: "trace", event: "step_started",
+      step: { id, kind: "tool", name, started_at: at, ended_at: null, status: "ok", tokens_in: null, tokens_out: null,
+        tokens_cached: null, tokens_reasoning: null, cost_usd: null, reasoning: null },
+    });
+    const t = turn({ answer: null, runId: null });
+    const w = mountCard(t, { streaming: true, events: [started("a", "query_metrics", "2026-01-01T00:00:01Z")] });
+    await flushPromises();
+    expect(w.find(".answer__label--working").text()).toBe("working · query_metrics");
+    await w.setProps({ events: [] });
+    expect(w.find(".answer__label--working").text()).toBe("working");
+    await w.setProps({ live: { kind: "commentary", text: "Querying monthly trips." } });
+    expect(w.find(".answer__label--working").text()).toBe("Querying monthly trips.");
+  });
 });

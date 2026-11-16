@@ -37,14 +37,16 @@ export const LABEL_FONT = "600 10px 'Public Sans', system-ui, sans-serif";
 export const hair = () => 1 / (typeof window !== "undefined" && window.devicePixelRatio ? window.devicePixelRatio : 1);
 
 /** Y-axis width that fits its longest label. */
-function ySize(self: uPlot, values: string[] | null, axisIdx: number, cycle: number): number {
+export function ySize(self: uPlot, values: string[] | null, axisIdx: number, cycle: number): number {
   const axis = self.axes[axisIdx]!;
   if (cycle > 1) return (axis as unknown as { _size: number })._size;
   let size = (axis.ticks?.size ?? 0) + (axis.gap ?? 0) + 2;
   const longest = (values ?? []).reduce((a, v) => (v.length > a.length ? v : a), "");
   if (longest && self.ctx?.measureText) {
+    // FONT is the CSS size, so the measured width is already in CSS px. (Dividing by
+    // the device pixel ratio here halved the axis on 2x screens and clipped labels.)
     self.ctx.font = FONT;
-    size += self.ctx.measureText(longest).width / (window.devicePixelRatio || 1);
+    size += self.ctx.measureText(longest).width;
   }
   return Math.ceil(size);
 }

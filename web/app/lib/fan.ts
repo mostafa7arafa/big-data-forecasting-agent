@@ -159,3 +159,24 @@ export function fanWindow(layers: FanLayer[]): { min: number; max: number } | nu
   if (k === oi) return null; // the full history already leaves the horizon its share
   return { min: hx[oi - k]!, max };
 }
+
+/**
+ * Where an index chip goes: the first candidate y (canvas px, centre) whose chip box,
+ * centred on x, clears every revealed dot by `pad`. Null when every candidate is
+ * covered or missing. The fan tries the range's upper contour, then its lower one, so
+ * a revealed actual moves the label instead of hiding it.
+ */
+export function clearSpot(
+  candidates: readonly (number | null)[],
+  x: number,
+  w: number,
+  h: number,
+  pad: number,
+  dots: readonly (readonly [number, number])[],
+): number | null {
+  for (const y of candidates) {
+    if (y == null) continue;
+    if (!dots.some(([px, py]) => Math.abs(px - x) < w / 2 + pad && Math.abs(py - y) < h / 2 + pad)) return y;
+  }
+  return null;
+}

@@ -19,6 +19,7 @@ import type { ChartPayload, FanData } from "../../lib/payload";
 import type { LiveText } from "../../lib/live";
 import type { Turn } from "../../lib/turns";
 import { swarmStateFor } from "../../lib/swarm/states";
+import { runningStep } from "../../lib/trace";
 
 const props = defineProps<{
   turn: Turn;
@@ -73,6 +74,15 @@ const swarmState = computed(() => swarmStateFor(props.events ?? [], props.turn, 
 const mode = computed<"streaming" | "interrupted" | "answered">(() =>
   props.streaming && !answer.value ? "streaming" : props.turn.interrupted ? "interrupted" : "answered",
 );
+// What the run is doing, said in the card itself: below 1100px the trace is a drawer,
+// so without this the chat reads only "working" for the whole run.
+const workingLabel = computed(() => {
+  const live = props.live;
+  if (live?.kind === "commentary") return live.text;
+  if (live?.kind === "narrative") return "writing the answer";
+  const step = runningStep([...(props.events ?? [])]);
+  return step ? `working · ${step}` : "working";
+});
 const interruptedText = computed(() => answer.value?.narrative || props.partial || "");
 </script>
 
@@ -83,7 +93,7 @@ const interruptedText = computed(() => answer.value?.narrative || props.partial 
       <SurveyMark v-if="mode === 'answered' && answer?.verification" :verification="answer.verification" />
       <span v-else-if="mode === 'interrupted'" class="answer__label">interrupted</span>
       <span v-else-if="mode === 'streaming'" class="answer__label answer__label--working" role="status">
-        {{ live?.kind === "commentary" ? live.text : live?.kind === "narrative" ? "writing the answer" : "working" }}
+        {{ workingLabel }}
       </span>
       <button
         type="button"

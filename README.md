@@ -170,6 +170,24 @@ A whole-branch review ran about 40 bypass probes against these guards. Every one
 
 </details>
 
+## The dashboard
+
+A Nuxt 4 + Vue 3 client (`web/`) over the same Agent Server: ask in the centre, watch the run in the trace on the right, keep threads and background tasks in the rail. It is drawn as a USGS survey sheet ([DESIGN.md](DESIGN.md)): history in black ink, forecasts in survey red (red marks predictions and nothing else), ranges as contour lines labelled 80 and 95, a benchmark triangle at the forecast's origin and on every verification mark. Light and night are both first-class.
+
+<p align="center">
+  <img alt="The dashboard in light mode: a Verified answer with a line chart of monthly trips for January to June 2025, and the run trace showing tokens, cost, context budget and a profile of each step." src="docs/assets/dashboard-light.png" width="100%">
+</p>
+
+<sub><b>Real run, unretouched.</b> Question: "Show monthly trips for the first half of 2025 as a line chart." Model GPT-6 Luna (<code>openai:gpt-6-luna</code>), cutoff 2025-06-30, asked 2026-11-15, captured 2026-11-16 at 1440×900 (2×), cropped to the chat and the trace. Labelled Verified ("every number traced").</sub>
+
+<p align="center">
+  <img alt="The dashboard in night mode: a one-month forecast made with data cut off at 2026-06-30, with its revealed actual inside the 80% range, the backtest scorecard, and the run trace." src="docs/assets/dashboard-night.png" width="100%">
+</p>
+
+<sub><b>Real run, unretouched.</b> Question: "How many trips should we expect next month, and how sure are you?" Model GPT-6 Luna, cutoff 2026-06-30, asked and captured 2026-11-16 at 1440×900 (2×), cropped to the chat and the trace, after pressing "Reveal what happened" (the actual is drawn only in the browser; the agent never sees it). The answer is labelled <b>Not verified</b>, with the verifier's reason "untraced number 7". The cause is not diagnosed yet (the verifier is known to flag years and interval levels as untraced); it is a backend follow-up, and the label is shown exactly as the agent gave it.</sub>
+
+What it shows, all from the server and never invented: a verification mark with its reason; a chart per answer that streams in typed (11 kinds, budgets of 1M points in under 200 ms and pan/zoom at 50 fps or more, asserted by `make web-e2e`); the forecast's backtest scorecard against the seasonal-naive baseline; tokens, cached tokens, cost, context budget, time to first token and a per-step profile with reasoning summaries; steer, queue and stop while a run streams; background tasks in a tray while you keep asking; and, on a past-cutoff thread, "Reveal what happened". Unknown values read "—" or "cost n/a", never 0.
+
 ## Quick start
 
 ```bash
@@ -180,6 +198,12 @@ make test                        # 260+ unit tests on synthetic data, ~25 s
 scripts/download_data.sh         # 45 monthly NYC TLC files (2023-01..2026-09), ~2.6 GB, resumable
 make test-taxi                   # integration tests on the real 162M rows
 make replay                      # rerun the cutoff replay → docs/results/
+
+cp .env.example .env             # model keys
+make web-install                 # the dashboard's pinned deps (pnpm, in web/)
+./dev.sh                         # agent server on :2024 + dashboard on :3000, opens the browser; Ctrl+C stops both
+make web-test web-typecheck      # dashboard unit tests and types
+make web-e2e                     # Playwright: perf budgets, scroll, chart goldens (needs: cd web && pnpm exec playwright install chromium)
 ```
 
 ```python
@@ -205,6 +229,7 @@ src/analyst/
 ├── calibration/   deterministic dataset profiler
 └── memory/        per-dataset memory files
 datasets/nyc_taxi/ every taxi-specific fact lives here, never in src/
+web/               the Nuxt dashboard (dataset-agnostic too: names come from /meta)
 evals/             result-set grader, gold SQL set, frozen answers
 docs/              spec, plans, research, results
 ```
@@ -216,7 +241,7 @@ docs/              spec, plans, research, results
 - [x] **Plan B2: sandbox and compaction.** `run_python` in a locked-down Docker sandbox (no network, no capabilities, read-only root, only the run's own cutoff-bounded results mounted), an AST guard, a 20-case escape suite, and digest compaction of long chats. Eval: 73% on 55 questions (B1: 70% on 50), 5/5 Python questions Verified · off-model ([baseline](docs/results/agent-baseline.md))
 - [ ] **Plan C: calibration and memory.** The agent drafts a new dataset's semantic layer from the profile, you approve it, and it remembers per user across sessions
 - [ ] **Plan D: evals at scale.** About 70 gold questions, agent-level cutoff replay, grounding checks, model comparisons, a second non-taxi dataset
-- [ ] **Web: Nuxt/Vue dashboard.** Built to render millions of chart points without lag. The backend (chart service, run trace, steer and stop) is done as Plan W1; the Nuxt front end is next
+- [x] **Web: Nuxt/Vue dashboard.** Built to render millions of chart points without lag. Plan W1: the backend (chart service, run trace, steer and stop). Plan W2: the Nuxt front end, its typed chart renderers with performance budgets as tests, the live trace, background tray, reveal, the swarm character, and [DESIGN.md](DESIGN.md) ([rulings and measurements](docs/superpowers/plans/2026-11-15-plan-w2-followups.md))
 
 ## How it's built
 

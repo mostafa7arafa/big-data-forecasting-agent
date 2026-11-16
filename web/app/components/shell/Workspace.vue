@@ -5,6 +5,8 @@
 // opened from the top bar.
 //
 // Slots: #context (top bar), #rail, #rail-foot, #main, #composer, #trace.
+// The first stop in the tab order is a skip link to the question box, so a keyboard
+// user is not walked through every thread in the rail first (WCAG 2.4.1).
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import Drawer from "./Drawer.vue";
 import TopBar from "./TopBar.vue";
@@ -38,6 +40,13 @@ function toggleTrace() {
   if (traceOpen.value) railOpen.value = false;
 }
 
+function skipToQuestion() {
+  const target =
+    document.querySelector<HTMLElement>(".workspace__composer textarea, .workspace__composer input") ??
+    document.querySelector<HTMLElement>(".workspace__main");
+  target?.focus();
+}
+
 // When a drawer closes, focus returns to the button that opens it.
 watch([railOpen, traceOpen], async ([rail, trace], [wasRail, wasTrace]) => {
   if (!narrow.value) return;
@@ -49,6 +58,7 @@ watch([railOpen, traceOpen], async ([rail, trace], [wasRail, wasTrace]) => {
 
 <template>
   <div class="workspace" :data-narrow="narrow || undefined">
+    <a class="workspace__skip" href="#composer" @click.prevent="skipToQuestion">Skip to the question box</a>
     <TopBar
       :dataset="dataset"
       :cutoff="cutoff"
@@ -76,9 +86,9 @@ watch([railOpen, traceOpen], async ([rail, trace], [wasRail, wasTrace]) => {
         <div class="workspace__rail-foot"><slot name="rail-foot" /></div>
       </Drawer>
 
-      <main class="workspace__main">
+      <main class="workspace__main" tabindex="-1">
         <div class="workspace__chat"><slot name="main" /></div>
-        <div class="workspace__composer"><slot name="composer" /></div>
+        <div id="composer" class="workspace__composer"><div class="workspace__measure"><slot name="composer" /></div></div>
       </main>
 
       <Drawer
@@ -121,6 +131,30 @@ watch([railOpen, traceOpen], async ([rail, trace], [wasRail, wasTrace]) => {
 .workspace__sheet :deep(.workspace__trace) { width: 420px; overflow-y: auto; border-left: var(--hair) solid var(--rule); }
 
 .workspace__main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.workspace__main:focus { outline: none; }
+/* The composer keeps the answers' measure (AnswerCard: 760px), so on wide columns it
+   lines up with the conversation instead of running past it. */
+.workspace__measure { max-width: 760px; }
+
+/* Scroll regions take keyboard focus in Chromium; show where it is. */
+.workspace__chat:focus-visible,
+.workspace__sheet :deep(.workspace__trace:focus-visible) { outline: 2px solid var(--water); outline-offset: -2px; }
+
+.workspace__skip {
+  position: absolute;
+  z-index: 50;
+  top: 8px;
+  left: 8px;
+  padding: 6px 10px;
+  border: var(--hair) solid var(--ink);
+  border-radius: 6px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 13px;
+  text-decoration: none;
+  transform: translateY(-200%);
+}
+.workspace__skip:focus { transform: none; }
 .workspace__chat { flex: 1; min-height: 0; overflow-y: auto; padding: 22px 36px; scrollbar-gutter: stable; }
 .workspace__composer { flex: none; padding: 0 36px 20px; }
 

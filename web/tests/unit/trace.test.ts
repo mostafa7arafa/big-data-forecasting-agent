@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { contextFill, foldTrace, type StepTrace, type TraceEvent } from "../../app/lib/trace";
+import { contextFill, foldTrace, runningStep, type StepTrace, type TraceEvent } from "../../app/lib/trace";
 
 const step = (over: Partial<StepTrace>): StepTrace => ({
   id: "s1",
@@ -64,5 +64,21 @@ describe("contextFill", () => {
   it("null window gives null fraction", () => {
     expect(contextFill({ context_tokens: 24000 }, null).fraction).toBeNull();
     expect(contextFill({ context_tokens: null }, 272000).fraction).toBeNull();
+  });
+});
+
+describe("runningStep", () => {
+  it("names the latest-started step that has not ended", () => {
+    const plan = step({ id: "p", kind: "node", name: "plan", started_at: "2026-01-01T00:00:01Z" });
+    const planDone = { ...plan, ended_at: "2026-01-01T00:00:03Z" };
+    const model = step({ id: "m", name: "gpt", started_at: "2026-01-01T00:00:03Z" });
+    const tool = step({ id: "t", kind: "tool", name: "query_metrics", started_at: "2026-01-01T00:00:04Z" });
+    expect(runningStep([ev("step_started", plan)])).toBe("plan");
+    expect(runningStep([ev("step_started", plan), ev("step_finished", planDone), ev("step_started", model), ev("step_started", tool)])).toBe("query_metrics");
+  });
+  it("is null when nothing runs, and ignores chunks that are not trace events", () => {
+    const done = step({ ended_at: "2026-01-01T00:00:02Z" });
+    expect(runningStep([])).toBeNull();
+    expect(runningStep([{ type: "progress", text: "x" }, ev("step_finished", done)])).toBeNull();
   });
 });

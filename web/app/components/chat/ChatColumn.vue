@@ -180,7 +180,8 @@ watch(
 </template>
 
 <style scoped>
-.chat { display: flex; flex-direction: column; gap: 14px; padding-bottom: 8px; }
+/* One measure for the conversation: questions end where the answers (760px) end. */
+.chat { display: flex; flex-direction: column; gap: 14px; max-width: 760px; padding-bottom: 8px; }
 .chat__quiet { color: var(--ink-2); font-size: 13px; }
 .chat__task {
   display: flex;

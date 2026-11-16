@@ -1,7 +1,7 @@
 // The forecast fan's draw plan (Plan W2 Task 5), checked as data, not pixels:
 // fanLayers(payload) lists the layers in order with their colour roles and forms.
 import { describe, expect, it } from "vitest";
-import { fanLayers, fanWindow, type FanLayer, type LineLayer } from "../../app/lib/fan";
+import { clearSpot, fanLayers, fanWindow, type FanLayer, type LineLayer } from "../../app/lib/fan";
 import { parsePayload } from "../../app/lib/payload";
 import { timeTicks, toEpoch } from "../../app/lib/chartTime";
 import { fixture } from "./helpers/fixtures";
@@ -196,5 +196,19 @@ describe("fanWindow (the default x window)", () => {
     const p = shaped(30, 1);
     p.data.forecast = { x: [], yhat: [], lo_80: [], hi_80: [], lo_95: [], hi_95: [] };
     expect(fanWindow(fanLayers(p))).toBeNull();
+  });
+});
+
+describe("clearSpot (index chip placement around revealed actuals)", () => {
+  it("keeps the upper contour when no dot is under the chip", () => {
+    expect(clearSpot([40, 90], 100, 16, 12, 5, [[300, 40]])).toBe(40);
+  });
+  it("moves to the lower contour when a revealed actual covers the upper one", () => {
+    expect(clearSpot([40, 90], 100, 16, 12, 5, [[102, 43]])).toBe(90);
+  });
+  it("gives up (null) only when both edges are covered or missing", () => {
+    expect(clearSpot([40, 90], 100, 16, 12, 5, [[100, 40], [100, 90]])).toBeNull();
+    expect(clearSpot([null, null], 100, 16, 12, 5, [])).toBeNull();
+    expect(clearSpot([null, 90], 100, 16, 12, 5, [])).toBe(90);
   });
 });

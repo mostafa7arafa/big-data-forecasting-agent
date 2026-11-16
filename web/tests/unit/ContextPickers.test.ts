@@ -25,7 +25,7 @@ describe("ContextPickers", () => {
 
   it("a past date is bounded by the dataset's coverage", async () => {
     const w = mount(ContextPickers, { props: { datasets, models, value } });
-    expect(w.find("#pick-cutoff option").text()).toBe("latest data");
+    expect(w.findAll("#pick-cutoff option").map((o) => o.text())).toEqual(["latest data", "data through…"]);
     expect(w.find("#pick-cutoff option").attributes("title")).toBe("data through 2026-09-30");
     await w.find("#pick-cutoff").setValue("date");
     const date = w.find("#pick-date");

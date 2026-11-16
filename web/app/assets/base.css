@@ -37,7 +37,8 @@ button:disabled { cursor: default; }
 ::selection { background: var(--water-tint); color: var(--ink); }
 :focus-visible { outline: 2px solid var(--water); outline-offset: 2px; }
 :focus:not(:focus-visible) { outline: none; }
-textarea { caret-color: var(--red); }
+/* Ink, not red: red marks what the agent predicts and nothing else. */
+textarea { caret-color: var(--ink); }
 ::placeholder { color: var(--ink-2); opacity: 1; }
 a { color: var(--water); text-underline-offset: 0.2em; text-decoration-thickness: var(--hair); }
 

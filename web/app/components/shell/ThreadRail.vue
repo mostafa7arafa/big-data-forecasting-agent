@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // The thread list (Plan W2 Task 7): the dashboard's threads, newest first, each with
-// its title, cutoff and model (fixed for the thread's life). "New thread" clears the
+// its title (two lines, the whole of it on hover), cutoff and model (fixed for the
+// thread's life). "New thread" clears the
 // selection; the next question starts one with the top bar's values.
 import PanelHeading from "../survey/PanelHeading.vue";
 
@@ -28,6 +29,7 @@ defineEmits<{ select: [id: string]; new: [] }>();
           type="button"
           class="thread-rail__item"
           :aria-current="t.id === activeId ? 'page' : undefined"
+          :title="t.title"
           @click="$emit('select', t.id)"
         >
           <span class="thread-rail__title">{{ t.title }}</span>
@@ -73,7 +75,17 @@ defineEmits<{ select: [id: string]; new: [] }>();
 }
 .thread-rail__item:hover { background: var(--water-tint); }
 .thread-rail__item[aria-current="page"] { background: var(--wood); }
-.thread-rail__title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Two lines before the cut: threads often share a long first line ("How many trips
+   should we…"), and one line left them indistinguishable. The full title is on hover. */
+.thread-rail__title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  line-height: 1.35;
+}
 .thread-rail__meta { color: var(--ink-2); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread-rail__empty { color: var(--ink-2); font-size: 13px; max-width: 24ch; }
 .thread-rail__error { color: var(--ink); font-size: 12.5px; overflow-wrap: anywhere; }

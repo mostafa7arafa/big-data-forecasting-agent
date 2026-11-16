@@ -14,7 +14,7 @@ import { computed, inject, ref, watch } from "vue";
 import uPlot from "uplot";
 import type { FanData, Num } from "../../../lib/payload";
 import type { RevealSeries } from "../../../lib/reveal";
-import { fanLayers, fanWindow, type ContourLayer, type FanLayer, type LineLayer, type RuleLayer } from "../../../lib/fan";
+import { clearSpot, fanLayers, fanWindow, type ContourLayer, type FanLayer, type LineLayer, type RuleLayer } from "../../../lib/fan";
 import { dateLabel } from "../../../lib/chartTime";
 import { formatCompact } from "../../../lib/format";
 import { CHART_MEMORY, LABEL_FONT, FONT, align, hair, lowerBound, sheetAxes, tzUTC, useUplot, withAlpha, type Tokens, type TipRow } from "../../../composables/useUplot";
@@ -146,12 +146,15 @@ function overlay(u: uPlot, tok: Tokens, ls: FanLayer[], xs: number[]): void {
             y80 = y95 + chipH + 1 * dpr;
           }
         }
-        for (const [c, y] of [[c95, y95], [c80, y80]] as const) {
-          if (y == null) continue;
+        const clamp = (v: number | null) => (v == null ? null : Math.min(Math.max(v, top + chipH / 2), bottom - chipH / 2));
+        const lo80 = clamp(place(c80.lo[k]));
+        for (const [c, hiY, loY] of [[c95, y95, clamp(lo95)], [c80, y80, lo80]] as const) {
           const w = ctx.measureText(c.label).width + 6 * dpr;
           const pad = dotR + 2 * dpr;
-          // A revealed actual under the chip wins: the legend still names the range.
-          if (dots.some(([px, py]) => Math.abs(px - x) < w / 2 + pad && Math.abs(py - y) < chipH / 2 + pad)) continue;
+          // A revealed actual under the chip moves it to the range's lower contour; only
+          // when both edges are covered does the dot win and the legend name the range.
+          const y = clearSpot([hiY, loY], x, w, chipH, pad, dots);
+          if (y == null) continue;
           ctx.fillStyle = tok[c.chip]!;
           ctx.fillRect(Math.round(x - w / 2), Math.round(y - chipH / 2), Math.round(w), chipH);
           ctx.fillStyle = tok[c.stroke]!;

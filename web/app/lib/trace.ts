@@ -91,6 +91,21 @@ export function traceEventsOf(chunks: unknown[]): TraceEvent[] {
   );
 }
 
+/**
+ * The name of the step running now: the latest-started step that has not ended, from
+ * a run's custom stream chunks. Null when nothing is running (or nothing has started).
+ */
+export function runningStep(chunks: unknown[]): string | null {
+  const steps = foldTrace(traceEventsOf(chunks), 0).steps.filter((s) => s.ended_at === null);
+  let best: StepTrace | null = null;
+  for (const s of steps) {
+    const t = s.started_at ? Date.parse(s.started_at) : NaN;
+    const b = best?.started_at ? Date.parse(best.started_at) : NaN;
+    if (!best || (Number.isFinite(t) && !(t < b))) best = s;
+  }
+  return best?.name ?? null;
+}
+
 /** The earliest step start, in ms; null when no step has one. */
 export function runStart(steps: StepTrace[]): number | null {
   let min: number | null = null;

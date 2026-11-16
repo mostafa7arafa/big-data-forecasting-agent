@@ -2,6 +2,7 @@
 // The top bar's run context (Plan W2 Task 7): dataset, cutoff and model, all from
 // /meta. Cutoff is "latest data" or a date inside the dataset's coverage. These are
 // fixed for a thread's life: a change here starts a new thread (useThreads.choose).
+// The cutoff reads as one phrase: "latest data", or "data through…" and its date.
 import { computed, ref, watch } from "vue";
 import type { Meta } from "../../lib/api";
 import type { RunContext } from "../../composables/useThreads";
@@ -65,11 +66,10 @@ const onModel = (e: Event) => emit("choose", { model: (e.target as HTMLSelectEle
         <option v-for="d in datasets" :key="d.name" :value="d.name">{{ d.name }}</option>
       </select>
       <span class="pickers__sep" aria-hidden="true">·</span>
-      <span class="pickers__lead">data through</span>
       <label class="visually-hidden" for="pick-cutoff">Cutoff</label>
       <select id="pick-cutoff" class="pickers__select" data-testid="cutoff" :value="mode" @change="onMode">
         <option value="latest" :title="maxDay ? `data through ${maxDay}` : undefined">latest data</option>
-        <option value="date">a past date…</option>
+        <option value="date">data through…</option>
       </select>
       <template v-if="mode === 'date'">
         <label class="visually-hidden" for="pick-date">Cutoff date</label>
@@ -123,9 +123,6 @@ const onModel = (e: Event) => emit("choose", { model: (e.target as HTMLSelectEle
 .pickers__hint { font-size: 12px; }
 .top-bar__space { flex: 1; }
 
-@media (max-width: 900px) {
-  .pickers__lead { display: none; }
-}
 @media (max-width: 720px) {
   .pickers__model { display: none; }
 }

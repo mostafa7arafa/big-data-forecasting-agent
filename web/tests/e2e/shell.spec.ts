@@ -66,6 +66,17 @@ test("below 1100px the rail and the trace are drawers opened from the top bar", 
   expect(scroll).toBeLessThanOrEqual(0);
 });
 
+test("the first Tab stop is a skip link that moves focus to the question box", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Threads" })).toBeVisible();
+  await page.keyboard.press("Tab");
+  const skip = page.getByRole("link", { name: "Skip to the question box" });
+  await expect(skip).toBeFocused();
+  await expect(skip).toBeInViewport();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#composer-input")).toBeFocused();
+});
+
 test("/lab/charts shows a frame per kind in both themes", async ({ page }) => {
   await page.goto("/lab/charts");
   const kinds = ["line", "area", "forecast_fan", "bar", "heatmap", "map", "histogram", "box", "scatter", "kpi", "small_multiples"];
