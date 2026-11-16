@@ -4,7 +4,7 @@
 // answer. The active thread id lives in the URL (?thread=), so a reload re-attaches to
 // a run still in flight. Task 8: the trace panel follows the live run, or the turn
 // chosen in the chat; the rail's tray tracks the thread's background tasks. The swarm
-// comes in Task 9.
+// (Task 9) takes its shape from the streamed custom events.
 import { computed, nextTick, ref, shallowRef, watch } from "vue";
 import { Client } from "@langchain/langgraph-sdk";
 import ThreadRail from "../components/shell/ThreadRail.vue";
@@ -201,6 +201,7 @@ function onNew() {
         :context-note="contextNote"
         :revealable="!!ctx?.cutoff"
         :selected="selected"
+        :events="agent.customEvents.value"
         @select="selectTurn"
       />
     </template>

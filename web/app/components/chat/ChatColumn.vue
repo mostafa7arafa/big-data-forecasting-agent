@@ -2,14 +2,16 @@
 // The chat: questions right, answers left, the current run streaming in its own
 // answer card, queued questions after it, and any server or network error inline as
 // a plain message (never a silent spinner). With no turns it is the start screen,
-// with a slot for the large swarm (Task 9) and the legend of marks and lines.
+// with the large swarm (Task 9) and the legend of marks and lines.
 import { computed, nextTick, ref, watch } from "vue";
 import AnswerCard from "./AnswerCard.vue";
 import QuestionBubble from "./QuestionBubble.vue";
+import Swarm from "../swarm/Swarm.vue";
 import PanelHeading from "../survey/PanelHeading.vue";
 import SurveyMark from "../survey/SurveyMark.vue";
 import type { LiveText } from "../../lib/live";
 import type { Turn, Verification } from "../../lib/turns";
+import { swarmStateFor } from "../../lib/swarm/states";
 
 const props = defineProps<{
   turns: Turn[];
@@ -28,6 +30,11 @@ const props = defineProps<{
   revealable?: boolean;
   /** The turn whose trace the panel shows; null follows the latest. */
   selected?: number | null;
+  /**
+   * The current run's custom stream chunks: the swarm's shape comes from them (Task 9).
+   * They belong to the live card only — an older turn reads its own record.
+   */
+  events?: readonly unknown[];
 }>();
 const emit = defineEmits<{ select: [index: number] }>();
 
@@ -41,6 +48,8 @@ const MARKS = [
 ];
 
 const empty = computed(() => props.turns.length === 0 && !props.threadLoading && props.queued.length === 0);
+// The creature waits on the start screen while no run is going.
+const introState = computed(() => swarmStateFor(props.events ?? [], null));
 const lastIndex = computed(() => props.turns.length - 1);
 const streamingIndex = computed(() => {
   const last = props.turns.at(-1);
@@ -87,7 +96,7 @@ watch(
 <template>
   <div ref="root" class="chat">
     <section v-if="empty" class="intro" aria-labelledby="intro-heading">
-      <div class="swarm-slot" data-size="large" aria-hidden="true" />
+      <Swarm :state="introState" size="large" />
       <h1 id="intro-heading" class="intro__title">Ask a question about the data.</h1>
       <p class="intro__lede">
         Each answer carries a verification mark, the chart behind its figures, and a trace of what the run
@@ -154,6 +163,7 @@ watch(
         :streaming="i === streamingIndex"
         :live="i === streamingIndex ? live : null"
         :partial="partials.get(i) ?? null"
+        :events="i === streamingIndex ? events : undefined"
         :revealable="revealable"
         :selected="selected === i || (selected == null && i === lastIndex)"
         @select="emit('select', i)"
@@ -193,7 +203,6 @@ watch(
 .chat__error-head { font-weight: 600; margin-right: 0.35em; }
 
 .intro { display: flex; flex-direction: column; gap: 12px; max-width: 68ch; padding-top: 40px; }
-.intro .swarm-slot { width: 160px; height: 120px; }
 .intro__title { font-size: 22px; font-weight: 600; letter-spacing: -0.01em; line-height: 1.25; text-wrap: balance; }
 .intro__lede { color: var(--ink-2); font-size: 15px; line-height: 1.5; text-wrap: pretty; }
 .intro__context { font-size: 13px; color: var(--ink-2); }

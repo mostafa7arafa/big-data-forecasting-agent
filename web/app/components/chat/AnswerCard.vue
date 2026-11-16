@@ -1,5 +1,5 @@
 <script setup lang="ts">
-// The answer to one turn, set left (Plan W2 Task 7): a slot for the small swarm and
+// The answer to one turn, set left (Plan W2 Task 7): the small swarm (Task 9) and
 // the verification mark with its reason; the narrative with predicted values in red;
 // one chart per chart id, fetched for the thread's segment, with the forecast
 // scorecard under each fan (Ruling R-W2: from ChartCard's loaded payload); the SQL
@@ -10,6 +10,7 @@
 import { computed, shallowReactive } from "vue";
 import ChartCard from "../charts/ChartCard.vue";
 import SurveyMark from "../survey/SurveyMark.vue";
+import Swarm from "../swarm/Swarm.vue";
 import Narrative from "./Narrative.vue";
 import Scorecard from "./Scorecard.vue";
 import QueryDetails from "./QueryDetails.vue";
@@ -17,6 +18,7 @@ import FeedbackBar from "./FeedbackBar.vue";
 import type { ChartPayload, FanData } from "../../lib/payload";
 import type { LiveText } from "../../lib/live";
 import type { Turn } from "../../lib/turns";
+import { swarmStateFor } from "../../lib/swarm/states";
 
 const props = defineProps<{
   turn: Turn;
@@ -30,6 +32,11 @@ const props = defineProps<{
   live?: LiveText | null;
   /** Text that had streamed before an interruption. */
   partial?: string | null;
+  /**
+   * The streaming run's custom chunks (Task 9: the swarm reads its state from them).
+   * Only the live card is given them; every other answered turn reads its own record.
+   */
+  events?: readonly unknown[];
   /** The thread has a past cutoff (Task 8): a finished answer's forecasts can be revealed. */
   revealable?: boolean;
   /** The trace panel shows this turn's trace. */
@@ -54,6 +61,15 @@ function facetScorecards(p: ChartPayload | undefined): FacetCard[] {
 }
 
 const answer = computed(() => props.turn.answer);
+/** The kind of the turn's first chart that has loaded (comparing and heatmap poses). */
+const chartKind = computed<string | null>(() => {
+  for (const id of answer.value?.charts ?? []) {
+    const p = loaded.get(id);
+    if (p) return p.kind;
+  }
+  return null;
+});
+const swarmState = computed(() => swarmStateFor(props.events ?? [], props.turn, chartKind.value));
 const mode = computed<"streaming" | "interrupted" | "answered">(() =>
   props.streaming && !answer.value ? "streaming" : props.turn.interrupted ? "interrupted" : "answered",
 );
@@ -63,7 +79,7 @@ const interruptedText = computed(() => answer.value?.narrative || props.partial 
 <template>
   <article class="answer" :data-mode="mode" :aria-busy="mode === 'streaming' || undefined">
     <header class="answer__head">
-      <div class="swarm-slot" data-size="small" aria-hidden="true" />
+      <Swarm :state="swarmState" size="small" />
       <SurveyMark v-if="mode === 'answered' && answer?.verification" :verification="answer.verification" />
       <span v-else-if="mode === 'interrupted'" class="answer__label">interrupted</span>
       <span v-else-if="mode === 'streaming'" class="answer__label answer__label--working" role="status">
@@ -120,7 +136,6 @@ const interruptedText = computed(() => answer.value?.narrative || props.partial 
 <style scoped>
 .answer { display: flex; flex-direction: column; gap: 10px; max-width: 760px; }
 .answer__head { display: flex; align-items: center; gap: 10px; min-height: 26px; }
-.swarm-slot { flex: none; width: 34px; height: 26px; }
 .answer__trace {
   display: inline-flex;
   align-items: center;
