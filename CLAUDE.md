@@ -12,6 +12,7 @@ An AI data analyst over ~162M NYC taxi trips (DuckDB over Parquet) that answers 
 
 ## How we work
 - Superpowers process: brainstorm → spec → plan → subagent-driven development. Don't build before a spec/plan is approved.
+- Motto: research before building, never reinvent the wheel. Check the installed libraries first (LangChain/deepagents middleware, official packages and UIs), then the public ecosystem; write custom code only for what is genuinely ours (the verifier, cutoff rules, memory approval gate, steering inbox). Every spec carries a "Reused vs built" table with exact package versions, verified against the installed code.
 - Implementation is delegated to external agents, visible in Herdr panes next to Claude: Cursor (`composer-2.5` or `grok-4.7-medium`, normal speed, never `-fast`) and Pi (OpenRouter `deepseek/deepseek-v4.1-flash-1017`; split a pane per task, close it after). Start with `herdr agent start <name> --kind cursor|pi --pane <id> -- --model <m> [--force --trust]`; send a dispatch file via `herdr agent prompt`.
 - Delegates never commit. Claude re-runs gates, gets an independent Claude-subagent review (sonnet; opus for security/statistics), runs fix rounds, then commits with the attribution trailer.
 - One implementer at a time. Briefs, dispatches, reports, reviews live in the ledger directory.

@@ -1,109 +1,124 @@
-# H1: an agentic harness — design
+# H1: rebuild the analyst on deepagents — design
 
 Status: draft for owner review · 2026-11-17 · branch `feat/web` (merged to master only when the web app is healthy and complete, on the owner's word)
+Motto (owner): research before building, never reinvent the wheel. Every component below is reused unless the "Reused vs built" table says otherwise.
 
 ## Intent
 
-The owner wants the analyst to behave like a capable coding agent in a terminal: it takes a steer mid-task without losing its work, never forgets what it already learned, paces itself instead of being cut off, and splits work across helpers when that is faster. A client who does not know the data must be able to have a long, wandering conversation with it.
+The owner wants the analyst to behave like a capable coding agent working with them: it follows a workflow (understand → plan → execute → validate), asks when it is unsure (multiple choice, as in this chat), takes a steer mid-task without losing work, never forgets what it learned, paces itself instead of being cut off, and splits work across helpers. A client who does not know the data must be able to have a long, wandering conversation with it.
 
 Evidence that started this (thread `01a1e692…`, 2026-11-16, 5 runs):
-- A steer ("also the numrical columns") cancelled the running run (`multitask_strategy: interrupt`), which rolled its work back; the turn reads INTERRUPTED.
-- The next run made ~50 tool calls, repeating the same `describe` lookups 4–6 times, until `ToolCallLimitMiddleware(run_limit=40)` stopped it. Root cause, confirmed in code: `ClearOldToolResults(keep_last=6)` (`src/analyst/middleware/clearing.py`) replaces older tool results with handle stubs; `describe` results have no handle, so after a batch of 4–8 lookups the model could no longer see what it had learned.
-- The answer written after the cut-off omitted the chart `make_chart` had returned three times (`c_4ae85adfa8`) and claimed the chart tool returned no id.
-- The verifier labelled it NOT VERIFIED for "unsupported causal claim" (the word "because" in a sentence about the agent's own steps) and "untraced number 2025" (a year).
+- A steer cancelled the running run (`multitask_strategy: interrupt`) and rolled its work back; the turn reads INTERRUPTED.
+- The next run repeated the same `describe` lookups 4–6 times (~50 tool calls) until `ToolCallLimitMiddleware(run_limit=40)` stopped it. Root cause, confirmed in code: our `ClearOldToolResults(keep_last=6)` replaced older results with handle stubs, and `describe` results have no handle.
+- The answer written after the cut-off omitted the chart `make_chart` had returned three times and claimed the tool returned no id.
+- The verifier flagged "because" in a sentence about the agent's own steps as a causal claim, and the year "2025" as untraced.
+
+## Target architecture
+
+```
+outer graph (ours: the hard gates)          create_deep_agent (deepagents 0.7.37): the brain
+  analyst ───────────────────────────────►   workflow skills: understand → plan → execute → validate
+  verify   every number traced; cutoff        ask_user (multiple choice, "Other", multi-select)
+  answer   structured answer to the UI        todos (the visible plan) · helpers (task) · background worker
+                                              in-state files: /scratch writable, /history read-only, no shell
+                                              built-in summarisation + large-result offload
+                                              ours: steer inbox, budgets, trace/cost, cutoff narrowing
+```
+
+The verifier stays outside the agent as a hard gate: a skill is an instruction a model can skip under pressure; the gate cannot be skipped.
+
+## Reused vs built
+
+| Need | Reused (exact) | Built by us | Removed from our code |
+|---|---|---|---|
+| Agent loop | `deepagents.create_deep_agent` 0.7.37 | config only | inner `langchain.agents.create_agent` setup |
+| Compaction | deepagents `SummarizationMiddleware` (+ `SummarizationToolMiddleware`, `compact_conversation`), full history offloaded to the backend | trigger tuned from `config/models.yaml` context windows | `compact` node, digest, interrupted-record bookkeeping |
+| Not forgetting results | deepagents `FilesystemMiddleware` large-result offload with preview | — | `ClearOldToolResults` |
+| Visible plan | deepagents/langchain `TodoListMiddleware` (`write_todos`) | todos → the dashboard's plan view | `plan` node |
+| Helpers it waits on | deepagents `SubAgentMiddleware` (`task`) | wrapper: handles into the turn, cost into the trace, cap 4, budgets | — |
+| Background work | deepagents `AsyncSubAgentMiddleware` (already used) | — | — |
+| Workflows | deepagents `SkillsMiddleware` (SKILL.md, progressive disclosure) | the dataset-agnostic skills themselves | — |
+| Ask the user | `AskUserMiddleware` / `ask_user` from `deepagents-cli` 0.3.0 (MIT): free text, multiple choice with "Other", multi-select, LangGraph interrupt | vendored single module with attribution (or the package, if the spike shows it imports cleanly without its terminal UI) | — |
+| Self-check before finishing | deepagents `RubricMiddleware` (separate grader, revise loop) | the rubric text | — |
+| Retries / fallback | langchain `ModelRetryMiddleware`, `ToolRetryMiddleware`, `ModelFallbackMiddleware` | config | — |
+| Hard limits | langchain `ToolCallLimitMiddleware` / `ModelCallLimitMiddleware` as the runaway guard | budget notes + the partial answer at the guard | — |
+| Helper streams in the UI | `@langchain/vue` 1.2.9 `stream.subagents` | — | hand-made worker progress plumbing (W3) |
+| Steering | none exists for the main agent (deepagents has steer/queue only for async helpers, `update_strategy`; the CLI's Enter-to-steer is app code, deepagents issue #1390) | inbox middleware | `interrupt` as steer |
+| Verifier, cutoff rules, memory approval gate | none | ours (unchanged in spirit) | — |
+| Long-term memory | deepagents `MemoryMiddleware` + `langmem` 0.0.30 | Plan D (not H1) | — |
+
+## Task 1 is a spike (decision before the rebuild)
+
+Questions, each answered with evidence in the followups doc:
+1. Can `create_deep_agent`'s default general-purpose helper and file tools be removed or wrapped (no unwrapped path that produces untraceable numbers)? Is `execute` absent with a `StateBackend` (no sandbox backend)?
+2. Do `FilesystemPermission` rules confine writes to `/scratch` and make `/history` and `/skills` read-only?
+3. Does `AskUserMiddleware` work through the Agent Server (interrupt surfaces to a v2 client, resume with the answer)?
+4. Prompt overhead: tokens added per model call by deepagents' built-in instructions; cost per question on a 10-question sample from the eval set, today's agent vs the deep agent.
+5. Does `SummarizationMiddleware` keep the handles the verifier needs (or can the offloaded history be read back for them)?
+
+Decision rule: rebuild on deepagents if 1–3 pass and cost per question rises by ≤ 25%. Otherwise keep today's loop and adopt the individual middlewares that pass. The decision is a ruling in the ledger with the numbers.
 
 ## Goals
 
-1. **Steer joins the running work.** A steer is delivered into the live run at its next model call as a new user instruction; work already done is kept. Stop remains a hard cancel. Queue still runs after the current answer.
-2. **Nothing learned is lost.** Clearing is driven by context budget, not a count. Small results (`describe`, `read_knowledge`) are never cleared. A cleared result leaves a one-line summary plus its handle, never a bare stub. An identical repeat call (same tool, same arguments, same run) returns "already fetched" plus the earlier result, without re-running.
-3. **Paced, not cut.** The tool-call and model-call caps become budgets. The agent is told its usage as it approaches them (e.g. at 50%, 80%) and asked to plan the rest. A far higher hard limit remains as a runaway guard. On reaching it the agent writes an honest partial answer (what is done, what is left) and the turn offers **Continue**, which resumes from the saved state.
-4. **Helpers when needed.** Besides the existing background worker (async, for slow forecasts), the agent can run synchronous helpers in parallel and wait for their results (deepagents `SubAgentMiddleware`, the `task` tool) — e.g. one per column for "categories in every column". Helpers inherit the run's dataset and cutoff (narrowing only, as the worker does) and the same read-only tools. Their progress reaches the dashboard: this also fixes the known gap that worker progress events never reach the UI (worker runs use the default stream mode).
-5. **Every artifact reaches the answer.** Every chart (and, from W3, table) made in a turn is attached to that turn's answer automatically, whether or not the model lists it.
-6. **Verifier false alarms fixed.** Years and interval labels ("80%", "95%") used as labels are not untraced numbers; causal-claim detection ignores sentences about the agent's own process ("I couldn't attach the chart because…"). Known examples to pin as tests: "2026", "80", "7", "3.85652e+06", "12.9833", "2025", and the "because" sentence above. Each must be diagnosed (why untraced) before it is fixed; a real untraced number must still fail.
+1. **Workflow skills.** Dataset-agnostic SKILL.md files shipped read-only under `/skills`:
+   - *understand* — restate the question; check the ask triggers;
+   - *plan* — write todos;
+   - *execute* — tools and helpers;
+   - *validate* — the rubric self-check;
+   - task skills: *explore the data*, *compare*, *forecast*, *explain* (procedures: e.g. forecast always backtests against SeasonalNaive).
+   No dataset words in the skills (the existing test extends to them).
+2. **Ask when unsure.** The agent calls `ask_user` (2–4 options plus "Other", or multi-select) when the answer depends on a choice it would otherwise guess — which measure, which period, which segment, forecast vs history, which of several readings of the question — or when its self-rated confidence in its reading is below 0.75. It never asks about things the data or memory already answers. The question and the user's choice persist in the thread.
+3. **Steer joins the running work.** A steer is delivered at the next model call as a human message with `source: "steer"`; work done is kept. Stop stays a hard cancel; Queue runs after the answer.
+4. **Nothing learned is lost.** Large results are offloaded to files with a preview (deepagents), small results stay. An identical repeat of a read-only data call returns "already fetched" plus the earlier result and its handles.
+5. **Paced, not cut.** Budget notes at 50% and 80% of the soft budget. At the hard guard, one tool-free model call writes an honest partial answer (`partial`, `remaining`), and the turn offers Continue (`source: "continue"`), which resumes from state.
+6. **Helpers.** Parallel helpers through the wrapped `task` tool; they inherit dataset and cutoff (narrowing only) and the read-only data tools; their handles reach the verifier; their cost reaches the trace; progress reaches the dashboard via `stream.subagents`.
+7. **Every artifact reaches the answer.** The turn's distinct, successful chart and table ids, in the order made.
+8. **Verifier false alarms fixed.** Years and interval labels used as labels are not untraced numbers; causal detection ignores sentences about the agent's own process. Each listed example ("2026", "80", "7", "3.85652e+06", "12.9833", "2025", the "because" sentence) is diagnosed first; one that is really untraced becomes a must-fail test, with a ruling.
+
+## Settled details [my calls]
+
+- **Turn scoping.** Human messages with `source` `steer` or `continue` are not turn starts. The turn starts at the last human message with no `source` or `source: "queue"`. Exempt question text = that message plus the turn's steers. Handles reach back to the turn start, so results fetched before a steer, or before Continue, stay citable.
+- **Steer delivery, single owner.** Inbox = Agent Server Store, namespace `("inbox", thread_id)`, one key per steer id, written by the dashboard through the SDK. The analyst's middleware drains it before each model call. Helpers never drain (the middleware is not in their stack). At run end the server converts any undrained steer into the next run (`enqueue`, `source: "queue"`, "arrived after the answer"). Drain and convert both claim the item by atomic delete-if-present, so exactly one wins. A custom event `steer {id, status: delivered | queued}` tells the UI.
+- **Budgets.** Soft budget 40 tool calls / 25 model calls per run (today's caps); hard guard 150 / 60. The verify→analyst retry is the same run for budgets and the dedupe cache (both live in graph state). A partial answer is verified but gets no retry.
+- **Helpers.** At most 4 in parallel; each has 20 tool calls / 10 model calls; helper calls count against the parent's hard guard.
+- **Dedupe scope.** Only `describe`, `read_knowledge`, `query_metrics`, `make_chart`. Never `check_async_task` or any polling or background tool, never `run_python`, never `forecast`. The deduped message carries the original artifact.
+- **Files.** `StateBackend` (in thread state, nothing on disk). Writable: `/scratch`. Read-only: `/history` (offloaded conversation), `/skills`, and offloaded results. No `execute`: real code runs only in the existing Docker sandbox (`run_python`), which stays the one security boundary.
+- **Eval acceptance.** ≥ 41/55 on `make eval-agent` (today 41/55, `openai-gpt-6-luna-ddd0fdb-cee4069d`). Every question whose result changed gets a one-line reason. Add 6 deliberately ambiguous questions to measure asking: it should ask on ≥ 5 of 6, and on no more than 3 of the original 55.
 
 ## Non-goals
 
-- The agent-derived data guide and long-term memory (Plans C and D). H1 only makes the agent able to hold a long exploration; it does not add the overview tool.
-- New tools other than what the goals need. No change to the engine's security boundary (single SELECT, AST validation, cutoff).
-- Dashboard UI beyond the event/data contracts W3 needs (W3 builds the UI).
+- The data guide derived by calibration (Plan C) and long-term memory with the approval gate (Plan D).
+- Any change to the engine's security boundary (single SELECT, AST validation, cutoff).
+- Dashboard UI beyond the contracts W3 needs.
 
 ## Anti-goals
 
-- A steer that silently drops the user's message, or applies it to the wrong run.
-- Unbounded spend: the runaway guard and the cost meter stay; budgets are visible in the trace.
-- Helpers that can see past the cutoff or another dataset.
-- "Fixing" the verifier by loosening it so that a genuinely untraced number passes.
+- A steer silently dropped, duplicated, or applied to the wrong run.
+- Unbounded spend; budgets and cost are always visible.
+- Helpers that see past the cutoff or another dataset.
+- An agent that nags: asking about what the data already answers.
+- "Fixing" the verifier by loosening it so a really untraced number passes.
+- Shell or disk access for the agent.
 
-## Constraints
+## Contracts for W3
 
-- `src/analyst/` stays dataset-agnostic (the existing test).
-- Model prices and context windows only from `config/models.yaml`.
-- Exact version pins; no new dependency unless unavoidable.
-- Evaluation must not regress: `make eval-agent` currently 41/55 (75%, `openai-gpt-6-luna-ddd0fdb-cee4069d`). H1 reports the new score as a LangSmith experiment and explains any question that changed.
-
-## Approaches considered
-
-**Steering delivery**
-- A. *Inbox read before each model call* (chosen). The client writes the steer to a per-thread inbox; a middleware drains it before each model call and appends it as a human message marked `source: "steer"`. The run keeps its work. If no model call happens again (the run is finishing), the inbox is drained at answer time or, failing that, the message runs as the next queued question — never dropped.
-- B. *LangGraph `interrupt` (today)*. Cancels and rolls back — loses work. Rejected.
-- C. *`rollback`-free cancel and restart with the transcript*. Keeps messages but restarts reasoning and pays the prompt again. Rejected as slower and lossy for in-flight tool calls.
-
-**Inbox storage** [builder's call, recommendation]: the Agent Server's built-in Store (namespace `("inbox", thread_id)`), written by the dashboard through the SDK and read via `runtime.store` in the middleware — no new route. If the in-memory dev server's Store proves unsuitable, a small route in `src/analyst/http/app.py` writing to the same namespace.
-
-**Loop prevention**: dedupe identical calls + budget-based clearing that never clears small results (chosen) vs. raising the caps (rejected: delays the same failure).
-
-## Decided values [my calls, owner may override]
-
-- Budgets: soft budget 40 tool calls / 25 model calls (today's caps), with notes injected at 50% and 80%; hard runaway guard 150 tool calls / 60 model calls per run.
-- Clearing: keep tool results while the conversation is under 50% of the compaction threshold; above it, clear oldest first, never `describe`/`read_knowledge`/results under 1,000 chars; a cleared result keeps its first line and handle.
-- Dedupe key: (tool name, canonical JSON of arguments) within one run; the duplicate's result is the earlier result prefixed with "already fetched in this run".
-- Helpers: at most 4 in parallel; each with its own call budget (20 tool calls); results returned as summary cards (≤ 4,096 chars) and handles, like every tool.
-- Continue: a human message with `source: "continue"`; the prompt tells the agent to resume the unfinished plan.
-
-## Settled after the builder check [my calls]
-
-**Turn scoping (steer and continue).** Today "the question" is the latest human message other than verify/plan, and that one rule drives the verifier's exempt numbers (`_question`), the handles it accepts (`_turn`), where the trace starts (`_run_messages`) and turn starts (`_turn_starts`). New rule: human messages with `source` `steer` or `continue` are **not** turn starts. A turn starts at the last human message with no `source` (or `source: "queue"`). The question text for exemptions is that message plus every steer in the turn. Handles reach back to that turn start, so handles fetched before a steer, and in a partial run before Continue, stay citable. The trace of a continued turn spans both runs, with the boundary shown.
-
-**Steer delivery, single owner.** The analyst's own middleware drains the inbox before each model call. When the analyst loop has ended (the answer is being written or verified), the run does not consume the steer. At run end, the **server** turns any undrained steer into the next run on the thread (`multitask_strategy: enqueue`, message `source: "queue"`, marked "arrived after the answer"). Drain and convert both take the item with an atomic delete-if-present on the Store key (`("inbox", thread_id)`, one key per steer id), so exactly one wins: never duplicated, never dropped. A steer sent when no run is active goes straight to a normal queued run from the client. The client learns the outcome from a custom event `steer` with `{id, status: "delivered" | "queued"}`. Until then the bubble shows "steer pending".
-
-**Helpers: a wrapped task tool, not the stock one.** The stock `SubAgentMiddleware` task tool drops custom events (`stream_mode=["values","checkpoints"]`), returns no handles, and hides helper model calls from the trace and cost. H1 builds `run_helpers` on the same deepagents pieces:
-- it streams helper runs with `custom` included and re-emits their progress on the parent stream, the way `graph.py` already re-emits worker events;
-- the ToolMessage artifact carries every handle the helpers produced, so `collect_handles` sees them;
-- helper token usage and cost are summed into the parent trace as one `helper` step per helper, and the cost meter includes them;
-- the cap of 4 parallel helpers is enforced by the tool;
-- helpers never drain the inbox (the steer middleware is not in their stack);
-- helper calls count against the parent's hard guard, and each helper has its own budget of 20 tool calls and 10 model calls.
-
-**Partial answer at the guard.** Our own budget middleware replaces `ToolCallLimitMiddleware`/`ModelCallLimitMiddleware`. At the hard guard it allows exactly one more model call, with tools disabled, to write the structured answer. `Answer` gains `partial: bool` and `remaining: list[str]`. A partial answer is verified like any answer (claims must still trace) but gets no verify-retry, since retrying would spend past the guard. The verify→analyst retry is the same run for budgets and for the dedupe cache: counters and cache live in graph state for the run, not in the inner agent.
-
-**Dedupe scope.** Dedupe applies only to read-only data tools whose output depends only on their arguments and the run's cutoff: `describe`, `read_knowledge`, `query_metrics`, `make_chart` (same spec returns the same chart). It never applies to `check_async_task` or any polling or background tool, to `run_python`, or to `forecast`. A deduped ToolMessage carries the original artifact (handles).
-
-**Context safety for long runs.** Compaction can also trigger mid-run when the context passes the compaction threshold (today only at turn start), so a 150-call run cannot outgrow the window.
-
-**Artifacts attached.** The turn's distinct chart and table ids are attached in the order made. Failed `make_chart` calls are excluded, and a spec made twice appears once.
-
-**Verifier false alarms.** Each listed example is diagnosed first. If the diagnosis shows the number really is untraced (for instance "3.85652e+06" written from a value that was never fetched), its test becomes a **must-fail** test and the finding is recorded. I rule on each one in the plan's ledger, and the owner sees the rulings.
-
-**Eval acceptance.** The run is accepted at ≥ 41/55. Every question whose result changed in either direction gets a one-line explanation in the followups doc. A drop below 41 blocks the plan until it is explained and fixed.
-
-## Events and data contracts for W3
-
-- The human message of a steer carries `additional_kwargs.source = "steer"`; of a queued question `"queue"`; of Continue `"continue"`. Turns are built from these (W3).
-- A turn that hit the runaway guard carries `analyst_answer.partial = true` and `remaining: string[]`.
-- Helper start/progress/finish arrive as custom `progress` events with the helper's id and label, on the parent run's stream.
-- Budget notes appear in the trace as steps of kind `node` named `budget`.
+- Human messages carry `additional_kwargs.source`: `steer`, `queue`, `continue`, or none.
+- `ask_user` arrives as a LangGraph interrupt with `{questions: [{id, text, type: "choice" | "multi" | "text", options?, required}]}`; the UI resumes the run with `{answers: {id: value}}`.
+- Todos from `stream.values.todos`; helpers from `stream.subagents`.
+- `analyst_answer.partial` and `remaining`; custom event `steer`.
 
 ## Tests (each pinned before the code)
 
-- Steer: a scripted fake model; a steer written mid-run appears as the next model input after the current tool results; prior tool messages are still in state; nothing is rolled back. Steer arriving after the last model call runs as the next question.
-- Clearing: a run with 12 `describe` calls keeps all of them visible; large results are cleared with first line + handle.
-- Dedupe: a second identical call does not hit the tool; returns the earlier result.
-- Budgets: notes at 50%/80%; at the runaway guard a partial answer with `remaining`; Continue resumes and finishes.
-- Helpers: parallel helpers honour the parent's cutoff (a helper query past cutoff fails closed); progress events reach a v2 client stream.
-- Artifacts: every `make_chart` id from the turn is in `answer.charts`.
-- Verifier: each listed false alarm passes; a planted untraced number still fails.
-- Replay the thread `01a1e692…` scenario as an integration test (fake model where possible) and as a live check.
+- Spike results recorded with numbers.
+- Steer: a scripted fake model; a steer mid-run is the next model input; prior tool messages persist; nothing rolled back; a steer after the last model call becomes the next run exactly once.
+- Ask: an ambiguous question produces an `ask_user` interrupt; the resumed answer uses the choice; an unambiguous one does not ask.
+- Offload: 12 `describe` calls stay visible; a large result is offloaded and readable.
+- Dedupe, budgets, partial answer, Continue.
+- Helpers: cutoff fails closed; handles reach `collect_handles`; cost in the trace; progress on a v2 stream.
+- Artifacts attached; verifier examples.
+- File permissions: writes outside `/scratch` are denied; no `execute` tool exists.
+- Replay of the `01a1e692…` scenario, scripted and live.
 
 ## Left to the builder
 
-Middleware ordering, file layout within `src/analyst/middleware/`, the exact prompt wording for budget notes and Continue, how the dedupe cache is stored per run.
+Middleware order, skill wording, prompt wording for budget notes and Continue, how the dedupe cache is stored.

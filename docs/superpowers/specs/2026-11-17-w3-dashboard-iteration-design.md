@@ -18,7 +18,19 @@ After using the dashboard on a real multi-turn conversation, the owner found: ma
    - The whole panel collapses to a thin edge with its tab labels.
 6. **Collapsible thread rail.** The rail collapses to a thin edge; state remembered per viewer. Below 1100px the existing drawers stay.
 7. **"Nothing to check" is neutral.** An answer with no claims (decline/acknowledgement) shows a neutral label, not the NOT VERIFIED warning.
-8. **Helper progress.** Helpers from H1 appear in the background tray with live progress, alongside background workers.
+8. **Helper progress.** Helpers from H1 appear in the background tray with live progress, alongside background workers, read from `@langchain/vue`'s `stream.subagents` (replacing our hand-made worker event plumbing where it covers the same ground).
+9. **The agent asks in the chat.** An `ask_user` interrupt renders as a question card in the chat: options as buttons, "Other" with a text field, multi-select as checkboxes, free text as an input. Answering resumes the run. The card stays in the thread with the chosen answer shown. A run waiting for an answer shows "waiting for you" in the trace and the rail.
+10. **Plan view from todos.** The plan shown during a run comes from the agent's todos (`stream.values.todos`): pending, in progress, done.
+
+## Reused vs built
+
+| Need | Reused (exact) | Built |
+|---|---|---|
+| Markdown | `markdown-it` (exact pin, ≥ two weeks old), `html: false` | highlight-predicted pass over its text tokens |
+| Helper/todo streams | `@langchain/vue` 1.2.9 `stream.subagents`, `stream.values.todos` | presentation |
+| Interrupt/resume | `@langchain/vue` useStream interrupt + resume (`submit(null, { command: { resume } })`) | question card |
+| Reference UI | LangChain `deep-agents-ui` (React; patterns only — what to show for todos, files, helpers) | Vue components in Survey Sheet |
+| Table virtualisation | an existing Vue virtual-list library if one passes the pin rules; otherwise native `content-visibility` | table component |
 
 ### Settled after the builder check [my calls]
 
