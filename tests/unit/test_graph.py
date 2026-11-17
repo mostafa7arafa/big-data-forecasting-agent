@@ -1123,3 +1123,28 @@ def test_custom_stream_reaches_protocol_v2_clients():
     from langgraph.stream import CustomTransformer
 
     assert CustomTransformer in build_graph().stream_transformers
+
+
+def test_agent_factory_seam_is_used():
+    """``build_graph(agent_factory=...)`` builds the inner agent through the factory."""
+    from analyst.graph import build_langchain_agent
+
+    calls: list[tuple] = []
+
+    def factory(model, ctx, middleware):
+        calls.append((model, ctx, list(middleware)))
+        return build_langchain_agent(model, ctx, middleware)
+
+    model = ScriptedModel(
+        script=[no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
+    )
+    graph = build_graph(model=model, agent_factory=factory)
+    out = asyncio.run(
+        graph.ainvoke({"messages": [HumanMessage("how many events?")]}, context=CTX)
+    )
+    assert len(calls) == 1
+    built_model, ctx, middleware = calls[0]
+    assert built_model is model
+    assert ctx == CTX
+    assert middleware  # the analyst stack is handed to the factory
+    assert out["answer"].verification.label == "verified", out["answer"].verification

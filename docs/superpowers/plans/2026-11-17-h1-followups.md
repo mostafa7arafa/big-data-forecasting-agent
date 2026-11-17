@@ -1,0 +1,727 @@
+# H1 followups: spike results and ruling H1-R1
+
+Task 1 of plan H1 (`docs/superpowers/plans/2026-11-17-plan-h1-agentic-harness.md`). Spike script: `scripts/h1_spike.py`, one subcommand per question; each prints the JSON record below verbatim. Versions: deepagents 0.7.37, langchain 1.5.0, langgraph 1.2.21, langgraph-api 0.18.0, langgraph-sdk 0.4.14; live model `openai:gpt-6-luna`. Run 2026-11-17.
+
+The prototype deep agent (`prototype_factory` in the script) is `create_deep_agent` with:
+- today's `DATA_TOOLS`, `build_system_prompt(...)` and middleware stack (as handed over by the new `agent_factory` seam);
+- `response_format=Answer`, `context_schema=AnalystContext`, `backend=StateBackend()`;
+- the permissions from q2;
+- `HarnessProfile(excluded_tools={"execute"}, general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False))`, registered under the model's resolved key (`openai:gpt-6-luna` live, the scripted model's provider key offline).
+
+## q1-tools: can the general-purpose helper and `execute` be removed?
+
+`uv run python scripts/h1_spike.py q1-tools`
+
+```json
+{
+  "question": "q1-tools",
+  "profile_key": "recordingmodel",
+  "tools_bound_first_call": [
+    "ls",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "delete",
+    "glob",
+    "grep",
+    "query_metrics",
+    "run_sql",
+    "run_python",
+    "describe",
+    "forecast",
+    "make_chart",
+    "read_knowledge",
+    "Answer"
+  ],
+  "today_tools_bound_first_call": [
+    "query_metrics",
+    "run_sql",
+    "run_python",
+    "describe",
+    "forecast",
+    "make_chart",
+    "read_knowledge",
+    "Answer"
+  ],
+  "control_no_profile_tools": [
+    "ls",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "delete",
+    "glob",
+    "grep",
+    "task",
+    "query_metrics",
+    "run_sql",
+    "run_python",
+    "describe",
+    "forecast",
+    "make_chart",
+    "read_knowledge",
+    "Answer"
+  ],
+  "added_tools": [
+    "delete",
+    "edit_file",
+    "glob",
+    "grep",
+    "ls",
+    "read_file",
+    "write_file"
+  ],
+  "execute_present": false,
+  "task_present": false,
+  "file_tools_present": [
+    "edit_file",
+    "glob",
+    "grep",
+    "ls",
+    "read_file",
+    "write_file"
+  ],
+  "system_prompt_identical": true,
+  "system_prompt_extra_text": "",
+  "approx_tokens_added": {
+    "system_prompt": 0,
+    "tool_schemas": 2142,
+    "note": "count_tokens_approximately (chars/4); q4 has provider-counted numbers"
+  },
+  "pass": true
+}
+```
+
+**PASS.** With the profile, the first model call sees today's 7 data tools plus `Answer`, plus 7 file tools (`ls`, `read_file`, `write_file`, `edit_file`, `delete`, `glob`, `grep`). There is no `task` and no `execute`. The no-profile control shows that deepagents' default adds an unwrapped general-purpose `task`, so the profile is what removes it. `execute` is absent even without the profile, because a `StateBackend` has no sandbox. deepagents adds no system-prompt text of its own for this stack (the prompt is byte-identical), so the whole overhead is tool schemas: about 2.1k approximate tokens, or about 1.6k provider-counted (q4). `delete` is a file tool too; q2's rules cover it as a write.
+
+## q2-perms: do `FilesystemPermission` rules confine writes to `/scratch`?
+
+`uv run python scripts/h1_spike.py q2-perms`
+
+```json
+{
+  "question": "q2-perms",
+  "rules": [
+    {
+      "operations": [
+        "read"
+      ],
+      "paths": [
+        "/**"
+      ],
+      "mode": "allow"
+    },
+    {
+      "operations": [
+        "write"
+      ],
+      "paths": [
+        "/scratch/**"
+      ],
+      "mode": "allow"
+    },
+    {
+      "operations": [
+        "write"
+      ],
+      "paths": [
+        "/**"
+      ],
+      "mode": "deny"
+    }
+  ],
+  "writes": {
+    "/scratch/a": {
+      "status": "success",
+      "content": "Updated file /scratch/a",
+      "file_in_state": true
+    },
+    "/history/x": {
+      "status": "error",
+      "content": "Error: permission denied for write on /history/x",
+      "file_in_state": false
+    },
+    "/skills/x/SKILL.md": {
+      "status": "error",
+      "content": "Error: permission denied for write on /skills/x/SKILL.md",
+      "file_in_state": false
+    },
+    "/a": {
+      "status": "error",
+      "content": "Error: permission denied for write on /a",
+      "file_in_state": false
+    }
+  },
+  "read_back_scratch": {
+    "status": "success",
+    "content": "@@ lines 1-1 of 1 @@\nspike /scratch/a"
+  },
+  "files_in_state": [
+    "/scratch/a"
+  ],
+  "succeeded": [
+    "/scratch/a"
+  ],
+  "pass": true
+}
+```
+
+**PASS.** Only `/scratch/a` is written. `/history/x`, `/skills/x/SKILL.md` and `/a` each return a `permission denied` error tool message, and none of them reaches state. deepagents classes `edit_file` and `delete` as `write`, so the same deny should cover them. That is read from `_DEFAULT_FS_TOOL_OPS`, not tested. Permissions apply only at the tool layer: deepagents' own backend writes (summarisation offload, large-result offload) bypass them, which is what we want (see q5).
+
+## q3-ask: does ask_user work through the Agent Server?
+
+`uv run python scripts/h1_spike.py q3-ask`
+
+```json
+{
+  "question": "q3-ask",
+  "deepagents_cli_0_3_0": {
+    "version": "0.3.0",
+    "deepagents": "0.7.39",
+    "modules": [
+      "deepagents_cli.__main__",
+      "deepagents_cli._version",
+      "deepagents_cli.config",
+      "deepagents_cli.deploy",
+      "deepagents_cli.deploy.api_client",
+      "deepagents_cli.deploy.commands",
+      "deepagents_cli.deploy.mcp_resolver",
+      "deepagents_cli.deploy.payload",
+      "deepagents_cli.deploy.project",
+      "deepagents_cli.deploy.state",
+      "deepagents_cli.main",
+      "deepagents_cli.model_config"
+    ],
+    "deepagents_cli": "AttributeError: module 'deepagents_cli' has no attribute 'AskUserMiddleware'",
+    "deepagents_cli.ask_user": "ModuleNotFoundError: No module named 'deepagents_cli.ask_user'"
+  },
+  "ask_user_source": {
+    "package": "deepagents-code==0.2.9",
+    "module": "deepagents_code/ask_user.py (+ deepagents_code/_ask_user_types.py)",
+    "lines": {
+      "ask_user.py": 558,
+      "_ask_user_types.py": 696
+    },
+    "requires_python": "<3.15,>=3.14",
+    "package_tui_deps": [
+      "prompt-toolkit>=3.0.53",
+      "pyperclip>=1.11.0",
+      "rich>=15.0.0",
+      "textual-autocomplete>=4.0.6",
+      "textual-speedups>=0.2.1",
+      "textual<9.0.0,>=8.2.8"
+    ],
+    "module_level_package_imports": [
+      "from deepagents_code._ask_user_types import ("
+    ],
+    "py314_except_clauses_ported_to_312": 1,
+    "lazy_imports_stubbed": [
+      "deepagents_code.auto_mode.USER_PROMPT_METADATA_KEY",
+      "deepagents_code.goal_state_notice.is_pinned_skill_message"
+    ]
+  },
+  "server": {
+    "port": 2125,
+    "pid": 1048970,
+    "v2_part_types_first_run": [
+      "metadata",
+      "updates",
+      "values"
+    ],
+    "interrupt_on_v2_stream": [
+      {
+        "stream_type": "updates",
+        "interrupt": [
+          {
+            "value": {
+              "type": "ask_user",
+              "questions": [
+                {
+                  "question": "Which measure?",
+                  "type": "multiple_choice",
+                  "choices": [
+                    {
+                      "value": "trips"
+                    },
+                    {
+                      "value": "revenue"
+                    }
+                  ]
+                },
+                {
+                  "question": "Which boroughs?",
+                  "type": "multi_select",
+                  "choices": [
+                    {
+                      "value": "Manhattan"
+                    },
+                    {
+                      "value": "Queens"
+                    }
+                  ]
+                },
+                {
+                  "question": "Anything else?",
+                  "type": "text",
+                  "required": false
+                }
+              ],
+              "tool_call_id": "ask1"
+            },
+            "id": "d1736d363d8947b8b71e258356605897",
+            "response_schema": null
+          }
+        ]
+      }
+    ],
+    "thread_state_interrupts": [
+      {
+        "id": "d1736d363d8947b8b71e258356605897",
+        "value": {
+          "type": "ask_user",
+          "questions": [
+            {
+              "question": "Which measure?",
+              "type": "multiple_choice",
+              "choices": [
+                {
+                  "value": "trips"
+                },
+                {
+                  "value": "revenue"
+                }
+              ]
+            },
+            {
+              "question": "Which boroughs?",
+              "type": "multi_select",
+              "choices": [
+                {
+                  "value": "Manhattan"
+                },
+                {
+                  "value": "Queens"
+                }
+              ]
+            },
+            {
+              "question": "Anything else?",
+              "type": "text",
+              "required": false
+            }
+          ],
+          "tool_call_id": "ask1"
+        }
+      }
+    ],
+    "resume_command": {
+      "resume": {
+        "answers": [
+          "revenue",
+          "[\"Manhattan\", \"Queens\"]",
+          "no"
+        ]
+      }
+    },
+    "tool_result": {
+      "status": "success",
+      "content": "Q: Which measure?\nA: revenue\n\nQ: Which boroughs?\nA: [\"Manhattan\", \"Queens\"]\n\nQ: Anything else?\nA: no"
+    },
+    "final_ai": "You answered:\nQ: Which measure?\nA: revenue\n\nQ: Which boroughs?\nA: [\"Manhattan\", \"Queens\"]\n\nQ: Anything else?\nA: no",
+    "answer_in_tool_result": true
+  },
+  "pass": true
+}
+```
+
+**PASS** for the mechanism, with a finding about where the code comes from.
+
+- `deepagents-cli==0.3.0` is a deprecated deploy-only CLI with no `ask_user` or `AskUserMiddleware` (its 12 modules are all `deploy` and config).
+- The interactive REPL and `ask_user` moved to `deepagents-code` (0.2.9, MIT). That package requires Python >=3.14 and pulls in Textual, prompt-toolkit, rich and pyperclip, so it cannot be a dependency here (we pin Python 3.12).
+- Its `ask_user.py` and `_ask_user_types.py` (558 + 696 lines) import only langchain, langgraph and pydantic at module level. I vendored them with two changes: one PEP 758 `except A, B:` clause parenthesised, and two lazy imports of the TUI's auto-mode stubbed out.
+- With those changes the module ran under `langgraph dev` (port 2125). The interrupt arrived on the v2 stream (an `updates` part carrying `__interrupt__`). Resuming with `Command(resume={"answers": [...]})` produced the `Q:/A:` tool result, and the model used it.
+
+The real payload shapes differ from the spec's W3 contract:
+- Interrupt value: `{"type": "ask_user", "questions": [{"question": str, "type": "text" | "multiple_choice" | "multi_select", "choices"?: [{"value": str}], "required"?: bool}], "tool_call_id": str}`. Questions have no `id`. "Other" is implicit: the client adds it.
+- Resume: `{"answers": [str, ...], "status"?: "answered" | "cancelled" | "error", "error"?: str}`. Answers are positional, one per question. If the count is wrong, every answer becomes an error. A multi-select answer is a JSON-array string.
+- The spec's contract is `{questions: [{id, text, type: "choice"|"multi"|"text", options?, required}]}` with resume `{answers: {id: value}}`. Matching it needs an adapter, either in the vendored module or in the UI.
+
+Not tested: `ask_user` raised from the inner agent inside our outer graph's `analyst` node, which calls a nested `agent.astream`. On resume that node runs again from the start. The task that adds ask_user must test this path.
+
+## q4-cost: prompt overhead and cost per question
+
+`uv run python scripts/h1_spike.py q4-cost --live`
+
+Rows: two per category across the five most common categories, taking the first two ids of each. `python` ties `trap` at 5 rows; I took `trap` because it comes first in the file. The rows are `a001 a002` lookup, `a021 a022` comparison, `a035 a036` forecast, `a029 a030` off_model, `a043 a044` trap.
+
+```json
+{
+  "question": "q4-cost",
+  "ids": [
+    "a001",
+    "a002",
+    "a021",
+    "a022",
+    "a035",
+    "a036",
+    "a029",
+    "a030",
+    "a043",
+    "a044"
+  ],
+  "model": "openai:gpt-6-luna",
+  "per_question": [
+    {
+      "id": "a001",
+      "category": "lookup",
+      "today": {
+        "cost_usd": 0.00028006,
+        "tokens_in": 6934,
+        "tokens_cached": 6376,
+        "first_call_tokens_in": 3191,
+        "model_calls": 3,
+        "label": "verified",
+        "passed": true,
+        "error": null
+      },
+      "deep": {
+        "cost_usd": 0.00029625999999999996,
+        "tokens_in": 10122,
+        "tokens_cached": 9566,
+        "first_call_tokens_in": 4786,
+        "model_calls": 3,
+        "label": "verified",
+        "passed": true,
+        "error": null
+      },
+      "first_call_tokens_added": 1595
+    },
+    {
+      "id": "a002",
+      "category": "lookup",
+      "today": {
+        "cost_usd": 0.00040147,
+        "tokens_in": 10822,
+        "tokens_cached": 9947,
+        "first_call_tokens_in": 3194,
+        "model_calls": 4,
+        "label": "verified",
+        "passed": true,
+        "error": null
+      },
+      "deep": {
+        "cost_usd": 0.00044573000000000003,
+        "tokens_in": 15616,
+        "tokens_cached": 14743,
+        "first_call_tokens_in": 4789,
+        "model_calls": 4,
+        "label": "verified",
+        "passed": true,
+        "error": null
+      },
+      "first_call_tokens_added": 1595
+    },
+    {
+      "id": "a021",
+      "category": "comparison",
+      "today": {
+        "cost_usd": 0.0007703,
+        "tokens_in": 20533,
+        "tokens_cached": 18600,
+        "first_call_tokens_in": 3201,
+        "model_calls": 6,
+        "label": "verified",
+        "passed": true,
+        "error": null
+      },
+      "deep": {
+        "cost_usd": 0.0005732199999999999,
+        "tokens_in": 15938,
+        "tokens_cached": 14812,
+        "first_call_tokens_in": 4796,
+        "model_calls": 4,
+        "label": "verified",
+        "passed": true,
+        "error": null
+      },
+      "first_call_tokens_added": 1595
+    },
+    {
+      "id": "a022",
+      "category": "comparison",
+      "today": {
+        "cost_usd": 0.00051145,
+        "tokens_in": 10950,
+        "tokens_cached": 9945,
+        "first_call_tokens_in": 3201,
+        "model_calls": 4,
+        "label": "verified",
+        "passed": true,
+        "error": null
+      },
+      "deep": {
+        "cost_usd": 0.00085157,
+        "tokens_in": 21503,
+        "tokens_cached": 20397,
+        "first_call_tokens_in": 4796,
+        "model_calls": 5,
+        "label": "verified",
+        "passed": true,
+        "error": null
+      },
+      "first_call_tokens_added": 1595
+    },
+    {
+      "id": "a035",
+      "category": "forecast",
+      "today": {
+        "cost_usd": 0.00392503,
+        "tokens_in": 34952,
+        "tokens_cached": 20363,
+        "first_call_tokens_in": 3272,
+        "model_calls": 7,
+        "label": "not_verified",
+        "passed": true,
+        "error": null
+      },
+      "deep": {
+        "cost_usd": 0.00392458,
+        "tokens_in": 43877,
+        "tokens_cached": 25168,
+        "first_call_tokens_in": 4870,
+        "model_calls": 7,
+        "label": "not_verified",
+        "passed": true,
+        "error": null
+      },
+      "first_call_tokens_added": 1598
+    },
+    {
+      "id": "a036",
+      "category": "forecast",
+      "today": {
+        "cost_usd": 0.00187109,
+        "tokens_in": 29646,
+        "tokens_cached": 26539,
+        "first_call_tokens_in": 3228,
+        "model_calls": 7,
+        "label": "not_verified",
+        "passed": true,
+        "error": null
+      },
+      "deep": {
+        "cost_usd": 0.00255982,
+        "tokens_in": 39696,
+        "tokens_cached": 31192,
+        "first_call_tokens_in": 4874,
+        "model_calls": 7,
+        "label": "not_verified",
+        "passed": true,
+        "error": null
+      },
+      "first_call_tokens_added": 1646
+    },
+    {
+      "id": "a029",
+      "category": "off_model",
+      "today": {
+        "cost_usd": 0.00102849,
+        "tokens_in": 19964,
+        "tokens_cached": 18599,
+        "first_call_tokens_in": 3202,
+        "model_calls": 6,
+        "label": "not_verified",
+        "passed": false,
+        "error": null
+      },
+      "deep": {
+        "cost_usd": 0.00112382,
+        "tokens_in": 33747,
+        "tokens_cached": 32232,
+        "first_call_tokens_in": 4797,
+        "model_calls": 7,
+        "label": "not_verified",
+        "passed": false,
+        "error": null
+      },
+      "first_call_tokens_added": 1595
+    },
+    {
+      "id": "a030",
+      "category": "off_model",
+      "today": {
+        "cost_usd": 0.00101823,
+        "tokens_in": 23484,
+        "tokens_cached": 22163,
+        "first_call_tokens_in": 3201,
+        "model_calls": 7,
+        "label": "not_verified",
+        "passed": false,
+        "error": null
+      },
+      "deep": {
+        "cost_usd": 0.0010175100000000001,
+        "tokens_in": 33190,
+        "tokens_cached": 31861,
+        "first_call_tokens_in": 4796,
+        "model_calls": 7,
+        "label": "not_verified",
+        "passed": false,
+        "error": null
+      },
+      "first_call_tokens_added": 1595
+    },
+    {
+      "id": "a043",
+      "category": "trap",
+      "today": {
+        "cost_usd": 0.00315592,
+        "tokens_in": 32064,
+        "tokens_cached": 20772,
+        "first_call_tokens_in": 3251,
+        "model_calls": 7,
+        "label": "not_verified",
+        "passed": true,
+        "error": null
+      },
+      "deep": {
+        "cost_usd": 0.0025182100000000003,
+        "tokens_in": 34385,
+        "tokens_cached": 25581,
+        "first_call_tokens_in": 4845,
+        "model_calls": 6,
+        "label": "not_verified",
+        "passed": true,
+        "error": null
+      },
+      "first_call_tokens_added": 1594
+    },
+    {
+      "id": "a044",
+      "category": "trap",
+      "today": {
+        "cost_usd": 0.0005929700000000001,
+        "tokens_in": 10962,
+        "tokens_cached": 9997,
+        "first_call_tokens_in": 3199,
+        "model_calls": 4,
+        "label": "verified",
+        "passed": true,
+        "error": null
+      },
+      "deep": {
+        "cost_usd": 0.00113206,
+        "tokens_in": 21507,
+        "tokens_cached": 20396,
+        "first_call_tokens_in": 4794,
+        "model_calls": 5,
+        "label": "verified",
+        "passed": true,
+        "error": null
+      },
+      "first_call_tokens_added": 1595
+    }
+  ],
+  "mean_first_call_tokens_added": 1600.3,
+  "mean_cost_usd": {
+    "today": 0.001355501,
+    "deep": 0.001444278
+  },
+  "paired_n": 10,
+  "paired_mean_cost_usd": {
+    "today": 0.001355501,
+    "deep": 0.001444278
+  },
+  "cost_delta_pct": 6.549386536786026,
+  "passed": {
+    "today": 8,
+    "deep": 8
+  },
+  "pass": true
+}
+```
+
+**PASS: mean cost per question +6.5%** ($0.001356 today, $0.001444 deep; 10 paired rows, one run each). That is well under the 25% bar.
+
+- deepagents adds about 1,600 provider-counted input tokens per model call (the mean of the first-call differences), all of it tool schemas (see q1).
+- Total input tokens rose 34.6% (200,311 to 269,581) and uncached input rose 17.9%. Cost rose much less because about 82–84% of input is cache reads (today 163,301 of 200,311, 81.5%; deep 225,948 of 269,581, 83.8%), and cache reads cost a tenth of the input price on GPT-6 Luna. Without a cache discount the overhead would be larger. A back-of-envelope estimate from the +34.6% input-token rise, ignoring output cost, puts it near the 25% bar or above. That was not measured.
+- Both agents scored the same 8/10 graded passes with the same verification labels, and made the same 55 model calls in total.
+- Ten rows with one run each is noisy: per-row cost differences range from -26% to +91% (`[6, 11, -26, 67, 0, 37, 9, 0, -20, 91]`). Read +6.5% as an estimate.
+- An earlier attempt was aborted. Its two arms ran in separate event loops, so the cached model client failed the deep arm's plan call. Only the corrected run is reported here.
+
+## q5-summarize: do the verifier's handles survive summarisation?
+
+`uv run python scripts/h1_spike.py q5-summarize` (trigger forced low: 3,000 tokens, keep 4 messages; the summariser is a fixed text that names no handle, the worst case)
+
+```json
+{
+  "question": "q5-summarize",
+  "trigger": "tokens 3000, keep 4 messages (forced low)",
+  "summarised": true,
+  "model_calls": 9,
+  "handles_produced": [
+    "r_c52410811d",
+    "r_4d967e760a",
+    "r_3cdc0bd528",
+    "r_1b679e6e70",
+    "r_e9ab2bf58f",
+    "r_4262122738",
+    "r_1e4de9fdbe",
+    "r_934cf9883c"
+  ],
+  "all_in_state_messages": true,
+  "state_messages_count": 19,
+  "in_model_view_after_summary": [
+    "r_1e4de9fdbe",
+    "r_934cf9883c"
+  ],
+  "lost_from_model_view": [
+    "r_1b679e6e70",
+    "r_3cdc0bd528",
+    "r_4262122738",
+    "r_4d967e760a",
+    "r_c52410811d",
+    "r_e9ab2bf58f"
+  ],
+  "history_files": [
+    "/conversation_history/session_247b98bdfa884cf9925fe1f8763bf390.md"
+  ],
+  "history_recovers_lost": true,
+  "private_state_keys": [],
+  "pass": true
+}
+```
+
+**Passes for a single inner-agent invocation.** Multi-turn handle survival depends on Task 3 carrying `files` and the summarisation state through the outer graph. deepagents' `SummarizationMiddleware` does not rewrite `state["messages"]`. It records a private `_summarization_event` and swaps in the summary only on the request sent to the model. All 8 handles stay in the agent's output messages, so `collect_handles` over the turn finds every one. The model's own view after summarisation lost 6 of the 8, because the summary is a plain human message with no artifacts. The offloaded history file holds every handle id, and each one resolves in the store.
+
+## Ruling H1-R1: rebuild
+
+The spec's rule: rebuild if q1–q3 pass and mean cost per question rises by at most 25%. Results: **q1 PASS, q2 PASS, q3 PASS, cost +6.5%.** q5 passes for a single inner-agent invocation; multi-turn handle survival depends on Task 3 carrying `files` and the summarisation state through the outer graph. **Ruling: rebuild on deepagents.**
+
+How strong the evidence is:
+- **+6.5% is an estimate, not a decisive margin.** It comes from one run per row on 10 rows. Per-row differences range from -26% to +91%, and three rows dominate the mean: a035, a036 and a043 make up about two thirds of today's total cost.
+- **q4 measured only the file-tool schema overhead** (about 1.6k tokens per call). It does not include what the rebuild adds: todos, the skills index and skill text, ask_user, the summariser, and the rubric grader's extra calls.
+- **The margin depends on prompt caching.** Input tokens rose 34.6%.
+
+Re-check conditions:
+- Re-measure cost on the same 10 ids after Task 5.
+- Re-measure again in Task 11's eval.
+- Re-measure if the default model changes to one without a cache discount.
+- If any re-measure exceeds +25%, revisit this ruling.
+
+## ask_user: package or vendored module
+
+**Vendored module.** `deepagents-cli` 0.3.0 does not contain it, and `deepagents-code`, where it now lives, needs Python 3.14 and a terminal UI stack.
+
+- Vendor `deepagents_code/ask_user.py` and `_ask_user_types.py` from `deepagents-code==0.2.9` (MIT, Copyright (c) LangChain, Inc.) as one module, with attribution and the license text.
+- Port the one PEP 758 `except` clause.
+- Drop the auto-mode authorisation receipt (`_active_turn_id`, `ASK_USER_AUTHORIZATION_*`); it only serves the CLI's auto-approve mode.
+- The spec's "Reused vs built" row should name `deepagents-code` 0.2.9, not `deepagents-cli` 0.3.0.
+
+## Does q5 need the `/history` read-back?
+
+**No, not for the verifier.** `collect_handles` keeps working on state messages because deepagents never removes them. Task 3's `test_handles_survive_summarization` can assert `collect_handles` over state messages directly. The read-back only helps the model re-cite a handle it can no longer see; the summary's file pointer and `read_file` already give it that.
+
+Three findings Task 3 must handle:
+1. **The offload path is wrong for the spec.** History is written to `/conversation_history/<session>.md`, not `/history`. Only `CompositeBackend.artifacts_root` moves it, so Task 3 must route or rename it and put the read-only rule on the real path.
+2. **Summaries don't persist across turns.** The keys `_summarization_event` and `_summarization_session_id` and the `files` channel live only in the inner agent's state. Our outer graph does not carry them: `_CARRIED_KEYS` holds only the background-task records, and private keys are not even in the inner agent's output. As things stand, every turn would summarise again from scratch and start a new history file. Task 3 must carry `files` and the summarisation event, or run deepagents' summariser on the outer thread.
+3. **The checkpoint grows without bound.** State keeps every message, so the outer thread keeps growing. The summary caps what each model call costs; nothing caps the checkpoint.

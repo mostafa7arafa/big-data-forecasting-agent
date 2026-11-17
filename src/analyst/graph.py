@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from datetime import date
 from functools import lru_cache
@@ -23,6 +23,7 @@ from typing import Any, Literal
 
 from deepagents import AsyncSubAgentMiddleware
 from langchain.agents import create_agent
+from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.structured_output import StructuredOutputError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
@@ -34,6 +35,7 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.runnables import Runnable
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.graph.state import CompiledStateGraph
@@ -70,7 +72,14 @@ from analyst.verify import NO_CLAIMS, collect_handles, verify_answer
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["LABEL_CHIPS", "build_graph", "graph", "label_chip"]
+__all__ = [
+    "LABEL_CHIPS",
+    "AgentFactory",
+    "build_graph",
+    "build_langchain_agent",
+    "graph",
+    "label_chip",
+]
 
 #: tag on messages the graph itself adds to the thread (verify feedback, plan).
 SOURCE_KEY = "source"
@@ -96,6 +105,30 @@ LABEL_CHIPS = {
 }
 
 _AGENT_CACHE_SIZE = 32
+
+#: builds the inner agent from the run's model, context and middleware stack.
+AgentFactory = Callable[[BaseChatModel, AnalystContext, list[AgentMiddleware]], Runnable]
+
+
+def build_langchain_agent(
+    model: BaseChatModel, ctx: AnalystContext, middleware: list[AgentMiddleware]
+) -> Runnable:
+    """Today's inner agent: ``langchain.agents.create_agent`` over the data tools.
+
+    Blocking (reads the dataset's memory): call it off the event loop.
+    """
+    memory = get_service(ctx.dataset, ctx.cutoff).memory
+    return create_agent(
+        model,
+        tools=DATA_TOOLS,
+        middleware=middleware,
+        system_prompt=build_system_prompt(
+            memory, dataset=ctx.dataset, cutoff=ctx.cutoff, background=ctx.background
+        ),
+        response_format=Answer,
+        context_schema=AnalystContext,
+        name="analyst_agent",
+    )
 
 
 def label_chip(verification: Verification) -> str:
@@ -382,14 +415,22 @@ def _trace_inputs(runtime: Runtime[AnalystContext], state: AnalystState) -> tupl
 
 
 def build_graph(
-    *, model: BaseChatModel | None = None, extra_middleware: list | None = None
+    *,
+    model: BaseChatModel | None = None,
+    extra_middleware: list | None = None,
+    agent_factory: AgentFactory | None = None,
 ) -> CompiledStateGraph:
     """Compile the analyst graph.
 
     ``model=None`` resolves ``get_model(context.model)`` at run time; a given
     model (tests) is used for both the plan and analyst nodes.
+    ``agent_factory=None`` builds the inner agent with
+    :func:`build_langchain_agent`; a given factory gets the model, the run's
+    context (model, dataset, cutoff, background; no ``question_id``, since the
+    agent is cached across questions) and the analyst middleware stack.
     """
     extra = list(extra_middleware or [])
+    factory = agent_factory or build_langchain_agent
 
     def resolve_model(spec: str | None) -> BaseChatModel:
         return model if model is not None else get_model(spec)
@@ -398,23 +439,19 @@ def build_graph(
     def analyst_agent(
         spec: str | None, dataset: str, cutoff: date | None, background: bool
     ):
-        memory = get_service(dataset, cutoff).memory
         settings = get_settings()
-        return create_agent(
+        ctx = AnalystContext(
+            dataset=dataset, cutoff=cutoff, model=spec, background=background
+        )
+        return factory(
             resolve_model(spec),
-            tools=DATA_TOOLS,
-            middleware=[
+            ctx,
+            [
                 *analyst_middleware(settings),
                 AsyncSubAgentMiddleware(async_subagents=[WORKER]),
                 BackgroundGuard(settings.max_background_tasks),
                 *extra,
             ],
-            system_prompt=build_system_prompt(
-                memory, dataset=dataset, cutoff=cutoff, background=background
-            ),
-            response_format=Answer,
-            context_schema=AnalystContext,
-            name="analyst_agent",
         )
 
     async def plan(state: AnalystState, runtime: Runtime[AnalystContext]) -> dict:
