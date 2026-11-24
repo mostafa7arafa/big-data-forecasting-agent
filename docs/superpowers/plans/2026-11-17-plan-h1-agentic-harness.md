@@ -149,10 +149,11 @@
   - `test_skills_index_in_prompt`: the first model request's system prompt lists all 8 skill names.
   - `test_skills_read_only`: scripted `edit_file('/skills/forecast/SKILL.md', …)` → permission error.
   - `test_forecast_skill_requires_seasonal_naive`: `"SeasonalNaive"` in the forecast skill text.
+  - `test_chart_rule_in_skills` (owner, thread `01a20fd6…`): the explore-data and compare skills carry the chart rule — one measure per chart; at most 5 series, chosen by volume; placeholder categories (unknown / not applicable) left out unless asked; several measures → several charts. Assert each clause's key phrase is present.
   - `test_rubric_runs_before_final_answer`: a scripted grader model returning "not satisfied" once → the analyst gets one revise round, then answers; the turn still reaches `verify`.
   - `test_todos_reach_outer_state`: scripted `write_todos` with 3 items → the outer graph's final state (`stream_mode="values"`) has `todos` with those 3 items (W3 contract `stream.values.todos`); `todos` is added to `_CARRIED_KEYS` and `AnalystState`.
 - [ ] **Step 2: Run, expect FAIL.**
-- [ ] **Step 3: Write the skills.** understand (restate; check ask triggers from Global Constraints), plan (`write_todos` for 3+ step work), execute (tools, parallel calls, helpers for independent sub-questions), validate (the rubric), explore-data, compare, forecast (backtest vs SeasonalNaive, origin at end of data), explain (no invented causes; cite facts or hedge). Wording is the builder's call; no dataset words.
+- [ ] **Step 3: Write the skills.** understand (restate; check ask triggers from Global Constraints), plan (`write_todos` for 3+ step work), execute (tools, parallel calls, helpers for independent sub-questions), validate (the rubric), explore-data, compare, forecast (backtest vs SeasonalNaive, origin at end of data), explain (no invented causes; cite facts or hedge), plus the chart rule above in explore-data and compare. Wording is the builder's call; no dataset words.
 - [ ] **Step 4: Wire seeding, `skills=`, and `RubricMiddleware(model=<run model>, …)` with `RUBRIC`.**
 - [ ] **Step 5: Run `make test`, expect PASS.**
 - [ ] **Step 6: Commit** (`feat(h1): workflow skills and rubric self-check`).
@@ -173,6 +174,7 @@
   - `test_resume_uses_choice`: resume `{"answers": {"q1": "revenue"}}` → the next model input's last message is a ToolMessage containing `revenue`; the turn answers.
   - `test_multi_select_resume`: `type: "multi"`, resume with a list → ToolMessage holds both values.
   - `test_unambiguous_does_not_ask`: scripted plain lookup → no interrupt.
+  - `test_understand_skill_lists_chart_shape_trigger` (owner, thread `01a20fd6…`): the understand skill names "several measures vs one measure split by a category" as an ask trigger (e.g. "show more than one curve").
   - `test_ask_is_not_a_budget_cut`: an `ask_user` call does not count toward the soft tool budget (Task 7 relies on this exclusion list; declare `NON_BUDGET_TOOLS = {"ask_user", "write_todos"}` here in `analyst.middleware.ask_user`).
 - [ ] **Step 2: Run, expect FAIL.**
 - [ ] **Step 3: Implement** (vendor or import per H1-R1; adapter functions above).
@@ -290,12 +292,13 @@
 **Interfaces:**
 - Produces: `collect_artifacts(messages: Sequence[BaseMessage]) -> list[str]` — distinct chart/table ids from successful (`status != "error"`) `make_chart` results in `turn_messages`, in order made; the answer's `charts` = this list (model-listed ids are ignored).
 
-- [ ] **Step 1: Diagnose first.** For each example — "2026", "80", "7", "3.85652e+06", "12.9833", "2025", and the "because" sentence about the agent's own steps — pull the sentence and the turn's handles from thread `01a1e692…` (or the W2 followups) into `h1_verifier_cases.json` with a verdict: label/year, interval label, really untraced, or process sentence. A really untraced one is a must-fail case; record each verdict as Ruling H1-R4.
+- [ ] **Step 1: Diagnose first.** For each example — "2026", "80", "7", "3.85652e+06", "12.9833", "2025", the "because" sentence about the agent's own steps, and thread `01a20fd6…`'s "claim cites no evidence" on a numberless claim drawn from `describe` (schema, labels) — pull the sentence and the turn's handles from thread `01a1e692…` (or the W2 followups) into `h1_verifier_cases.json` with a verdict: label/year, interval label, really untraced, or process sentence. A really untraced one is a must-fail case; record each verdict as Ruling H1-R4.
 - [ ] **Step 2: Write failing tests:**
   - `test_artifacts_in_order_distinct`: three `make_chart` results (one duplicate id, one error) → two ids in order.
   - `test_answer_attaches_dropped_chart`: the model's `Answer.charts == []` while the turn made one → the final answer lists it.
   - `test_verifier_cases`: parametrized over the fixture: label/process cases → no problem; must-fail cases → `not_verified`.
   - `test_still_flags_untraced`: "Revenue was 1234.5" with no handle holding it → `not_verified` (guard against loosening).
+  - `test_numberless_describe_claim`: a descriptive claim with no numbers, about schema or labels the turn fetched with `describe`, is not "claim cites no evidence" (per the H1-R4 verdict: either `describe` results become citable evidence, or numberless descriptive claims need none); a numberless claim about something never fetched still fails.
 - [ ] **Step 3: Run, expect FAIL.**
 - [ ] **Step 4: Implement**: years (1900–2100) and interval labels (e.g. "80%" in "80% interval") count as labels when used as labels; causal detection skips sentences whose subject is the agent's own process (first person + a tool or step verb). Exact rules are the builder's, pinned by the fixture.
 - [ ] **Step 5: Run, expect PASS.**
