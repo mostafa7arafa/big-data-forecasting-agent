@@ -68,6 +68,16 @@ from analyst.state import AnalystState, Answer, Plan, Verification
 from analyst.tools import DATA_TOOLS
 from analyst.trace import build_trace, run_id_of
 from analyst.trace.middleware import atimed_model_call
+from analyst.turns import (
+    SOURCE_KEY,
+    exempt_text,
+    message_text,
+    question_start_index,
+    run_start_index,
+    run_starts,
+    source_of,
+    turn_messages,
+)
 from analyst.verify import NO_CLAIMS, collect_handles, verify_answer
 
 logger = logging.getLogger(__name__)
@@ -81,8 +91,6 @@ __all__ = [
     "label_chip",
 ]
 
-#: tag on messages the graph itself adds to the thread (verify feedback, plan).
-SOURCE_KEY = "source"
 ANSWER_KEY = "analyst_answer"  # the turn's structured Answer, riding on its final message
 RUN_ID_KEY = "analyst_run_id"
 _VERIFY_SOURCE = "verify"
@@ -142,11 +150,7 @@ def label_chip(verification: Verification) -> str:
 
 
 def _source(message: Any) -> str | None:
-    for location in ("additional_kwargs", "response_metadata"):
-        meta = getattr(message, location, None)
-        if isinstance(meta, dict) and isinstance(meta.get(SOURCE_KEY), str):
-            return meta[SOURCE_KEY]
-    return None
+    return source_of(message)
 
 
 def _without_answer_record(message: BaseMessage) -> BaseMessage:
@@ -162,14 +166,7 @@ def _without_answer_record(message: BaseMessage) -> BaseMessage:
 
 
 def _text(message: BaseMessage) -> str:
-    content = message.content
-    if isinstance(content, str):
-        return content
-    return "".join(
-        part if isinstance(part, str) else str(part.get("text", ""))
-        for part in content
-        if isinstance(part, str | dict)
-    )
+    return message_text(message)
 
 
 def _question(messages: Sequence[BaseMessage]) -> HumanMessage | None:
@@ -178,28 +175,16 @@ def _question(messages: Sequence[BaseMessage]) -> HumanMessage | None:
     Numbers in the question are exempt from tracing, so a background task's
     notification must never stand in for it.
     """
-    for message in reversed(messages):
-        if (
-            isinstance(message, HumanMessage)
-            and _source(message) not in (_VERIFY_SOURCE, _PLAN_SOURCE)
-            and not is_compaction_summary(message)
-            and not is_background_notification(message)
-        ):
-            return message
-    return None
+    idx = question_start_index(messages)
+    if idx is None:
+        return None
+    message = messages[idx]
+    return message if isinstance(message, HumanMessage) else None
 
 
 def _turn(messages: Sequence[BaseMessage]) -> Sequence[BaseMessage]:
-    """This turn's messages: those after the latest real user question.
-
-    A woken run's worker notification comes after that question, so its
-    handles count as this turn's. Without a question, every message counts.
-    """
-    question = _question(messages)
-    if question is None:
-        return messages
-    start = next(i for i, m in enumerate(messages) if m is question) + 1
-    return messages[start:]
+    """This turn's messages: those after the question start, inclusive of steers/continues/notes."""
+    return turn_messages(messages)
 
 
 _ANSWER_TOOL = Answer.__name__
@@ -320,14 +305,8 @@ def _run_messages(state: AnalystState) -> list[BaseMessage]:
     compacted the thread starts from the compaction summary.
     """
     messages = list(state["messages"])
-    question = _question(messages)
-    start = 0
-    for i in range(len(messages) - 1, -1, -1):
-        m = messages[i]
-        if m is question or is_background_notification(m):
-            start = i + 1
-            break
-    run = messages[start:]
+    start = run_start_index(messages)
+    run = messages[start + 1 :] if start is not None else messages
     if state.get("compacted") and messages and is_compaction_summary(messages[0]):
         run = [messages[0], *run]
     return [*run, *(state.get("trace_hidden") or [])]
@@ -375,14 +354,7 @@ def repair_tool_calls(messages: list[BaseMessage]) -> tuple[list[BaseMessage], b
 
 def _turn_starts(messages: Sequence[BaseMessage]) -> list[int]:
     """Indices of the messages that start a run: real questions and worker notes."""
-    question_like = (_VERIFY_SOURCE, _PLAN_SOURCE)
-    return [
-        i
-        for i, m in enumerate(messages)
-        if isinstance(m, HumanMessage)
-        and not is_compaction_summary(m)
-        and (is_background_notification(m) or _source(m) not in question_like)
-    ]
+    return run_starts(messages)
 
 
 def interrupted_turn(messages: Sequence[BaseMessage]) -> list[BaseMessage] | None:
@@ -630,13 +602,12 @@ def build_graph(
             return Command(goto="answer")
         ctx = await asyncio.to_thread(_context, runtime, state.get("wake_context"))
         messages = state["messages"]
-        question = _question(messages)
 
         def check() -> Verification:  # reads the result store: off the loop
             service = get_service(ctx.dataset, ctx.cutoff)
             return verify_answer(
                 draft,
-                question=_text(question) if question is not None else "",
+                question=exempt_text(messages),
                 handles=collect_handles(_turn(messages), service.store),
                 memory=service.memory,
                 cutoff=ctx.cutoff,
