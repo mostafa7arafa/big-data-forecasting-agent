@@ -841,3 +841,14 @@ A: Full available history, monthly
 
 
 
+
+## H1-R1 re-check after Task 5, and the cost trim (Task 6b)
+
+Same 10 ids, live, cost summed from each run's trace (so grader and summariser calls count; `evals/target.py` usage does not include them — Task 11 must read cost from the trace).
+
+| Build | Mean $/question | vs pre-H1 ($0.0013555) | Verified |
+|---|---|---|---|
+| After Task 5 (rubric grader, workflow skills read on demand) | $0.004861 | **+258.6%** | 5/10 |
+| After Task 6b (no grader, core workflow in the cached prompt, 4 task skills) | $0.001565 | **+15.4%** | 4/10 |
+
+Where the +259% came from: the rubric grader (uncached, ~45–52% of cost, re-run on every verify retry), 2–6 `read_file` turns per question to read skills, repeated `write_todos`. Owner ruling (2026-11-25): trim and re-measure. After the trim the rebuild is under the +25% bar; Ruling H1-R1 stands. Verified dropped by one (a022); Task 10 (verifier false alarms) and Task 11's full eval decide whether that is noise.

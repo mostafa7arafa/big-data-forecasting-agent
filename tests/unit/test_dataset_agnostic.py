@@ -12,7 +12,7 @@ def test_src_has_no_dataset_specific_strings(monkeypatch, tmp_path):
         for p in root.rglob(pattern)
     ]
     assert len(files) > 0
-    assert any(p.suffix == ".md" for p in files), "expected skill/rubric .md files under src/analyst"
+    assert any(p.suffix == ".md" for p in files), "expected skill .md files under src/analyst"
     hits = [
         (p, w)
         for p in files

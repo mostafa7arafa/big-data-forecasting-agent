@@ -222,9 +222,7 @@ def build_trace(
         if firsts and started_at is not None
         else None
     )
-    analyst_models = [
-        s for s in models if s.name not in ("summarization", "rubric_grader")
-    ]
+    analyst_models = [s for s in models if s.name != "summarization"]
     context_model = (
         analyst_models[-1] if analyst_models else (models[-1] if models else None)
     )

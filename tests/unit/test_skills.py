@@ -1,4 +1,4 @@
-"""Unit tests for workflow skills, the rubric self-check, and visible todos (Plan H1, Task 4)."""
+"""Unit tests for workflow skills, core workflow prompt, and visible todos (Plan H1, Tasks 4 & 6b)."""
 
 from __future__ import annotations
 
@@ -9,11 +9,13 @@ from typing import Any
 import pytest
 from deepagents.backends.utils import file_data_to_string
 from deepagents.middleware.skills import _parse_skill_metadata
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from analyst.agent import RUBRIC, build_analyst_agent, load_skill_files
-from analyst.context import AnalystContext
+import analyst.agent as analyst_agent
+from analyst.agent import build_analyst_agent, load_skill_files
+from analyst.data import registry
 from analyst.graph import _CARRIED_KEYS, build_graph
+from analyst.prompts import WORKFLOW_POLICY, build_system_prompt
 from analyst.state import AnalystState
 from analyst.trace import RunTrace
 from analyst.turns import message_text
@@ -25,17 +27,11 @@ from tests.unit.test_graph import (  # noqa: F401 - autouse events_service fixtu
     call,
     cite_total,
     events_service,
-    handles_in,
     run,
     tool_turn,
-    total,
 )
 
 EXPECTED_SKILLS = (
-    "understand",
-    "plan",
-    "execute",
-    "validate",
     "explore-data",
     "compare",
     "forecast",
@@ -43,33 +39,6 @@ EXPECTED_SKILLS = (
 )
 
 EXPECTED_PATHS = {f"/skills/{name}/SKILL.md" for name in EXPECTED_SKILLS}
-
-
-def _grader_reply(
-    result: str,
-    explanation: str,
-    criteria: list[dict[str, Any]],
-    call_id: str = "g1",
-    *,
-    usage: dict[str, Any] | None = None,
-) -> AIMessage:
-    msg = AIMessage(
-        "",
-        tool_calls=[
-            call(
-                "GraderResponse",
-                {
-                    "result": result,
-                    "explanation": explanation,
-                    "criteria": criteria,
-                },
-                call_id,
-            )
-        ],
-    )
-    if usage is not None:
-        msg = msg.model_copy(update={"usage_metadata": usage})
-    return msg
 
 
 def test_all_skills_load():
@@ -84,9 +53,6 @@ def test_all_skills_load():
         assert meta is not None, f"invalid SKILL.md frontmatter in {path}"
         assert meta["name"] == directory_name
         assert meta["description"]
-
-    assert isinstance(RUBRIC, str) and RUBRIC.strip()
-    assert len(RUBRIC.strip().splitlines()) < 25
 
 
 def test_skills_index_in_prompt():
@@ -146,118 +112,79 @@ def test_chart_rule_in_skills(skill_name: str):
     assert "several measures" in text and "several charts" in text
 
 
-def test_rubric_runs_before_final_answer():
-    revision_seen: list[list[BaseMessage]] = []
+def test_no_rubric_grader():
+    assert not hasattr(analyst_agent, "RUBRIC")
+    assert not hasattr(analyst_agent, "collect_rubric_steps")
 
-    def revised_cite(messages: list[BaseMessage]) -> AIMessage:
-        revision_seen.append(list(messages))
-        hid = handles_in(messages)[-1]
-        n = int(total(hid))
-        text = f"Revised: there were {n:,} events in the dataset."
-        return answer_turn(
-            text,
-            [{"text": text, "type": "descriptive", "values": [n], "handles": [hid]}],
-            call_id="a2",
-        )
-
-    analyst_model = ScriptedModel(
+    model = ScriptedModel(
         script=[
             tool_turn(call("query_metrics", COUNT, "c1")),
             cite_total,
-            revised_cite,
         ]
     )
-    grader_model = ScriptedModel(
-        auto_grade=False,
-        script=[
-            _grader_reply(
-                "needs_revision",
-                "State that the count covers the dataset explicitly.",
-                [
-                    {
-                        "name": "Every number comes from a tool result",
-                        "passed": True,
-                    },
-                    {
-                        "name": "The question as asked is answered",
-                        "passed": False,
-                        "gap": "Clarify scope explicitly in the narrative.",
-                    },
-                ],
-                call_id="g1",
-                usage={"input_tokens": 120, "output_tokens": 40, "total_tokens": 160},
-            ),
-            _grader_reply(
-                "satisfied",
-                "All criteria pass.",
-                [
-                    {
-                        "name": "Every number comes from a tool result",
-                        "passed": True,
-                    },
-                    {
-                        "name": "The question as asked is answered",
-                        "passed": True,
-                    },
-                ],
-                call_id="g2",
-                usage={"input_tokens": 150, "output_tokens": 35, "total_tokens": 185},
-            ),
-        ]
-    )
+    agent = build_analyst_agent(model, CTX)
+    assert not any("RubricMiddleware" in name for name in agent.nodes)
 
-    graph = build_graph(
-        model=analyst_model,
-        agent_factory=lambda m, ctx, extra: build_analyst_agent(
-            m, ctx, extra, grader_model=grader_model
-        ),
-    )
-    ctx = AnalystContext(dataset="events", model="openai:gpt-6-luna", background=False)
-
-    async def go():
-        custom: list[dict[str, Any]] = []
-        final: dict[str, Any] = {}
-        async for mode, chunk in graph.astream(
-            {"messages": [HumanMessage("how many events?")]},
-            context=ctx,
-            stream_mode=["custom", "values"],
-        ):
-            if mode == "custom":
-                custom.append(chunk)
-            else:
-                final = chunk
-        return custom, final
-
-    custom, out = asyncio.run(go())
-
-    # Grader ran twice (needs_revision, then satisfied) and analyst got one revise round.
-    assert not grader_model.script
-    assert len(revision_seen) == 1
-    assert any(
-        isinstance(m, HumanMessage) and "Clarify scope explicitly" in str(m.content)
-        for m in revision_seen[0]
-    )
-    assert out["answer"].narrative.startswith("Revised:")
-    # Turn still reached verify and passed.
+    out = run(model, [HumanMessage("how many events?")])
     assert out["answer"].verification.label == "verified", out["answer"].verification
-    assert out["retries"] == 0
+    assert not model.script
+    # Exactly the 2 scripted analyst model calls — no hidden grader call.
+    assert len(model.seen) == 2
+    assert getattr(model, "grader_seen", []) == []
+    # System prompt stays byte-identical across calls in a run (prompt caching).
+    assert message_text(model.seen[0][0]) == message_text(model.seen[1][0])
 
-    # Grader model calls reach the saved RunTrace and live custom trace stream.
     trace = RunTrace.model_validate(out["trace"][-1])
-    grader_steps = [s for s in trace.steps if s.kind == "model" and s.name == "rubric_grader"]
-    assert len(grader_steps) == 2
-    assert [(s.tokens_in, s.tokens_out) for s in grader_steps] == [(120, 40), (150, 35)]
-    assert all(s.cost_usd is not None and s.cost_usd > 0 for s in grader_steps)
+    assert [s.kind for s in trace.steps] == ["model", "tool", "model"]
+    assert all(s.name != "rubric_grader" for s in trace.steps)
 
-    live_grader_finished = [
-        e
-        for e in custom
-        if isinstance(e, dict)
-        and e.get("type") == "trace"
-        and e.get("event") == "step_finished"
-        and (e.get("step") or {}).get("name") == "rubric_grader"
-    ]
-    assert len(live_grader_finished) == 2
+
+def test_prompt_has_core_workflow():
+    memory = registry.get_service("events", None).memory
+    prompt = build_system_prompt(memory, dataset="events", cutoff=None, background=False)
+    assert prompt == build_system_prompt(
+        memory, dataset="events", cutoff=None, background=False
+    )
+    assert len(WORKFLOW_POLICY.splitlines()) <= 25
+
+    lower = prompt.lower()
+    # Understand + ask triggers + 0.75 confidence threshold + chart-shape trigger
+    assert "ask_user" in lower
+    assert "0.75" in lower
+    assert "which measure" in lower
+    assert "which period" in lower
+    assert "which segment" in lower
+    assert "forecast vs history" in lower
+    assert "several measures vs one measure split by a category" in lower
+    assert "more than one curve" in lower
+    assert "never ask" in lower
+    # Plan: write_todos rule
+    assert "write_todos" in lower
+    assert "3 or more steps" in lower
+    assert "never once per tool call" in lower
+    # Execute: parallel lookups, no repeats
+    assert "parallel" in lower
+    assert "never repeat" in lower
+    # Validate checklist
+    assert "validate" in lower
+    assert "steer" in lower
+    assert "cutoff" in lower and "quirks" in lower
+    # Chart rule
+    assert "one measure per chart" in lower
+    assert "at most 5 series" in lower and "volume" in lower
+    assert "placeholder categories" in lower
+    assert "unknown" in lower and "not applicable" in lower
+    assert "several measures" in lower and "several charts" in lower
+
+
+def test_simple_lookup_reads_no_skill():
+    memory = registry.get_service("events", None).memory
+    lower = build_system_prompt(
+        memory, dataset="events", cutoff=None, background=False
+    ).lower()
+    assert "simple lookups need no skill" in lower
+    for name in EXPECTED_SKILLS:
+        assert name in lower
 
 
 def test_todos_reach_outer_state():

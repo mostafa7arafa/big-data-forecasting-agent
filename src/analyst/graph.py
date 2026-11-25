@@ -14,7 +14,6 @@ model and agent construction, verification) goes through ``asyncio.to_thread``.
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -42,9 +41,7 @@ from langgraph.types import Command
 from pydantic import ValidationError
 
 from analyst.agent import (
-    RUBRIC,
     build_analyst_agent,
-    collect_rubric_steps,
     collect_summary_steps,
     load_skill_files,
     summarization_trigger,
@@ -64,7 +61,6 @@ from analyst.turns import (
     SOURCE_KEY,
     exempt_text,
     is_compaction_summary,
-    is_rubric_feedback,
     message_text,
     question_start_index,
     run_start_index,
@@ -222,16 +218,6 @@ def _drop_structured_response(
     }
     kept: list[BaseMessage] = []
     for m in new:
-        if is_rubric_feedback(m):
-            if (
-                structured
-                and not answer_ids
-                and kept
-                and isinstance(kept[-1], AIMessage)
-                and not kept[-1].tool_calls
-            ):
-                kept.pop()  # provider strategy: superseded JSON draft before revision
-            continue
         if isinstance(m, AIMessage) and any(tc["id"] in answer_ids for tc in m.tool_calls):
             stripped = _without_answer_call(m, answer_ids)
             if stripped is not None:
@@ -394,22 +380,11 @@ def build_graph(
         skill_files = await asyncio.to_thread(load_skill_files)
         inner_input: dict[str, Any] = {
             "messages": messages,
-            "rubric": RUBRIC,
             **carried,
             "files": {**carried["files"], **skill_files},
         }
         last: dict[str, Any] = {"messages": messages}
-        # Snapshot the outer node's context so nested rubric grader trace events
-        # emit on the root stream namespace ``()`` even under ``subgraphs=True``.
-        outer_ctx = contextvars.copy_context()
-
-        def emit_root_custom(payload: Any) -> None:
-            outer_ctx.run(runtime.stream_writer, payload)
-
-        with (
-            collect_summary_steps() as summary_steps,
-            collect_rubric_steps(emit_root_custom) as rubric_steps,
-        ):
+        with collect_summary_steps() as summary_steps:
             try:
                 # Custom events (trace steps, tool progress) are re-emitted on the
                 # outer graph's stream; a nested astream keeps them to itself.
@@ -447,13 +422,12 @@ def build_graph(
             msg_update = new
 
         update: dict[str, Any] = {"messages": msg_update, "draft": draft}
-        # Model calls whose message the thread drops (and summarisation/rubric
-        # calls that run outside the thread) still cost tokens: keep them for
-        # the run trace (stripped copies keep their id and usage).
+        # Model calls whose message the thread drops (and summarisation calls
+        # that run outside the thread) still cost tokens: keep them for the run
+        # trace (stripped copies keep their id and usage).
         kept_ids = {m.id for m in new}
         hidden = [
             *summary_steps,
-            *rubric_steps,
             *(m for m in produced if isinstance(m, AIMessage) and m.id not in kept_ids),
         ]
         if not is_retry:

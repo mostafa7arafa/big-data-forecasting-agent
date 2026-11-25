@@ -36,30 +36,11 @@ CTX = AnalystContext(dataset="events", background=False)
 Step = AIMessage | Callable[[list[BaseMessage]], AIMessage]
 
 
-def _is_grader_call(messages: list[BaseMessage]) -> bool:
-    return (
-        bool(messages)
-        and messages[0].type == "system"
-        and "You are a grader." in message_text(messages[0])
-    )
-
-
 class ScriptedModel(BaseChatModel):
-    """Replays a script of AI turns; bind_tools is a no-op.
-
-    When ``auto_grade=True`` (the default), calls from ``RubricMiddleware``'s
-    grader sub-agent do not consume ``script`` or ``seen``: they consume
-    ``grader_script`` when provided, else return a passing ``GraderResponse``.
-    Pass ``auto_grade=False`` when constructing a dedicated scripted grader
-    model whose ``script`` directly scripts grader replies.
-    """
+    """Replays a script of AI turns; bind_tools is a no-op."""
 
     script: list[Any]
     seen: list[list[BaseMessage]] = Field(default_factory=list)
-    auto_grade: bool = True
-    grader_script: list[Any] | None = None
-    grader_usage: dict[str, Any] | None = None
-    grader_seen: list[list[BaseMessage]] = Field(default_factory=list)
 
     @property
     def _llm_type(self) -> str:
@@ -68,32 +49,7 @@ class ScriptedModel(BaseChatModel):
     def bind_tools(self, tools, **kwargs):
         return self
 
-    def _default_grader_reply(self) -> AIMessage:
-        payload = {
-            "result": "satisfied",
-            "explanation": "All rubric criteria satisfied.",
-            "criteria": [{"name": "Rubric criteria", "passed": True}],
-        }
-        profile = getattr(self, "profile", None)
-        if isinstance(profile, dict) and profile.get("structured_output"):
-            message = AIMessage(json.dumps(payload))
-        else:
-            message = AIMessage("", tool_calls=[call("GraderResponse", payload, "g1")])
-        if self.grader_usage is not None:
-            message = message.model_copy(update={"usage_metadata": self.grader_usage})
-        return message
-
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        if self.auto_grade and _is_grader_call(messages):
-            self.grader_seen.append(list(messages))
-            if self.grader_script is not None:
-                if not self.grader_script:
-                    raise AssertionError("scripted grader ran out of steps")
-                step = self.grader_script.pop(0)
-                message = step(messages) if callable(step) else step
-            else:
-                message = self._default_grader_reply()
-            return ChatResult(generations=[ChatGeneration(message=message)])
         self.seen.append(list(messages))
         if not self.script:
             raise AssertionError("scripted model ran out of steps")
@@ -353,9 +309,9 @@ def test_prompt_has_status_rule_and_no_dataset_literal():
         assert topic in p
     assert "Synthetic hourly events" not in p  # topic names only, not content
     assert "query_metrics" in p and "run_sql" in p
-    assert "/skills/" in p and "understand" in p
+    assert "/skills/" in p and "parallel" in p
     assert "background" in p.lower()
-    assert "cutoff" not in p.lower()
+    assert "The data ends on" not in p
 
 
 def test_prompt_cutoff_and_background_toggle():

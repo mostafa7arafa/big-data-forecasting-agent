@@ -19,10 +19,8 @@ clearing with deepagents' harness:
   outer graph carries them between turns.
 - ``TodoListMiddleware`` (``write_todos``), ``AskUserMiddleware`` (``ask_user``
   clarifying questions via LangGraph interrupt; analyst-only, not on the
-  background worker), ``SkillsMiddleware`` (dataset-agnostic workflow skills
-  seeded read-only under ``/skills/`` each run), ``RubricMiddleware`` (self-check
-  before finishing when ``rubric`` is in state, with grader calls traced and
-  costed via ``grader_middleware``),
+  background worker), ``SkillsMiddleware`` (dataset-agnostic task skills
+  seeded read-only under ``/skills/`` each run),
   ``ModelRetryMiddleware`` (retries transient errors only and re-raises on
   exhaustion) and ``ToolRetryMiddleware`` (defaults), plus today's runaway call
   limits via :func:`runaway_guard` until Task 7 replaces them with soft budgets
@@ -32,7 +30,7 @@ clearing with deepagents' harness:
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -55,10 +53,6 @@ from deepagents.backends.protocol import FileData
 from deepagents.backends.utils import create_file_data
 from deepagents.graph import DeepAgentState
 from deepagents.middleware.filesystem import FilesystemMiddleware, FsToolName
-from deepagents.middleware.rubric import (
-    RUBRIC_GRADER_MESSAGE_SOURCE,
-    RubricMiddleware,
-)
 from deepagents.middleware.summarization import (
     DEEPAGENTS_DEFAULT_SUMMARY_PROMPT,
     SummarizationEvent,
@@ -92,25 +86,23 @@ from analyst.context import AnalystContext
 from analyst.data.registry import get_service
 from analyst.middleware import analyst_middleware
 from analyst.middleware.ask_user import AskUserMiddleware
-from analyst.middleware.cost import OpenRouterCost, _with_cost
+from analyst.middleware.cost import _with_cost
 from analyst.middleware.dedupe import DedupeReadCalls
 from analyst.prompts import build_system_prompt
 from analyst.providers.catalog import model_info, model_spec_of
 from analyst.state import Answer
 from analyst.tools import DATA_TOOLS
 from analyst.trace.build import STAMP_KEY
-from analyst.trace.middleware import TraceMiddleware, atimed_model_call
+from analyst.trace.middleware import atimed_model_call
 
 __all__ = [
     "FILE_PERMISSIONS",
     "FS_TOOLS",
     "MODEL_CALL_LIMIT",
-    "RUBRIC",
     "SKILL_SOURCES",
     "TOOL_CALL_LIMIT",
     "AnalystAgentState",
     "build_analyst_agent",
-    "collect_rubric_steps",
     "collect_summary_steps",
     "ensure_harness_profile",
     "load_skill_files",
@@ -154,26 +146,14 @@ _ANALYST_PROFILE = HarnessProfile(
 )
 _REGISTERED_PROFILES: set[str] = set()
 
-#: Package directory holding workflow skills (``<name>/SKILL.md``) and ``rubric.md``.
+#: Package directory holding task skills (``<name>/SKILL.md``).
 _SKILLS_DIR = Path(__file__).resolve().parent / "skills"
 #: Backend skill source path passed to ``create_deep_agent(skills=...)``.
 SKILL_SOURCES: tuple[str, ...] = ("/skills/",)
-#: Answer self-check rubric passed via invocation state to ``RubricMiddleware``.
-RUBRIC: str = (_SKILLS_DIR / "rubric.md").read_text(encoding="utf-8").strip()
-#: Maximum rubric grading iterations per invocation (1 initial grade + 1 revision check).
-_RUBRIC_MAX_ITERATIONS = 2
 
 #: Per-run sink collecting stamped ``summarization`` AI messages for ``RunTrace``.
 _SUMMARY_STEPS: ContextVar[list[AIMessage] | None] = ContextVar(
     "analyst_summary_steps", default=None
-)
-#: Per-run sink collecting stamped ``rubric_grader`` AI messages for ``RunTrace``.
-_RUBRIC_STEPS: ContextVar[list[AIMessage] | None] = ContextVar(
-    "analyst_rubric_steps", default=None
-)
-#: Per-run outer stream writer so nested rubric grader trace events reach the root stream.
-_RUBRIC_WRITER: ContextVar[Callable[[Any], None] | None] = ContextVar(
-    "analyst_rubric_writer", default=None
 )
 
 
@@ -256,26 +236,6 @@ def collect_summary_steps() -> Iterator[list[AIMessage]]:
         yield steps
     finally:
         _SUMMARY_STEPS.reset(token)
-
-
-@contextmanager
-def collect_rubric_steps(
-    stream_writer: Callable[[Any], None] | None = None,
-) -> Iterator[list[AIMessage]]:
-    """Collect stamped ``rubric_grader`` AI messages and forward live trace events."""
-    steps: list[AIMessage] = []
-    steps_token = _RUBRIC_STEPS.set(steps)
-    writer_token = _RUBRIC_WRITER.set(stream_writer)
-    try:
-        yield steps
-    finally:
-        _RUBRIC_WRITER.reset(writer_token)
-        _RUBRIC_STEPS.reset(steps_token)
-
-
-def _record_rubric_step(message: AIMessage) -> None:
-    if (sink := _RUBRIC_STEPS.get()) is not None:
-        sink.append(message)
 
 
 def _retry_model_error(exc: BaseException) -> bool:
@@ -412,7 +372,6 @@ def build_analyst_agent(
     extra_middleware: Sequence[AgentMiddleware] = (),
     *,
     subagents: Sequence[SubAgent] = (),
-    grader_model: BaseChatModel | None = None,
 ) -> CompiledStateGraph:
     """Build the deep-agent inner loop for one ``(model, dataset, cutoff, background)`` run.
 
@@ -427,19 +386,6 @@ def build_analyst_agent(
     memory = get_service(ctx.dataset, ctx.cutoff).memory
     backend = StateBackend()
     defaults = compute_summarization_defaults(model)
-    rubric_middleware = RubricMiddleware(
-        model=grader_model or model,
-        grader_middleware=[
-            TraceMiddleware(
-                step_name=RUBRIC_GRADER_MESSAGE_SOURCE,
-                on_model_message=_record_rubric_step,
-                stream_writer=_RUBRIC_WRITER.get,
-            ),
-            OpenRouterCost(),
-            ModelRetryMiddleware(on_failure="error", retry_on=_retry_model_error),
-        ],
-        max_iterations=_RUBRIC_MAX_ITERATIONS,
-    )
 
     # Middleware order (outermost first in the user slice; FilesystemMiddleware
     # and SummarizationMiddleware replace deepagents' built-in instances in-place
@@ -455,16 +401,14 @@ def build_analyst_agent(
     # 4. TodoListMiddleware — provides ``write_todos``.
     # 5. AskUserMiddleware — interactive ``ask_user`` clarifying questions via
     #    LangGraph interrupt (analyst-only; not registered on the background worker).
-    # 6. RubricMiddleware — self-check before finishing when ``rubric`` is in state;
-    #    grader calls are traced and costed via ``grader_middleware``.
-    # 7. DedupeReadCalls — per-turn cache for identical read-only data calls
+    # 6. DedupeReadCalls — per-turn cache for identical read-only data calls
     #    (analyst-only; inside TraceMiddleware so deduped calls stay in the trace,
     #    outside ToolRetryMiddleware so repeats skip retry wrappers).
-    # 8. ModelRetryMiddleware / ToolRetryMiddleware — transient retries; model
+    # 7. ModelRetryMiddleware / ToolRetryMiddleware — transient retries; model
     #    retries skip StructuredOutputError and re-raise on exhaustion.
-    # 9. AsyncSubAgentMiddleware + BackgroundGuard — background worker tools.
-    # 10. runaway_guard() — temporary call limits until Task 7 replaces them.
-    # 11. extra_middleware — caller and later-task extensions.
+    # 8. AsyncSubAgentMiddleware + BackgroundGuard — background worker tools.
+    # 9. runaway_guard() — temporary call limits until Task 7 replaces them.
+    # 10. extra_middleware — caller and later-task extensions.
     middleware: list[AgentMiddleware] = [
         FilesystemMiddleware(backend=backend, tools=list(FS_TOOLS)),
         SummarizationMiddleware(
@@ -478,7 +422,6 @@ def build_analyst_agent(
         *analyst_middleware(settings),
         TodoListMiddleware(),
         AskUserMiddleware(),
-        rubric_middleware,
         DedupeReadCalls(),
         ModelRetryMiddleware(on_failure="error", retry_on=_retry_model_error),
         ToolRetryMiddleware(),

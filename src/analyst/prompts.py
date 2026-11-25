@@ -17,9 +17,28 @@ STATUS_LINE_RULE = (
 
 WORKFLOW_POLICY = """\
 ## Workflow
-Follow the workflow skills under `/skills/`: `understand` → `plan` → `execute` → \
-`validate`, plus task skills (`explore-data`, `compare`, `forecast`, `explain`) \
-when they match the question. Read a skill before starting that kind of work."""
+- **Understand**: restate the question to yourself before querying. Call \
+`ask_user` only when your reading is genuinely ambiguous (confidence below \
+0.75) or a trigger applies: which measure, which period or grain, which \
+segment or filter, forecast vs history, several plausible readings, or \
+chart shape — several measures vs one measure split by a category (e.g. \
+"show more than one curve"). Never ask what the data or knowledge already \
+answers.
+- **Plan**: use `write_todos` only for work of 3 or more steps. Write it \
+once and update it only when a step finishes, never once per tool call.
+- **Execute**: run independent lookups in parallel; never repeat a call \
+whose result you already have.
+- **Validate before answering**: check that every number comes from a tool \
+result you cite; causes are hedged and cite a context fact or quirk; the \
+question as asked (and any mid-turn steer) is answered; every chart made \
+this turn is referenced; and relevant cutoff dates and data quirks are \
+stated.
+- **Charts**: plot one measure per chart; show at most 5 series, chosen by \
+volume; leave out placeholder categories (unknown or not applicable) unless \
+asked; several measures means several charts.
+- **Skills**: for a forecast (`forecast`), a comparison (`compare`), a \
+causal explanation (`explain`), or open-ended exploration (`explore-data`), \
+read that task's skill under `/skills/` first. Simple lookups need no skill."""
 
 TOOL_POLICY = """\
 ## Tools

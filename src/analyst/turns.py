@@ -94,7 +94,12 @@ def message_text(message: BaseMessage) -> str:
 
 
 def is_rubric_feedback(message: object) -> bool:
-    """Whether ``message`` is a synthetic revision prompt injected by ``RubricMiddleware``."""
+    """Whether ``message`` is a legacy revision prompt from removed ``RubricMiddleware``.
+
+    Kept for backwards compatibility: older persisted thread checkpoints may still
+    contain rubric feedback ``HumanMessage``s, and they must never be treated as
+    a turn or run start.
+    """
     if isinstance(message, Mapping):
         kwargs = message.get("additional_kwargs")
         return (

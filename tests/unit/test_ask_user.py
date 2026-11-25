@@ -6,12 +6,11 @@ import asyncio
 import json
 
 import pytest
-from deepagents.backends.utils import file_data_to_string
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from analyst.agent import build_analyst_agent, load_skill_files
+from analyst.agent import build_analyst_agent
 from analyst.data.service import DataService
 from analyst.graph import build_graph
 from analyst.middleware.ask_user import (
@@ -206,9 +205,14 @@ def test_unambiguous_does_not_ask():
     assert out["answer"].verification.label == "verified"
 
 
-def test_understand_skill_lists_chart_shape_trigger():
-    skill_files = load_skill_files()
-    text = file_data_to_string(skill_files["/skills/understand/SKILL.md"]).lower()
+def test_prompt_lists_chart_shape_trigger():
+    from analyst.data import registry
+    from analyst.prompts import build_system_prompt
+
+    memory = registry.get_service("events", None).memory
+    text = build_system_prompt(
+        memory, dataset="events", cutoff=None, background=False
+    ).lower()
     assert "ask_user" in text
     assert "0.75" in text
     assert "several measures vs one measure split by a category" in text
