@@ -11,7 +11,6 @@ from tests.unit.test_graph import (  # noqa: F401  (autouse fixture)
     call,
     events_service,
     handles_in,
-    no_plan,
     run,
     tool_turn,
     total,
@@ -46,7 +45,6 @@ def cite_with_chart(title: str):
 def _two_turns():
     model = ScriptedModel(
         script=[
-            no_plan(),
             tool_turn(call("query_metrics", COUNT, "c1")),
             (first_step := cite_with_chart("First")),
         ]
@@ -56,7 +54,6 @@ def _two_turns():
     first_calls = len(model.seen)
     model.script.extend(
         [
-            no_plan(),
             tool_turn(call("query_metrics", COUNT, "c2")),
             (second_step := cite_with_chart("Second")),
         ]

@@ -684,6 +684,36 @@ def test_worker_has_no_async_tools():
     assert model.bound and set(model.bound[-1]) == {t.name for t in DATA_TOOLS}
 
 
+def test_worker_has_call_limits():
+    from analyst.worker import build_worker as build
+    from analyst.worker import graph as worker_graph
+
+    for worker in (worker_graph, build(model=ScriptedModel(script=[]))):
+        nodes = set(worker.nodes)
+        assert any("ModelCallLimitMiddleware" in n for n in nodes), nodes
+        assert "thread_tool_call_count" in worker.channels
+
+
+def test_worker_has_no_execute_or_task():
+    import importlib
+
+    import analyst.worker as worker_mod
+
+    reloaded = importlib.reload(worker_mod)
+    for worker in (reloaded.graph, reloaded.build_worker(model=ScriptedModel(script=[]))):
+        names = set(worker.nodes["tools"].bound.tools_by_name)
+        assert "execute" not in names, names
+        assert "task" not in names, names
+
+    model, _ = run_worker(
+        [AIMessage("nothing to do\nhandles: none")],
+        format_context_header(AnalystContext(dataset="events")) + "\nhi",
+    )
+    assert model.bound
+    bound = set(model.bound[0])
+    assert "execute" not in bound and "task" not in bound
+
+
 def test_worker_blocks_non_data_tools():
     header = format_context_header(AnalystContext(dataset="events", cutoff=CUTOFF))
     script = [

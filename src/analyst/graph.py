@@ -1,9 +1,9 @@
-"""The analyst graph: compact -> plan -> analyst -> verify -> answer, served by ``langgraph dev``.
+"""The analyst graph: analyst -> verify -> answer, served by ``langgraph dev``.
 
 The module-level ``graph`` imports without API keys or ``ANALYST_DATASET``:
 the model, dataset, cutoff and background flag are all resolved per run from
 ``Runtime.context``. The analyst's system prompt depends on that context, so
-the inner ``create_agent`` is built per run and cached by
+the inner deep agent is built per run and cached by
 (model spec, dataset, cutoff, background).
 
 The nodes are async and run on the server's event loop, so everything that
@@ -21,8 +21,6 @@ from datetime import date
 from functools import lru_cache
 from typing import Any, Literal
 
-from deepagents import AsyncSubAgentMiddleware
-from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.structured_output import StructuredOutputError
 from langchain_core.language_models import BaseChatModel
@@ -31,10 +29,8 @@ from langchain_core.messages import (
     BaseMessage,
     HumanMessage,
     RemoveMessage,
-    SystemMessage,
     ToolMessage,
 )
-from langchain_core.messages.utils import count_tokens_approximately
 from langchain_core.runnables import Runnable
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
@@ -44,37 +40,29 @@ from langgraph.stream import CustomTransformer
 from langgraph.types import Command
 from pydantic import ValidationError
 
+from analyst.agent import (
+    build_analyst_agent,
+    collect_summary_steps,
+    summarization_trigger,
+)
 from analyst.background import (
     ASYNC_TASK_TOOL_NAMES,
-    WORKER,
-    BackgroundGuard,
     is_background_notification,
     task_context_for_notification,
 )
 from analyst.config import get_settings
 from analyst.context import AnalystContext
 from analyst.data.registry import get_service
-from analyst.middleware import analyst_middleware
-from analyst.middleware.compaction import (
-    compact_messages,
-    is_compaction_summary,
-    plan_cut,
-    unpack_raw,
-)
-from analyst.prompts import PLAN_PROMPT, build_system_prompt
 from analyst.providers import get_model
-from analyst.providers.catalog import model_info
-from analyst.state import AnalystState, Answer, Plan, Verification
-from analyst.tools import DATA_TOOLS
+from analyst.state import AnalystState, Answer, Verification
 from analyst.trace import build_trace, run_id_of
-from analyst.trace.middleware import atimed_model_call
 from analyst.turns import (
     SOURCE_KEY,
     exempt_text,
+    is_compaction_summary,
     message_text,
     question_start_index,
     run_start_index,
-    run_starts,
     source_of,
     turn_messages,
 )
@@ -86,7 +74,6 @@ __all__ = [
     "LABEL_CHIPS",
     "AgentFactory",
     "build_graph",
-    "build_langchain_agent",
     "graph",
     "label_chip",
 ]
@@ -94,12 +81,19 @@ __all__ = [
 ANSWER_KEY = "analyst_answer"  # the turn's structured Answer, riding on its final message
 RUN_ID_KEY = "analyst_run_id"
 _VERIFY_SOURCE = "verify"
-_PLAN_SOURCE = "plan"
 #: the async-task tools the analyst starts background work with. Background
 #: work (prompt policy, forecast refusal) is on only while this is non-empty.
 ASYNC_TASK_TOOLS: list[str] = sorted(ASYNC_TASK_TOOL_NAMES)
-#: inner-agent state the thread keeps between turns (background task records).
-_CARRIED_KEYS = ("async_tasks", "background_contexts")
+#: inner-agent state the thread keeps between turns (background tasks, in-state
+#: files, and deepagents' summarisation cursor/session id).
+_CARRIED_KEYS = (
+    "async_tasks",
+    "background_contexts",
+    "files",
+    "_summarization_event",
+    "_summarization_session_id",
+)
+_CARRIED_DICT_KEYS = frozenset({"async_tasks", "background_contexts", "files"})
 
 RETRY_TEXT = (
     "Verification failed: {problems}. Fix the answer: cite handles for every "
@@ -114,29 +108,8 @@ LABEL_CHIPS = {
 
 _AGENT_CACHE_SIZE = 32
 
-#: builds the inner agent from the run's model, context and middleware stack.
-AgentFactory = Callable[[BaseChatModel, AnalystContext, list[AgentMiddleware]], Runnable]
-
-
-def build_langchain_agent(
-    model: BaseChatModel, ctx: AnalystContext, middleware: list[AgentMiddleware]
-) -> Runnable:
-    """Today's inner agent: ``langchain.agents.create_agent`` over the data tools.
-
-    Blocking (reads the dataset's memory): call it off the event loop.
-    """
-    memory = get_service(ctx.dataset, ctx.cutoff).memory
-    return create_agent(
-        model,
-        tools=DATA_TOOLS,
-        middleware=middleware,
-        system_prompt=build_system_prompt(
-            memory, dataset=ctx.dataset, cutoff=ctx.cutoff, background=ctx.background
-        ),
-        response_format=Answer,
-        context_schema=AnalystContext,
-        name="analyst_agent",
-    )
+#: builds the inner agent from the run's model, context and extra middleware.
+AgentFactory = Callable[[BaseChatModel, AnalystContext, Sequence[AgentMiddleware]], Runnable]
 
 
 def label_chip(verification: Verification) -> str:
@@ -257,6 +230,25 @@ def _drop_structured_response(
     return kept
 
 
+def _prefix_end(sent: Sequence[BaseMessage], returned: Sequence[BaseMessage]) -> int:
+    """Index in ``returned`` right after the last message of ``sent``."""
+    if not sent:
+        return 0
+    last_id = sent[-1].id
+    if last_id is not None:
+        for i in range(len(returned) - 1, -1, -1):
+            if returned[i].id == last_id:
+                return i + 1
+    return min(len(sent), len(returned))
+
+
+def _prefix_repaired(sent: Sequence[BaseMessage], prefix: Sequence[BaseMessage]) -> bool:
+    """Whether inner-agent middleware (e.g. PatchToolCallsMiddleware) edited the prefix."""
+    return len(prefix) != len(sent) or any(
+        a.id != b.id for a, b in zip(sent, prefix, strict=True)
+    )
+
+
 def _narrow(ctx: AnalystContext, wake: Any) -> AnalystContext:
     """``ctx`` narrowed to a woken task's recorded start context.
 
@@ -290,19 +282,12 @@ def _context(runtime: Runtime[AnalystContext], wake: Any = None) -> AnalystConte
     return ctx if ctx.background == background else replace(ctx, background=background)
 
 
-def _raw_message(result: Any) -> AIMessage | None:
-    """The raw AI message of an ``include_raw=True`` structured call, if any."""
-    if isinstance(result, dict) and isinstance(result.get("raw"), AIMessage):
-        return result["raw"]
-    return None
-
-
 def _run_messages(state: AnalystState) -> list[BaseMessage]:
     """This run's messages for the trace, plus the AI messages the thread dropped.
 
     A run starts after the latest real question or background notification
-    (a woken run must not count the earlier run's steps again). A run that
-    compacted the thread starts from the compaction summary.
+    (a woken run must not count the earlier run's steps again). Pre-H1 runs
+    that compacted the thread start from the compaction summary.
     """
     messages = list(state["messages"])
     start = run_start_index(messages)
@@ -312,78 +297,14 @@ def _run_messages(state: AnalystState) -> list[BaseMessage]:
     return [*run, *(state.get("trace_hidden") or [])]
 
 
-#: the result given to a tool call that a steered or stopped run left unanswered.
-CANCELLED_TOOL_TEXT = "cancelled: the user interrupted this run"
-
-
-def repair_tool_calls(messages: list[BaseMessage]) -> tuple[list[BaseMessage], bool]:
-    """``messages`` with every unanswered tool call given a cancelled result.
-
-    Providers reject a history where an AI tool call has no tool result. Each
-    missing ``ToolMessage`` is inserted after the AI message's existing tool
-    results, so all of its results stay contiguous with it. Returns the list
-    and whether anything was inserted.
-    """
-    answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
-    out: list[BaseMessage] = []
-    changed = False
-    i = 0
-    while i < len(messages):
-        message = messages[i]
-        out.append(message)
-        i += 1
-        if not isinstance(message, AIMessage) or not message.tool_calls:
-            continue
-        while i < len(messages) and isinstance(messages[i], ToolMessage):
-            out.append(messages[i])
-            i += 1
-        for tc in message.tool_calls:
-            if tc.get("id") and tc["id"] not in answered:
-                out.append(
-                    ToolMessage(
-                        content=CANCELLED_TOOL_TEXT,
-                        status="error",
-                        tool_call_id=tc["id"],
-                        name=tc.get("name"),
-                    )
-                )
-                answered.add(tc["id"])
-                changed = True
-    return out, changed
-
-
-def _turn_starts(messages: Sequence[BaseMessage]) -> list[int]:
-    """Indices of the messages that start a run: real questions and worker notes."""
-    return run_starts(messages)
-
-
-def interrupted_turn(messages: Sequence[BaseMessage]) -> list[BaseMessage] | None:
-    """The previous run's messages when it never answered (steered or stopped).
-
-    The latest run start is this run's input; the run before it ended with
-    the answer node's reply (an AI message with no tool calls) unless it was
-    interrupted. An interrupted run's own steps live inside the analyst node
-    and are lost with it, so the list is often empty (a trace with no steps).
-    """
-    starts = _turn_starts(messages)
-    if len(starts) < 2:
-        return None
-    previous = list(messages[starts[-2] + 1 : starts[-1]])
-    last = previous[-1] if previous else None
-    if isinstance(last, AIMessage) and not last.tool_calls:
-        return None
-    return previous
-
-
 def _trace_inputs(runtime: Runtime[AnalystContext], state: AnalystState) -> tuple[str, int]:
-    """Model spec and compaction trigger for the trace; warms the catalogue.
+    """Model spec and summarisation trigger for the trace; warms the catalogue.
 
     Blocking (settings, the catalogue file): call through ``asyncio.to_thread``.
     """
     settings = get_settings()
     spec = _context(runtime, state.get("wake_context")).model or settings.model
-    model_info(spec, settings=settings)
-    return spec, settings.compaction_trigger_tokens
+    return spec, summarization_trigger(spec, settings=settings)
 
 
 def build_graph(
@@ -395,14 +316,14 @@ def build_graph(
     """Compile the analyst graph.
 
     ``model=None`` resolves ``get_model(context.model)`` at run time; a given
-    model (tests) is used for both the plan and analyst nodes.
-    ``agent_factory=None`` builds the inner agent with
-    :func:`build_langchain_agent`; a given factory gets the model, the run's
-    context (model, dataset, cutoff, background; no ``question_id``, since the
-    agent is cached across questions) and the analyst middleware stack.
+    model (tests) is passed to the inner agent. ``agent_factory=None`` builds
+    the inner agent with :func:`analyst.agent.build_analyst_agent`; a given
+    factory receives the model, the run's context (model, dataset, cutoff,
+    background; no ``question_id``, since the agent is cached across questions)
+    and ``extra_middleware``.
     """
     extra = list(extra_middleware or [])
-    factory = agent_factory or build_langchain_agent
+    factory = agent_factory or build_analyst_agent
 
     def resolve_model(spec: str | None) -> BaseChatModel:
         return model if model is not None else get_model(spec)
@@ -411,187 +332,114 @@ def build_graph(
     def analyst_agent(
         spec: str | None, dataset: str, cutoff: date | None, background: bool
     ):
-        settings = get_settings()
         ctx = AnalystContext(
             dataset=dataset, cutoff=cutoff, model=spec, background=background
         )
-        return factory(
-            resolve_model(spec),
-            ctx,
-            [
-                *analyst_middleware(settings),
-                AsyncSubAgentMiddleware(async_subagents=[WORKER]),
-                BackgroundGuard(settings.max_background_tasks),
-                *extra,
-            ],
-        )
-
-    async def plan(state: AnalystState, runtime: Runtime[AnalystContext]) -> dict:
-        # Every turn starts clean: a checkpointed thread keeps the last turn's
-        # draft, verification and retry count otherwise.
-        reset: dict[str, Any] = {
-            "plan": [],
-            "draft": None,
-            "verification": None,
-            "retries": 0,
-            "wake_context": None,
-            # ``compact`` ran first this turn and set it (its digest call).
-            "trace_hidden": list(state.get("trace_hidden") or []),
-        }
-        messages = state["messages"]
-        if messages and is_background_notification(messages[-1]):
-            # Decided once per turn: later nodes see verify feedback last.
-            reset["wake_context"] = task_context_for_notification(
-                messages[-1], state.get("background_contexts")
-            )
-            return reset
-        question = _question(messages)
-        if question is None:
-            return reset
-        ctx = await asyncio.to_thread(_context, runtime, None)
-        chat = await asyncio.to_thread(resolve_model, ctx.model)
-        planner = chat.with_structured_output(Plan, include_raw=True)
-        raw: list[AIMessage] = []
-        try:
-            # Traced as a model step: its tokens belong in the run's totals.
-            result, stamped = await atimed_model_call(
-                "plan",
-                lambda: planner.ainvoke(
-                    [SystemMessage(PLAN_PROMPT), HumanMessage(_text(question))]
-                ),
-                _raw_message,
-                model=chat,
-            )
-            if stamped is not None:
-                raw.append(stamped)
-            result = unpack_raw(result, None)
-            if isinstance(result, dict):
-                result = Plan.model_validate(result)
-        except Exception:  # a planning failure must not fail the question
-            logger.warning("plan node failed; continuing without a plan", exc_info=True)
-            return {**reset, "trace_hidden": [*reset["trace_hidden"], *raw]}
-        reset["trace_hidden"] = [*reset["trace_hidden"], *raw]
-        if not isinstance(result, Plan) or not result.needs_plan or not result.steps:
-            return reset
-        runtime.stream_writer({"type": "plan", "steps": list(result.steps)})
-        return {**reset, "plan": list(result.steps)}
-
-    async def compact(
-        state: AnalystState, runtime: Runtime[AnalystContext]
-    ) -> dict | None:
-        # A turn-start node (not agent middleware): the update lands in the
-        # thread state, so the thread itself shrinks and later turns reuse it.
-        # A steered or stopped run first: repair its dangling tool calls and
-        # record its trace; compaction then works on the repaired list.
-        messages, repaired = repair_tool_calls(list(state["messages"]))
-        base: dict[str, Any] = {}
-        if repaired:
-            base["messages"] = [RemoveMessage(id=REMOVE_ALL_MESSAGES), *messages]
-        interrupted = interrupted_turn(messages)
-        if interrupted is not None:
-            spec, trigger = await asyncio.to_thread(_trace_inputs, runtime, state)
-            record = build_trace(
-                interrupted,
-                model=spec,
-                run_id=None,  # the interrupted run's id is not in the thread
-                verification=None,
-                events=[],
-                compaction_trigger=trigger,
-            ).model_copy(update={"interrupted": True})
-            base["trace"] = [record.model_dump(mode="json")]
-        settings = await asyncio.to_thread(get_settings)
-        # Each turn starts its hidden trace messages here (compact runs first).
-        if count_tokens_approximately(messages) <= settings.compaction_trigger_tokens:
-            return {**base, "compacted": False, "trace_hidden": []}
-        question = _question(messages)
-        protect = (
-            next(i for i, m in enumerate(messages) if m is question)
-            if question is not None
-            else len(messages)
-        )
-        cut = plan_cut(
-            messages,
-            settings.compaction_trigger_tokens,
-            settings.compaction_keep_messages,
-            protect,
-        )
-        if cut <= 0:  # nothing to drop: no digest call, no trace step
-            return {**base, "compacted": False, "trace_hidden": []}
-        ctx = await asyncio.to_thread(_context, runtime, None)
-        chat = await asyncio.to_thread(resolve_model, ctx.model)
-        raw: list[AIMessage] = []
-        update, stamped = await atimed_model_call(
-            "compaction",
-            lambda: compact_messages(
-                messages,
-                chat,
-                trigger_tokens=settings.compaction_trigger_tokens,
-                keep_messages=settings.compaction_keep_messages,
-                protect_from=protect,
-                raw_out=raw,
-            ),
-            lambda _: raw[0] if raw else None,
-            model=chat,
-        )
-        hidden = [stamped] if stamped is not None else []
-        # The run trace reports a compaction only for the run that did it.
-        if update is None:
-            return {**base, "compacted": False, "trace_hidden": hidden}
-        # Compaction rebuilt the repaired list: its own REMOVE_ALL replaces ours.
-        return {**base, **update, "compacted": True, "trace_hidden": hidden}
+        return factory(resolve_model(spec), ctx, list(extra))
 
     async def analyst(state: AnalystState, runtime: Runtime[AnalystContext]) -> dict:
-        ctx = await asyncio.to_thread(_context, runtime, state.get("wake_context"))
+        raw_messages = list(state["messages"])
+        is_retry = (
+            bool(state.get("retries"))
+            and bool(raw_messages)
+            and _source(raw_messages[-1]) == _VERIFY_SOURCE
+        )
+        if is_retry:
+            wake = state.get("wake_context")
+        elif raw_messages and is_background_notification(raw_messages[-1]):
+            wake = task_context_for_notification(
+                raw_messages[-1], state.get("background_contexts")
+            )
+        else:
+            wake = None
+
+        ctx = await asyncio.to_thread(_context, runtime, wake)
         agent = await asyncio.to_thread(
             analyst_agent, ctx.model, ctx.dataset, ctx.cutoff, ctx.background
         )
-        messages = [_without_answer_record(m) for m in state["messages"]]
-        steps = state.get("plan") or []
-        if steps and not state.get("retries"):
-            # The plan rides along for this call only; it is not thread history.
-            numbered = "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1))
-            messages.append(
-                HumanMessage(
-                    f"Plan for this question:\n{numbered}",
-                    additional_kwargs={SOURCE_KEY: _PLAN_SOURCE},
-                )
-            )
+        messages = [_without_answer_record(m) for m in raw_messages]
+        # Background task records, in-state files, and deepagents' summarisation
+        # cursor/session id ride through the inner agent and back.
+        carried: dict[str, Any] = {}
+        for key in _CARRIED_KEYS:
+            if key in _CARRIED_DICT_KEYS:
+                carried[key] = dict(state.get(key) or {})
+            elif (val := state.get(key)) is not None:
+                carried[key] = val
+
         # Stream state snapshots so the work done so far survives a
         # structured-output failure; that failure must never escape the graph
         # (it becomes the answer node's "no structured answer" path).
-        # Background task records ride through the inner agent and back.
-        carried = {key: dict(state.get(key) or {}) for key in _CARRIED_KEYS}
         last: dict[str, Any] = {"messages": messages}
-        try:
-            # Custom events (trace steps, tool progress) are re-emitted on the
-            # outer graph's stream; a nested astream keeps them to itself.
-            async for mode, chunk in agent.astream(
-                {"messages": messages, **carried},
-                context=ctx,
-                stream_mode=["values", "custom"],
-            ):
-                if mode == "custom":
-                    runtime.stream_writer(chunk)
-                else:
-                    last = chunk
-        except (StructuredOutputError, ValidationError, ValueError):
-            logger.warning("analyst gave no valid structured answer", exc_info=True)
-            last = {**last, "structured_response": None}
+        with collect_summary_steps() as summary_steps:
+            try:
+                # Custom events (trace steps, tool progress) are re-emitted on the
+                # outer graph's stream; a nested astream keeps them to itself.
+                async for mode, chunk in agent.astream(
+                    {"messages": messages, **carried},
+                    context=ctx,
+                    stream_mode=["values", "custom"],
+                ):
+                    if mode == "custom":
+                        runtime.stream_writer(chunk)
+                    else:
+                        last = chunk
+            except (StructuredOutputError, ValidationError, ValueError):
+                logger.warning("analyst gave no valid structured answer", exc_info=True)
+                last = {**last, "structured_response": None}
+
         draft = last.get("structured_response")
         if not isinstance(draft, Answer):
             draft = None
-        produced = list(last["messages"][len(messages) :])
+        out_messages = list(last["messages"])
+        prefix_end = _prefix_end(messages, out_messages)
+        prefix = out_messages[:prefix_end]
+        produced = out_messages[prefix_end:]
         new = _drop_structured_response(produced, structured=draft is not None)
-        update: dict[str, Any] = {"messages": new, "draft": draft}
-        # Model calls whose message the thread drops still cost tokens: keep
-        # them for the run trace (stripped copies keep their id and usage).
+        if _prefix_repaired(messages, prefix):
+            by_id = {m.id: m for m in raw_messages if m.id is not None}
+            repaired = [by_id.get(m.id, m) for m in prefix]
+            msg_update: list[BaseMessage] = [
+                RemoveMessage(id=REMOVE_ALL_MESSAGES),
+                *repaired,
+                *new,
+            ]
+        else:
+            msg_update = new
+
+        update: dict[str, Any] = {"messages": msg_update, "draft": draft}
+        # Model calls whose message the thread drops (and summarisation calls
+        # that run outside the thread) still cost tokens: keep them for the
+        # run trace (stripped copies keep their id and usage).
         kept_ids = {m.id for m in new}
-        hidden = [m for m in produced if isinstance(m, AIMessage) and m.id not in kept_ids]
-        if hidden:
-            update["trace_hidden"] = [*(state.get("trace_hidden") or []), *hidden]
-        for key, before in carried.items():
-            if last.get(key) and last[key] != before:
-                update[key] = last[key]
+        hidden = [
+            *summary_steps,
+            *(m for m in produced if isinstance(m, AIMessage) and m.id not in kept_ids),
+        ]
+        if not is_retry:
+            # Every new turn starts clean: a checkpointed thread keeps the last
+            # turn's retry count, verification, wake context and hidden messages.
+            update["retries"] = 0
+            update["verification"] = None
+            update["wake_context"] = wake
+            update["compacted"] = bool(summary_steps)
+            update["trace_hidden"] = hidden
+        else:
+            if summary_steps:
+                update["compacted"] = True
+            if hidden:
+                update["trace_hidden"] = [*(state.get("trace_hidden") or []), *hidden]
+
+        for key in _CARRIED_KEYS:
+            if key not in last:
+                continue
+            before = carried.get(key)
+            after = last[key]
+            if key in _CARRIED_DICT_KEYS:
+                if after is not None and after != before:
+                    update[key] = after
+            elif after != before:
+                update[key] = after
         return update
 
     async def verify(
@@ -688,14 +536,10 @@ def build_graph(
         }
 
     builder = StateGraph(AnalystState, context_schema=AnalystContext)
-    builder.add_node("compact", compact)
-    builder.add_node("plan", plan)
     builder.add_node("analyst", analyst)
     builder.add_node("verify", verify)
     builder.add_node("answer", answer)
-    builder.add_edge(START, "compact")
-    builder.add_edge("compact", "plan")
-    builder.add_edge("plan", "analyst")
+    builder.add_edge(START, "analyst")
     builder.add_edge("analyst", "verify")
     builder.add_edge("answer", END)
     # Protocol v2 runs stream through a transformer mux whose built-ins omit

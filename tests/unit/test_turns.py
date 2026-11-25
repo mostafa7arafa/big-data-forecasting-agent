@@ -6,8 +6,8 @@ from langchain_core.messages.notification import add_notification_metadata
 
 from analyst.background import NOTIFICATION_SOURCE
 from analyst.data import registry
-from analyst.middleware.compaction import COMPACTION_SOURCE
 from analyst.turns import (
+    COMPACTION_SOURCE,
     NON_START_SOURCES,
     SOURCE_KEY,
     TURN_START_SOURCES,
@@ -25,7 +25,6 @@ from tests.unit.test_graph import (  # noqa: F401 - autouse events_service fixtu
     call,
     events_service,
     handles_in,
-    no_plan,
     run,
     tool_turn,
     total,
@@ -259,7 +258,7 @@ def test_handles_before_steer_are_citable():
         return answer_turn(text, [claim])
 
     model = ScriptedModel(
-        script=[no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_after_steer]
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_after_steer]
     )
     out = run(model, history)
     assert out["answer"].verification.label == "verified", out["answer"].verification

@@ -725,3 +725,62 @@ Three findings Task 3 must handle:
 1. **The offload path is wrong for the spec.** History is written to `/conversation_history/<session>.md`, not `/history`. Only `CompositeBackend.artifacts_root` moves it, so Task 3 must route or rename it and put the read-only rule on the real path.
 2. **Summaries don't persist across turns.** The keys `_summarization_event` and `_summarization_session_id` and the `files` channel live only in the inner agent's state. Our outer graph does not carry them: `_CARRIED_KEYS` holds only the background-task records, and private keys are not even in the inner agent's output. As things stand, every turn would summarise again from scratch and start a new history file. Task 3 must carry `files` and the summarisation event, or run deepagents' summariser on the outer thread.
 3. **The checkpoint grows without bound.** State keeps every message, so the outer thread keeps growing. The summary caps what each model call costs; nothing caps the checkpoint.
+
+## Task 3: deep agent inner loop and Ruling H1-R2
+
+### Ruling H1-R2: summarisation trigger, history path, persistence and deferred items
+
+- **Trigger (`summarization_trigger(spec)`):** reads `context_window` from `config/models.yaml` via `analyst.providers.catalog.model_info`. Uses `min(settings.compaction_trigger_tokens, int(0.6 * context_window))` when the window is known, else falls back to `settings.compaction_trigger_tokens` (60,000 default). `compaction_keep_messages` is removed from `Settings`; `SummarizationMiddleware` keeps its default retention of 20 messages (`trim_tokens_to_summarize=None`, matching `create_summarization_middleware`), restores deepagents' `truncate_args_settings` defaults via `compute_summarization_defaults(model)["truncate_args_settings"]`, and passes a traced `summarizer=` runnable that routes each summary model call through `analyst.trace.middleware.atimed_model_call("summarization", ...)` so its tokens, cost and `{"type": "compaction"}` event land in `RunTrace`.
+- **History path (Ruling T3-1):** deepagents writes offloaded conversation history to `/conversation_history/<session>.md`. We keep that path rather than fighting the library; `FILE_PERMISSIONS` makes `/conversation_history/**`, `/skills/**` and everything outside `/scratch/**` read-only, leaving `/scratch/**` as the only writable path. The spec's "/history read-only" means `/conversation_history/**`.
+- **Cross-turn persistence (Ruling T3-2):** deepagents annotates `_summarization_event` and `_summarization_session_id` on `SummarizationState` with `PrivateStateAttr` (`OmitFromSchema(input=True, output=True)`). `AnalystAgentState(DeepAgentState)` re-declares both fields without `PrivateStateAttr` on the base `state_schema` passed to `create_deep_agent` (which wins during LangChain's `_resolve_schema`, while `SummarizationState` still keeps both keys in `SubAgentMiddleware.private_state_keys` so declarative subagents remain isolated). Outer `AnalystState` adds `files`, `_summarization_event` and `_summarization_session_id`, and `graph.py`'s `analyst` node carries them across turns via `_CARRIED_KEYS`.
+- **Runaway guard (Ruling A) and worker parity:** `analyst_middleware(settings)` returns `[TraceMiddleware(), ContextMeter(), OpenRouterCost()]`; `analyst.agent.runaway_guard()` supplies `[ToolCallLimitMiddleware(run_limit=40), ModelCallLimitMiddleware(run_limit=25)]` (marked `# Task 7 replaces`) to both `build_analyst_agent` and `analyst.worker.build_worker`. Both builders also call `ensure_harness_profile(model)` explicitly before `create_deep_agent` and pass `FilesystemMiddleware(backend=backend, tools=list(FS_TOOLS))` so neither graph exposes `execute` or the unwrapped general-purpose `task` tool regardless of import order.
+- **Deferred items:**
+  - `ModelFallbackMiddleware`: deferred because `config/models.yaml` does not name a fallback model.
+  - `SummarizationToolMiddleware` / `compact_conversation`: not added in H1, because the automatic summariser covers it (controller ruling).
+  - **Checkpoint growth (Ruling T3-3):** outer `AnalystState["messages"]` keeps every raw message so handles and replay stay intact; summarisation caps per-call model cost, not checkpoint size.
+
+### Middleware order in `build_analyst_agent`
+
+Assembled stack inside `create_deep_agent` (outermost first):
+
+1. Base stack (`create_deep_agent`):
+   - `FilesystemMiddleware` (our configured instance with `tools=list(FS_TOOLS)` — omits `execute` — enforcing `FILE_PERMISSIONS` and large-result offload at default 20k tokens / 80k chars)
+   - `SubAgentMiddleware` (only when `subagents` is non-empty; general-purpose helper disabled via `HarnessProfile`)
+   - `_ParentNotifierMiddleware`
+   - `SummarizationMiddleware` (our configured instance replaces deepagents' default in-place, with `truncate_args_settings` from `compute_summarization_defaults(model)` and a traced `summarizer=`)
+   - `PatchToolCallsMiddleware` (repairs dangling tool calls in `before_agent`)
+2. User middleware (spliced after `PatchToolCallsMiddleware`, before tail):
+   - `TraceMiddleware` (from `analyst_middleware`, outermost of ours so timing covers retries' wall-clock time — not failed-attempt tokens — and includes OpenRouter cost)
+   - `ContextMeter` (from `analyst_middleware`, measures post-summarisation effective messages)
+   - `OpenRouterCost` (from `analyst_middleware`, copies provider cost before `TraceMiddleware` stamps)
+   - `TodoListMiddleware` (provides `write_todos`)
+   - `ModelRetryMiddleware(on_failure="error", retry_on=_retry_model_error)` (2 transient retries with exponential backoff; skips `StructuredOutputError`/`ValidationError` and non-retryable `ModelError` so bad structured replies reach `graph.py`'s catch cleanly and exhausted outages raise)
+   - `ToolRetryMiddleware()` (defaults: 2 retries, exponential backoff)
+   - `AsyncSubAgentMiddleware(async_subagents=[WORKER])`
+   - `BackgroundGuard(settings.max_background_tasks)`
+   - `*runaway_guard()`: `ToolCallLimitMiddleware(run_limit=40)` and `ModelCallLimitMiddleware(run_limit=25)` (`# Task 7 replaces`)
+   - `*extra_middleware`
+3. Tail stack (`create_deep_agent`):
+   - Prompt caching middleware, `UnsupportedContentMiddleware`, `ModelRefusalMiddleware`, `_ToolExclusionMiddleware(excluded={"execute"})`.
+
+### Tests deleted or rewritten in Task 3
+
+Deleted (removed behaviour only):
+- `tests/unit/test_compaction.py` (14 tests): tested the removed `analyst.middleware.compaction` module (`compact_messages`, `Digest`, `plan_cut`, `render_digest`).
+- `tests/unit/test_middleware.py::test_clearing_keeps_last_n_and_stubs_with_handle`, `test_clearing_keeps_everything_when_short`, `test_clearing_async_matches_sync`: tested the removed `ClearOldToolResults` middleware.
+- `tests/unit/test_middleware.py::test_middleware_limits`: limit middlewares moved from `analyst_middleware` into `runaway_guard()` shared by `build_analyst_agent` and `build_worker` (Ruling A); verified in `tests/unit/test_agent.py::test_runaway_limits_and_permissions_configured` and `tests/unit/test_background.py::test_worker_has_call_limits`.
+- `tests/unit/test_run_python.py::test_clearing_stub_uses_entry_produced_by`: tested removed `analyst.middleware.clearing.stub_for`.
+- `tests/unit/test_graph.py::test_plan_skipped_for_background_notification`, `test_plan_malformed_result_is_empty_plan`, `test_plan_skipped_for_real_notification_shape`: tested the removed `plan` node.
+- `tests/unit/test_graph.py::test_compaction_graph_keeps_turn_handles_and_prior_handle`, `test_compaction_default_model_comes_from_get_model`: tested the removed `compact` node and `Digest` compaction; replaced by `tests/unit/test_agent.py::test_handles_survive_summarization` and `test_summary_persists_across_turns`.
+- `tests/unit/test_steer.py::test_compact_repairs_dangling_tool_calls`, `test_compact_records_interrupted_trace`, `test_compact_records_steer_with_no_saved_steps`, `test_compact_no_op_on_consistent_history`, `test_compact_repairs_before_compaction_one_remove_all`: tested the removed `compact` node, `repair_tool_calls`, `CANCELLED_TOOL_TEXT` and `interrupted_turn`; dangling-call repair via `PatchToolCallsMiddleware` is tested in `tests/unit/test_agent.py::test_dangling_tool_call_repaired` and `tests/unit/test_steer.py::test_repair_path_does_no_blocking_io_on_the_loop`.
+- `tests/unit/test_trace.py::test_trace_includes_plan_model_call`: tested model steps from the removed `plan` node (`test_trace_includes_compaction_model_call` was replaced by `test_trace_includes_summarization_model_call`).
+
+Rewritten (surviving behaviour updated for the new graph/stack):
+- `tests/unit/test_graph.py::test_plan_emits_steps_on_custom_stream` → `test_tool_progress_emits_on_custom_stream`: dropped `plan` event assertion while preserving tool progress custom-stream coverage.
+- `tests/unit/test_graph.py::test_agent_factory_seam_is_used`: swapped removed `build_langchain_agent` for `build_analyst_agent` and verified `extra_middleware` forwarding.
+- `tests/unit/test_graph.py::test_unrepairable_structured_output_is_not_verified`: kept at ONE bad JSON reply and added assertions that `"Model call failed"` never leaks into `narrative` or `messages`.
+- `tests/unit/test_graph.py` (system-prompt and script tests), `test_turns.py`, `test_graph_answer_message.py`, `test_eval_runner.py`, `test_steer.py`, `test_trace.py`: removed `no_plan()` from scripts, read system prompt text via `message_text(...)` (block content from `TodoListMiddleware`), and imported `COMPACTION_SOURCE` from `analyst.turns`.
+- `tests/unit/test_middleware.py::test_middleware_order`: updated expected list to `["TraceMiddleware", "ContextMeter", "OpenRouterCost"]`.
+- `tests/unit/test_steer.py::test_repair_path_does_no_blocking_io_on_the_loop`: asserted provider-shaped repair without blocking I/O (replacing the removed `interrupted` trace assertion).
+- `tests/unit/test_trace.py::test_trace_plan_without_usage_makes_totals_unknown` → `test_trace_step_without_usage_makes_totals_unknown`: preserved the unknown-usage total check using the first analyst model call instead of the deleted `plan` node.
+

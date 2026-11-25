@@ -27,7 +27,6 @@ from tests.unit.test_graph import (  # noqa: F401  (events_service is an autouse
     call,
     cite_total,
     events_service,
-    no_plan,
     tool_turn,
 )
 
@@ -48,7 +47,7 @@ def test_example_id_stable():
 
 
 def test_run_case_with_scripted_model():
-    graph = scripted_graph(no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_total)
+    graph = scripted_graph(tool_turn(call("query_metrics", COUNT, "c1")), cite_total)
     out = asyncio.run(run_case(ROW, model=None, graph=graph))
     assert {"answer", "verification", "tools", "handles"} <= set(out)
     assert out["verification"]["label"] == "verified"
@@ -144,7 +143,7 @@ def test_evaluators_return_langsmith_results():
 
 def test_run_local_and_summarize():
     def graph_for():
-        return scripted_graph(no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_total)
+        return scripted_graph(tool_turn(call("query_metrics", COUNT, "c1")), cite_total)
 
     cases = [{**ROW, "id": "x001"}, {**ROW, "id": "x002"}]
     graphs = iter([graph_for(), graph_for()])
@@ -327,7 +326,7 @@ def test_run_case_thread_id_reaches_run_python_sandbox(monkeypatch):
     from langchain_core.messages import AIMessage
 
     graph = scripted_graph(
-        no_plan(), tool_turn(call("run_python", {"code": "print(1)"}, "p1")),
+        tool_turn(call("run_python", {"code": "print(1)"}, "p1")),
         AIMessage("Nothing to compute."),
     )
     asyncio.run(run_case(ROW, model=None, graph=graph))

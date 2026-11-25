@@ -16,10 +16,13 @@ from __future__ import annotations
 from typing import Any
 
 from deepagents import create_deep_agent
+from deepagents.backends import StateBackend
+from deepagents.middleware.filesystem import FilesystemMiddleware
 from langchain_core.language_models import BaseChatModel
 from langchain_core.outputs import ChatResult
 from langgraph.graph.state import CompiledStateGraph
 
+from analyst.agent import FS_TOOLS, ensure_harness_profile, runaway_guard
 from analyst.background import WorkerContext
 from analyst.config import get_settings
 from analyst.context import AnalystContext
@@ -84,14 +87,20 @@ def build_worker(
     run, so the worker runs on the analyst's model.
     """
     settings = get_settings()
+    resolved = model if model is not None else _default_model()
+    ensure_harness_profile(resolved)
+    backend = StateBackend()
     return create_deep_agent(
-        model=model if model is not None else _default_model(),
+        model=resolved,
         tools=DATA_TOOLS,
         system_prompt=WORKER_PROMPT,
+        backend=backend,
         middleware=[
+            FilesystemMiddleware(backend=backend, tools=list(FS_TOOLS)),
             worker_context or WorkerContext(),
             # records each run's trace in the worker's own final state
             *analyst_middleware(settings, record_trace=True),
+            *runaway_guard(),
         ],
         context_schema=AnalystContext,
         name="worker",

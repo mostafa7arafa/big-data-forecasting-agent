@@ -14,15 +14,13 @@ from langchain_core.messages import (
     AIMessage,
     BaseMessage,
     HumanMessage,
-    RemoveMessage,
     ToolMessage,
 )
-from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.prebuilt.tool_node import ToolCallRequest
 
 from analyst import cancel
 from analyst.data.engine import QueryError
-from analyst.graph import CANCELLED_TOOL_TEXT, build_graph, repair_tool_calls
+from analyst.graph import build_graph
 from tests.unit.test_graph import (  # noqa: F401 - the autouse fixture
     COUNT,
     CTX,
@@ -30,7 +28,6 @@ from tests.unit.test_graph import (  # noqa: F401 - the autouse fixture
     answer_turn,
     call,
     events_service,
-    no_plan,
 )
 
 
@@ -63,107 +60,8 @@ def assert_provider_shaped(messages: list[BaseMessage]) -> None:
             assert {tc["id"] for tc in m.tool_calls} <= set(following), (i, following)
 
 
-def run_updates(model: ScriptedModel, messages: list[BaseMessage]) -> tuple[dict, list[dict]]:
-    """Final state and every node update of one graph run."""
-    graph = build_graph(model=model)
-
-    async def go():
-        updates = []
-        async for mode, chunk in graph.astream(
-            {"messages": messages}, context=CTX, stream_mode=["updates", "values"]
-        ):
-            if mode == "updates":
-                updates.append(chunk)
-            else:
-                final = chunk
-        return final, updates
-
-    return asyncio.run(go())
-
-
 def hello() -> AIMessage:
     return answer_turn("Hello.", [])
-
-
-# --- compact: repair and trace
-
-
-def test_compact_repairs_dangling_tool_calls():
-    model = ScriptedModel(script=[no_plan(), hello()])
-    final, updates = run_updates(model, dangling_history())
-    compact = next(u["compact"] for u in updates if "compact" in u)
-    removals = [m for m in compact["messages"] if isinstance(m, RemoveMessage)]
-    assert [r.id for r in removals] == [REMOVE_ALL_MESSAGES]
-    assert_provider_shaped(final["messages"])
-    # The analyst's model call saw a provider-valid history.
-    assert_provider_shaped(model.seen[-1])
-    repaired = [m for m in final["messages"] if isinstance(m, ToolMessage) and m.tool_call_id == "c2"]
-    assert len(repaired) == 1
-    assert repaired[0].content == CANCELLED_TOOL_TEXT
-    assert repaired[0].status == "error"
-    # Inserted with the AI message's other results, before the new question.
-    ids = [m.tool_call_id if isinstance(m, ToolMessage) else m.id for m in final["messages"]]
-    assert ids[:5] == ["q1", "ai1", "c1", "c2", "q2"]
-
-
-def test_compact_records_interrupted_trace():
-    model = ScriptedModel(script=[no_plan(), hello()])
-    final, _ = run_updates(model, dangling_history())
-    first, second = final["trace"]
-    assert first["interrupted"] is True
-    assert second["interrupted"] is False
-    tools = {s["id"]: s["status"] for s in first["steps"] if s["kind"] == "tool"}
-    assert tools == {"c1": "ok", "c2": "error"}
-
-
-def test_compact_records_steer_with_no_saved_steps():
-    # An interrupted analyst node leaves only the question in the thread.
-    model = ScriptedModel(script=[no_plan(), hello()])
-    history = [HumanMessage("how many events?"), HumanMessage("say hello instead")]
-    final, updates = run_updates(model, history)
-    compact = next(u["compact"] for u in updates if "compact" in u)
-    assert "messages" not in compact  # nothing to repair
-    first, second = final["trace"]
-    assert first["interrupted"] is True and first["steps"] == []
-    assert second["interrupted"] is False
-
-
-def test_compact_no_op_on_consistent_history():
-    history = [
-        HumanMessage("how many events?"),
-        AIMessage("", tool_calls=[call("query_metrics", COUNT, "c1")]),
-        ToolMessage("rows: 1", tool_call_id="c1", name="query_metrics"),
-        AIMessage("There were 10 events.\n\nVerified"),
-        HumanMessage("thanks"),
-    ]
-    assert repair_tool_calls(history) == (history, False)
-    model = ScriptedModel(script=[no_plan(), hello()])
-    final, updates = run_updates(model, history)
-    compact = next(u["compact"] for u in updates if "compact" in u)
-    assert "messages" not in compact and "trace" not in compact
-    assert [t["interrupted"] for t in final["trace"]] == [False]
-
-
-def test_compact_repairs_before_compaction_one_remove_all(monkeypatch):
-    import analyst.graph as graph_mod
-
-    seen: list[list[BaseMessage]] = []
-
-    async def fake_compact(messages, chat, **kwargs):
-        seen.append(list(messages))
-        summary = HumanMessage("summary", additional_kwargs={"source": "compaction"})
-        return {"messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), summary, *messages[-2:]]}
-
-    monkeypatch.setattr(graph_mod, "compact_messages", fake_compact)
-    monkeypatch.setattr(graph_mod, "count_tokens_approximately", lambda m: 10**9)
-    monkeypatch.setattr(graph_mod, "plan_cut", lambda *a: 1)
-    model = ScriptedModel(script=[no_plan(), hello()])
-    _, updates = run_updates(model, dangling_history())
-    compact = next(u["compact"] for u in updates if "compact" in u)
-    removals = [m for m in compact["messages"] if isinstance(m, RemoveMessage)]
-    assert len(removals) == 1
-    assert_provider_shaped(seen[0])  # compaction saw the repaired list
-    assert compact["trace"][0]["interrupted"] is True
 
 
 # --- cancel registry
@@ -224,7 +122,7 @@ def test_tool_query_registers_under_thread_id(monkeypatch):
 
     monkeypatch.setattr(cancel, "register", spy)
     model = ScriptedModel(
-        script=[no_plan(), AIMessage("", tool_calls=[call("query_metrics", COUNT, "c1")]), hello()]
+        script=[AIMessage("", tool_calls=[call("query_metrics", COUNT, "c1")]), hello()]
     )
     graph = build_graph(model=model)
     graph.checkpointer = InMemorySaver()
@@ -420,7 +318,7 @@ def test_run_python_registers_sandbox_abort(monkeypatch):
 def test_repair_path_does_no_blocking_io_on_the_loop():
     from blockbuster import blockbuster_ctx
 
-    model = ScriptedModel(script=[no_plan(), hello()])
+    model = ScriptedModel(script=[hello()])
     graph = build_graph(model=model)
 
     async def go():
@@ -428,7 +326,8 @@ def test_repair_path_does_no_blocking_io_on_the_loop():
             return await graph.ainvoke({"messages": dangling_history()}, context=CTX)
 
     out = asyncio.run(go())
-    assert out["trace"][0]["interrupted"] is True
+    assert_provider_shaped(model.seen[0])
+    assert_provider_shaped(out["messages"])
 
 
 # --- a real run, cancelled mid-tool
@@ -482,7 +381,7 @@ def test_cancelled_run_stops_its_query(monkeypatch):
 
     monkeypatch.setattr(cancel, "register", spy)
     monkeypatch.setattr(DataService, "query_metrics", slow)
-    script = [no_plan(), AIMessage("", tool_calls=[call("query_metrics", COUNT, "c1")])]
+    script = [AIMessage("", tool_calls=[call("query_metrics", COUNT, "c1")])]
     _cancel_real_run(script, thread_id="t-real-q", registered=registered)
     deadline = time.monotonic() + 15
     while "elapsed" not in outcome and time.monotonic() < deadline:
@@ -515,7 +414,7 @@ def test_cancelled_run_aborts_and_closes_its_sandbox(monkeypatch):
 
     monkeypatch.setattr(rp_mod, "get_sandbox", lambda *a: SlowSandbox())
     monkeypatch.setattr("analyst.sandbox.close_sandbox", closed.append)
-    script = [no_plan(), AIMessage("", tool_calls=[call("run_python", {"code": "x = 1"}, "c1")])]
+    script = [AIMessage("", tool_calls=[call("run_python", {"code": "x = 1"}, "c1")])]
     _cancel_real_run(script, thread_id="t-real-py", registered=registered)
     assert killed.wait(5)
     assert closed == ["t-real-py"]

@@ -61,11 +61,6 @@ class Answer(BaseModel):
         return [v for v in value if isinstance(v, str) and CHART_ID_RE.fullmatch(v)]
 
 
-class Plan(BaseModel):
-    needs_plan: bool
-    steps: list[str] = Field(default_factory=list)
-
-
 def _merge_tasks(
     existing: dict[str, Any] | None, update: dict[str, Any] | None
 ) -> dict[str, Any]:
@@ -75,7 +70,6 @@ def _merge_tasks(
 
 class AnalystState(TypedDict):
     messages: Annotated[list, add_messages]
-    plan: list[str]
     draft: Answer | None
     answer: Answer | None
     verification: Verification | None
@@ -89,7 +83,12 @@ class AnalystState(TypedDict):
     #: one RunTrace dict per answered run (analyst.trace), appended by ``answer``.
     trace: NotRequired[Annotated[list[dict], operator.add]]
     #: this turn's AI messages the thread drops (the raw structured answer),
-    #: kept only so the run trace counts their tokens; reset by ``plan``.
+    #: kept only so the run trace counts their tokens; reset on a new turn.
     trace_hidden: NotRequired[list]
-    #: whether this run's ``compact`` node compacted the thread.
+    #: pre-H1 checkpoint key: kept so older threads load without losing shape.
     compacted: NotRequired[bool]
+    #: in-state files for deepagents' StateBackend (carried across turns).
+    files: NotRequired[dict[str, Any]]
+    #: deepagents SummarizationMiddleware cursor and offload session id (carried across turns).
+    _summarization_event: NotRequired[dict[str, Any] | None]
+    _summarization_session_id: NotRequired[str | None]

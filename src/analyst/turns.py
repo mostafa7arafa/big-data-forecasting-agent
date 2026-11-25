@@ -16,16 +16,17 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, TypeGuard
 
-from langchain_core.messages import BaseMessage, HumanMessage
+from langchain_core.messages import BaseMessage, HumanMessage, get_notification_metadata
 
 from analyst.background import is_background_notification
-from analyst.middleware.compaction import is_compaction_summary
 
 __all__ = [
+    "COMPACTION_SOURCE",
     "NON_START_SOURCES",
     "SOURCE_KEY",
     "TURN_START_SOURCES",
     "exempt_text",
+    "is_compaction_summary",
     "is_run_start",
     "is_turn_start",
     "message_text",
@@ -37,12 +38,27 @@ __all__ = [
     "turn_start_index",
 ]
 
+#: ``lc_source`` tag on pre-H1 compaction summary messages kept in older threads.
+COMPACTION_SOURCE = "compaction"
 #: key on ``additional_kwargs`` / ``response_metadata`` tagging message provenance.
 SOURCE_KEY = "source"
 #: human message sources that start a new turn.
 TURN_START_SOURCES: frozenset[str | None] = frozenset({None, "queue"})
 #: human message sources that belong to the current turn rather than starting one.
 NON_START_SOURCES: frozenset[str] = frozenset({"steer", "continue", "verify", "plan"})
+
+
+def is_compaction_summary(message: object) -> bool:
+    """Whether ``message`` is a pre-H1 compaction digest (a locator, not trust)."""
+    if isinstance(message, Mapping):
+        kwargs = message.get("additional_kwargs")
+        return isinstance(kwargs, Mapping) and kwargs.get("lc_source") == COMPACTION_SOURCE
+    meta = (
+        get_notification_metadata(message)
+        if hasattr(message, "additional_kwargs")
+        else None
+    )
+    return meta is not None and meta["source"] == COMPACTION_SOURCE
 
 
 def source_of(message: Any) -> str | None:

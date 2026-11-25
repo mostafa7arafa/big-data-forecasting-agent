@@ -19,9 +19,9 @@ from langchain_core.tools import tool
 
 from analyst.config import get_settings
 from analyst.context import AnalystContext
-from analyst.middleware.compaction import COMPACTION_SOURCE
 from analyst.state import Verification
 from analyst.trace import RunTrace, TraceMiddleware, build_trace
+from analyst.turns import COMPACTION_SOURCE
 from tests.unit.test_graph import (  # noqa: F401  (events_service is an autouse fixture)
     COUNT,
     CTX,
@@ -29,7 +29,6 @@ from tests.unit.test_graph import (  # noqa: F401  (events_service is an autouse
     call,
     cite_total,
     events_service,
-    no_plan,
     tool_turn,
     untraced,
 )
@@ -380,10 +379,8 @@ def test_answer_node_appends_trace_per_turn():
 
     model = ScriptedModel(
         script=[
-            no_plan(),
             tool_turn(call("query_metrics", COUNT, "c1")),
             cite_total,
-            no_plan(),
             tool_turn(call("query_metrics", COUNT, "c2")),
             cite_total,
         ]
@@ -402,20 +399,19 @@ def test_answer_node_appends_trace_per_turn():
     assert len(records) == 2
     for record in records:
         trace = RunTrace.model_validate(record)
-        # the plan call, the model call with tools, the tool, then the final
-        # (Answer) model call, which the thread drops but the trace keeps.
-        assert [s.kind for s in trace.steps] == ["model", "model", "tool", "model"]
-        assert trace.steps[0].name == "plan"
+        # the model call with tools, the tool, then the final (Answer) model
+        # call, which the thread drops but the trace keeps.
+        assert [s.kind for s in trace.steps] == ["model", "tool", "model"]
         assert trace.verification.label == "verified"
         assert trace.model == get_settings().model  # CTX names no model: the default
-    assert RunTrace.model_validate(records[1]).steps[2].id == "c2"
+    assert RunTrace.model_validate(records[1]).steps[1].id == "c2"
 
 
 def test_trace_events_stream_through_the_analyst_graph():
     from analyst.graph import build_graph
 
     model = ScriptedModel(
-        script=[no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
     )
     graph = build_graph(model=model)
 
@@ -430,7 +426,7 @@ def test_trace_events_stream_through_the_analyst_graph():
         ]
 
     events = [e for e in asyncio.run(go()) if isinstance(e, dict) and e.get("type") == "trace"]
-    assert [e["event"] for e in events].count("step_finished") == 4  # plan, model, tool, model
+    assert [e["event"] for e in events].count("step_finished") == 3  # model, tool, model
 
 
 def test_worker_records_its_own_trace():
@@ -491,7 +487,6 @@ def test_trace_keeps_both_answer_calls_on_verify_retry():
 
     model = ScriptedModel(
         script=[
-            no_plan(),
             tool_turn(call("query_metrics", COUNT, "c1")),
             untraced("a1"),
             cite_total,
@@ -500,7 +495,7 @@ def test_trace_keeps_both_answer_calls_on_verify_retry():
     out = _run(build_graph(model=model), {"messages": [HumanMessage("how many events?")]})
     assert out["retries"] == 1
     trace = RunTrace.model_validate(out["trace"][-1])
-    assert [s.kind for s in trace.steps] == ["model", "model", "tool", "model", "model"]
+    assert [s.kind for s in trace.steps] == ["model", "tool", "model", "model"]
 
 
 def test_worker_trace_uses_the_task_header_model():
@@ -520,7 +515,7 @@ def test_trace_events_with_subgraphs_stream():
     from analyst.graph import build_graph
 
     model = ScriptedModel(
-        script=[no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
     )
     graph = build_graph(model=model)
 
@@ -539,7 +534,7 @@ def test_trace_events_with_subgraphs_stream():
         (ns, e) for ns, e in asyncio.run(go()) if isinstance(e, dict) and e.get("type") == "trace"
     ]
     assert all(ns == () for ns, _ in events)
-    assert [e["event"] for _, e in events].count("step_finished") == 4  # plan, model, tool, model
+    assert [e["event"] for _, e in events].count("step_finished") == 3  # model, tool, model
 
 
 def _with_usage(step, i: int, o: int):
@@ -554,32 +549,12 @@ def _with_usage(step, i: int, o: int):
     return run
 
 
-def test_trace_includes_plan_model_call():
+def test_trace_step_without_usage_makes_totals_unknown():
     from analyst.graph import build_graph
 
     model = ScriptedModel(
         script=[
-            _with_usage(no_plan(), 100, 10),
-            _with_usage(tool_turn(call("query_metrics", COUNT, "c1")), 200, 20),
-            _with_usage(cite_total, 300, 30),
-        ]
-    )
-    out = _run(build_graph(model=model), {"messages": [HumanMessage("how many events?")]})
-    trace = RunTrace.model_validate(out["trace"][-1])
-    plan = trace.steps[0]
-    assert (plan.name, plan.tokens_in, plan.tokens_out) == ("plan", 100, 10)
-    assert trace.tokens_in == 600 and trace.tokens_out == 60
-    assert trace.context_tokens == 300  # still the last agent call
-    assert trace.started_at == plan.started_at  # TTFT/total measure from the first call
-
-
-def test_trace_plan_without_usage_makes_totals_unknown():
-    from analyst.graph import build_graph
-
-    model = ScriptedModel(
-        script=[
-            no_plan(),
-            _with_usage(tool_turn(call("query_metrics", COUNT, "c1")), 200, 20),
+            tool_turn(call("query_metrics", COUNT, "c1")),
             _with_usage(cite_total, 300, 30),
         ]
     )
@@ -587,36 +562,6 @@ def test_trace_plan_without_usage_makes_totals_unknown():
     trace = RunTrace.model_validate(out["trace"][-1])
     assert trace.steps[0].tokens_in is None
     assert trace.tokens_in is None and trace.cost_usd is None
-
-
-def test_trace_includes_compaction_model_call(monkeypatch):
-    from analyst.graph import build_graph
-
-    monkeypatch.setenv("ANALYST_COMPACTION_TRIGGER_TOKENS", "1500")
-    monkeypatch.setenv("ANALYST_COMPACTION_KEEP_MESSAGES", "1")
-    get_settings.cache_clear()
-    history = [
-        HumanMessage("how many events last time?"),
-        AIMessage("", tool_calls=[call("query_metrics", COUNT, "c0")]),
-        ToolMessage("card " + "x" * 8000, tool_call_id="c0"),
-        AIMessage("There were some events.\n\nVerified"),
-        HumanMessage("how many events now?"),
-    ]
-    digest = AIMessage("", tool_calls=[call("Digest", {"goal": "events count"}, "d0")])
-    model = ScriptedModel(
-        script=[
-            _with_usage(digest, 5_000, 50),
-            _with_usage(no_plan(), 100, 10),
-            _with_usage(tool_turn(call("query_metrics", COUNT, "c1")), 200, 20),
-            _with_usage(cite_total, 300, 30),
-        ]
-    )
-    out = _run(build_graph(model=model), {"messages": history})
-    trace = RunTrace.model_validate(out["trace"][-1])
-    assert {"type": "compaction"} in trace.events
-    assert [s.name for s in trace.steps[:2]] == ["compaction", "plan"]
-    assert trace.steps[0].tokens_in == 5_000
-    assert trace.tokens_in == 5_600 and trace.tokens_out == 110
 
 
 def test_trace_run_id_from_top_level_config():
@@ -627,7 +572,7 @@ def test_trace_run_id_from_top_level_config():
 
     run_id = uuid.uuid4()
     model = ScriptedModel(
-        script=[no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
     )
     graph = build_graph(model=model)
     out = asyncio.run(
@@ -700,3 +645,73 @@ def test_timed_model_call_prices_from_the_model_spec(monkeypatch):
 
     asyncio.run(middleware.atimed_model_call("plan", reported, model=model))
     assert next(s for e, s in seen if e == "step_finished").cost_usd == 0.5
+
+
+def test_trace_includes_summarization_model_call(monkeypatch):
+    from analyst.graph import build_graph
+
+    monkeypatch.setenv("ANALYST_COMPACTION_TRIGGER_TOKENS", "12000")
+    get_settings.cache_clear()
+
+    class PricedSummarizingModel(ScriptedModel):
+        summary_calls: int = 0
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            if (
+                len(messages) == 1
+                and isinstance(messages[0], HumanMessage)
+                and "Context Extraction Assistant" in str(messages[0].content)
+            ):
+                self.summary_calls += 1
+                return ChatResult(
+                    generations=[
+                        ChatGeneration(
+                            message=AIMessage(
+                                "Summary: earlier describes ran.",
+                                usage_metadata=_usage(500, 80),
+                            )
+                        )
+                    ]
+                )
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    heavy_pad = "early_turn_context " * 2500  # ~47.5k chars (~12k tokens)
+    script = [
+        *(
+            _with_usage(
+                tool_turn(call("describe", {"target": "metrics"}, f"d{i}"), text=f"Step {i}."),
+                200,
+                20,
+            )
+            for i in range(10)
+        ),
+        _with_usage(tool_turn(call("query_metrics", COUNT, "c1"), text="Fetch total."), 200, 20),
+        _with_usage(cite_total, 250, 30),
+    ]
+    model = PricedSummarizingModel(script=script)
+    graph = build_graph(model=model)
+    ctx = AnalystContext(dataset="events", model=LUNA, background=False)
+    out = asyncio.run(
+        graph.ainvoke(
+            {"messages": [HumanMessage(f"how many events? {heavy_pad}")]},
+            context=ctx,
+        )
+    )
+
+    assert model.summary_calls == 1
+    assert out["compacted"] is True
+    trace = RunTrace.model_validate(out["trace"][-1])
+    assert {"type": "compaction"} in trace.events
+
+    summary_steps = [s for s in trace.steps if s.kind == "model" and s.name == "summarization"]
+    assert len(summary_steps) == 1
+    assert (summary_steps[0].tokens_in, summary_steps[0].tokens_out) == (500, 80)
+    assert summary_steps[0].cost_usd == pytest.approx((500 * 0.10 + 80 * 0.50) / 1e6)
+
+    # 11 tool-turn calls (200/20 each) + 1 final answer call (250/30) + 1 summary call (500/80)
+    assert trace.tokens_in == 11 * 200 + 250 + 500
+    assert trace.tokens_out == 11 * 20 + 30 + 80
+    assert trace.cost_usd == pytest.approx(
+        sum(s.cost_usd for s in trace.steps if s.kind == "model")
+    )
+    assert trace.context_tokens == 250  # final agent model call, not the summary step

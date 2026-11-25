@@ -229,7 +229,7 @@ async def atimed_model_call(
 ) -> tuple[Any, AIMessage | None]:
     """Run a model call outside the agent loop as a traced step.
 
-    For graph nodes that call a model directly (plan, compaction): the same
+    For graph nodes that call a model directly outside the agent loop: the same
     live events, first-token probe and stamp the middleware gives agent model
     calls. ``raw_of(result)`` picks the call's raw AI message; the stamped
     copy is returned for the node to hand to the run trace (``None`` when the
@@ -478,14 +478,13 @@ def _run_model(context: Any, state: Any) -> str | None:
 
 
 def _trace_inputs(context: Any, state: Any = None) -> tuple[str, int]:
-    """Model spec and compaction trigger; reads settings and warms the catalogue."""
+    """Model spec and summarisation trigger; reads settings and warms the catalogue."""
+    from analyst.agent import summarization_trigger
     from analyst.config import get_settings
-    from analyst.providers.catalog import model_info
 
     settings = get_settings()
     spec = _run_model(context, state) or settings.model
-    model_info(spec, settings=settings)
-    return spec, settings.compaction_trigger_tokens
+    return spec, summarization_trigger(spec, settings=settings)
 
 
 class RunTraceRecorder(TraceMiddleware):

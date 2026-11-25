@@ -1,4 +1,4 @@
-"""System and planning prompts for the analyst graph.
+"""System prompt for the analyst graph.
 
 The prompt is dataset-agnostic: the dataset name, cutoff and knowledge topic
 names come in as arguments, and everything else the agent needs about the data
@@ -71,14 +71,6 @@ started, keep answering, and cite the handles the task reports back when it \
 finishes. Monthly single-series forecasts and cached forecasts run inline."""
 
 INLINE_POLICY = "Run all work inline in this turn; there are no background tasks."
-
-PLAN_PROMPT = """\
-You decide whether a data question needs a plan before the analyst starts.
-Set needs_plan to true only when answering takes three or more distinct data \
-steps (for example several insights, a comparison across breakdowns, or a \
-forecast plus its context). Otherwise set needs_plan to false and leave steps \
-empty. Steps are short imperative phrases, at most six, with no numbers you \
-have not been given."""
 
 
 def build_system_prompt(

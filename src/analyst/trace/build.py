@@ -19,10 +19,10 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
-from analyst.middleware.compaction import is_compaction_summary
 from analyst.providers.catalog import ModelInfo, model_info
 from analyst.state import Verification
 from analyst.trace.model import RunTrace, StepTrace
+from analyst.turns import is_compaction_summary
 
 __all__ = ["STAMP_KEY", "build_trace", "model_step", "tool_step"]
 
@@ -179,18 +179,21 @@ def build_trace(
 
     Steps are ordered by their stamped start when every step has one, else
     kept in message order. ``events`` gets ``{"type": "compaction"}`` when the
-    turn starts from a compaction summary and ``{"type":
-    "background_started", "task_id"}`` per ``start_async_task`` result.
+    turn starts from a compaction summary or contains a ``summarization`` model
+    step, and ``{"type": "background_started", "task_id"}`` per
+    ``start_async_task`` result.
     """
     info = model_info(model)
     steps: list[StepTrace] = []
     firsts: list[datetime] = []
     extra: list[dict] = []
-    if turn and is_compaction_summary(turn[0]):
-        extra.append({"type": "compaction"})
+    has_compaction = bool(turn and is_compaction_summary(turn[0]))
     for i, message in enumerate(turn):
         if isinstance(message, AIMessage):
-            steps.append(model_step(message, info, fallback_id=f"model-{i}"))
+            step = model_step(message, info, fallback_id=f"model-{i}")
+            steps.append(step)
+            if step.name == "summarization":
+                has_compaction = True
             if (first := _first_token(message)) is not None:
                 firsts.append(first)
         elif isinstance(message, ToolMessage):
@@ -199,6 +202,8 @@ def build_trace(
                 task_id = _task_id(message)
                 if task_id is not None:
                     extra.append({"type": "background_started", "task_id": task_id})
+    if has_compaction and not any(e.get("type") == "compaction" for e in events):
+        extra.insert(0, {"type": "compaction"})
     if steps and all(s.started_at is not None for s in steps):
         steps.sort(key=lambda s: s.started_at)
 

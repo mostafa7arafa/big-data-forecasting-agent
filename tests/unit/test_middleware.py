@@ -1,15 +1,13 @@
-"""Unit tests for the agent middleware (clearing, metering, cost, limits)."""
+"""Unit tests for the agent middleware (tracing, metering, cost)."""
 
 import asyncio
 from types import SimpleNamespace
 
-import pytest
 from langchain.agents.middleware import ModelRequest, ModelResponse
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from analyst.context import AnalystContext
 from analyst.middleware import (
-    ClearOldToolResults,
     ContextMeter,
     ContextSize,
     OpenRouterCost,
@@ -24,88 +22,6 @@ def _request(messages, runtime=None):
         messages=list(messages),
         runtime=runtime if runtime is not None else SimpleNamespace(context=None),
     )
-
-
-def _tool_message(index, handle=None):
-    artifact = None
-    if handle is not None:
-        artifact = {"handle_id": handle, "produced_by": "run_sql", "governed": False}
-    return ToolMessage(
-        content=f"result {index} " + "x" * 10,
-        tool_call_id=f"call-{index}",
-        artifact=artifact,
-    )
-
-
-def _run_sync(middleware, request):
-    seen = {}
-
-    def handler(req):
-        seen["request"] = req
-        return ModelResponse(result=[AIMessage(content="done")])
-
-    result = middleware.wrap_model_call(request, handler)
-    return result, seen["request"]
-
-
-def test_clearing_keeps_last_n_and_stubs_with_handle():
-    messages = [HumanMessage(content="question")]
-    # an artifact-less tool message first, to exercise the fallback stub
-    messages.append(ToolMessage(content="plain output", tool_call_id="call-bare"))
-    messages.extend(_tool_message(i, handle=f"r{i:03d}") for i in range(7))
-
-    pipeline = ClearOldToolResults(keep_last=6)
-    original_contents = [m.content for m in messages]
-
-    _result, sent = _run_sync(pipeline, _request(messages))
-
-    # State (the caller's list) is untouched.
-    assert [m.content for m in messages] == original_contents
-    assert len(sent.messages) == len(messages)
-
-    sent_tools = [m for m in sent.messages if isinstance(m, ToolMessage)]
-    assert len(sent_tools) == 8
-
-    stubbed, kept = sent_tools[:2], sent_tools[2:]
-    assert stubbed[0].content == "[cleared] tool output"
-    assert stubbed[1].content == (
-        "[cleared] r000 (run_sql); call describe('r000') to see it again"
-    )
-    assert all(m.content.startswith("result ") for m in kept)
-    # Stubbing preserves the call id and the artifact.
-    assert stubbed[1].tool_call_id == "call-0"
-    assert stubbed[1].artifact["handle_id"] == "r000"
-
-
-def test_clearing_keeps_everything_when_short():
-    messages = [_tool_message(i, handle=f"r{i}") for i in range(3)]
-    _result, sent = _run_sync(ClearOldToolResults(keep_last=6), _request(messages))
-    assert [m.content for m in sent.messages] == [m.content for m in messages]
-
-
-def test_clearing_async_matches_sync():
-    messages = [_tool_message(i, handle=f"r{i}") for i in range(8)]
-    pipeline = ClearOldToolResults(keep_last=3)
-
-    async def handler(req):
-        return ModelResponse(result=[AIMessage(content="done")])
-
-    async def run_async():
-        seen = {}
-
-        async def capture(req):
-            seen["request"] = req
-            return await handler(req)
-
-        await pipeline.awrap_model_call(_request(messages), capture)
-        return seen["request"]
-
-    sent = asyncio.run(run_async())
-    assert len(sent.messages) == 8
-    assert [m.content for m in sent.messages if isinstance(m, ToolMessage)][:2] == [
-        "[cleared] r0 (run_sql); call describe('r0') to see it again",
-        "[cleared] r1 (run_sql); call describe('r1') to see it again",
-    ]
 
 
 def test_measure_counts_tool_bytes():
@@ -231,23 +147,14 @@ def test_middleware_order():
     names = [type(m).__name__ for m in analyst_middleware(settings)]
     assert names == [
         "TraceMiddleware",
-        "ClearOldToolResults",
         "ContextMeter",
         "OpenRouterCost",
-        "ToolCallLimitMiddleware",
-        "ModelCallLimitMiddleware",
     ]
 
 
 def test_middleware_records_trace_when_asked():
     names = [type(m).__name__ for m in analyst_middleware(None, record_trace=True)]
     assert names[0] == "RunTraceRecorder"
-
-
-@pytest.mark.parametrize("index,limit", [(4, 40), (5, 25)])
-def test_middleware_limits(index, limit):
-    middleware = analyst_middleware(SimpleNamespace())[index]
-    assert middleware.run_limit == limit
 
 
 def test_middleware_composes_with_create_agent():

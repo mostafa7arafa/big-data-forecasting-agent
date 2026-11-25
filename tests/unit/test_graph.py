@@ -1,4 +1,4 @@
-"""The analyst graph (plan -> analyst -> verify -> answer) on the synthetic dataset.
+"""The analyst graph (analyst -> verify -> answer) on the synthetic dataset.
 
 A scripted chat model stands in for the LLM: each call pops the next step of
 its script, which is either a fixed AIMessage or a function of the messages it
@@ -28,6 +28,7 @@ from analyst.graph import build_graph
 from analyst.memory.knowledge import TOPICS
 from analyst.prompts import build_system_prompt
 from analyst.state import Answer, Claim
+from analyst.turns import message_text
 
 REPO = Path(__file__).resolve().parents[2]
 CTX = AnalystContext(dataset="events", background=False)
@@ -59,10 +60,6 @@ class ScriptedModel(BaseChatModel):
 
 def call(name: str, args: dict, call_id: str) -> dict:
     return {"name": name, "args": args, "id": call_id, "type": "tool_call"}
-
-
-def no_plan() -> AIMessage:
-    return AIMessage("", tool_calls=[call("Plan", {"needs_plan": False}, "p0")])
 
 
 def tool_turn(*calls: dict, text: str = "Pulling the totals.") -> AIMessage:
@@ -150,7 +147,7 @@ def run(model: ScriptedModel, messages, context=CTX) -> dict:
 
 def test_happy_path_verified():
     model = ScriptedModel(
-        script=[no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
     )
     out = run(model, [HumanMessage("how many events?")])
     assert out["answer"].verification.label == "verified", out["answer"].verification
@@ -163,7 +160,7 @@ def test_happy_path_verified():
 
 def test_context_from_settings_when_missing():
     model = ScriptedModel(
-        script=[no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
     )
     out = run(model, [HumanMessage("how many events?")], context=None)
     assert out["answer"].verification.label == "verified"
@@ -172,7 +169,6 @@ def test_context_from_settings_when_missing():
 def test_verify_retry_then_not_verified():
     model = ScriptedModel(
         script=[
-            no_plan(),
             tool_turn(call("query_metrics", COUNT, "c1")),
             untraced("a1"),
             untraced("a2"),
@@ -196,7 +192,6 @@ def test_verify_retry_then_not_verified():
 def test_retry_recovers_to_verified():
     model = ScriptedModel(
         script=[
-            no_plan(),
             tool_turn(call("query_metrics", COUNT, "c1")),
             untraced("a1"),
             cite_total,
@@ -210,7 +205,6 @@ def test_retry_recovers_to_verified():
 def test_malformed_structured_output_not_verified():
     model = ScriptedModel(
         script=[
-            no_plan(),
             tool_turn(call("query_metrics", COUNT, "c1")),
             AIMessage("Lots of events happened."),
         ]
@@ -226,7 +220,6 @@ def test_malformed_structured_output_not_verified():
 def test_parallel_tool_calls_all_execute():
     model = ScriptedModel(
         script=[
-            no_plan(),
             tool_turn(
                 call("query_metrics", {"metrics": ["event_count"]}, "c1"),
                 call("query_metrics", {"metrics": ["total_amount"]}, "c2"),
@@ -250,7 +243,6 @@ def test_parallel_tool_calls_all_execute():
 def test_tool_argument_validation_error_reaches_model():
     model = ScriptedModel(
         script=[
-            no_plan(),
             tool_turn(call("query_metrics", {"metrics": []}, "bad")),
             tool_turn(call("query_metrics", COUNT, "c1")),
             cite_total,
@@ -267,15 +259,9 @@ def test_tool_argument_validation_error_reaches_model():
     assert out["answer"].verification.label == "verified"
 
 
-def test_plan_emits_steps_on_custom_stream():
-    plan = AIMessage(
-        "",
-        tool_calls=[
-            call("Plan", {"needs_plan": True, "steps": ["total", "by month"]}, "p0")
-        ],
-    )
+def test_tool_progress_emits_on_custom_stream():
     model = ScriptedModel(
-        script=[plan, tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
     )
     graph = build_graph(model=model)
 
@@ -295,35 +281,20 @@ def test_plan_emits_steps_on_custom_stream():
         return custom, last
 
     custom, out = asyncio.run(go())
-    assert {"type": "plan", "steps": ["total", "by month"]} in custom
     assert any(e.get("type") == "progress" for e in custom)  # tool events reach Studio
-    assert out["plan"] == ["total", "by month"]
     assert out["answer"].verification.label == "verified"
-
-
-def test_plan_skipped_for_background_notification():
-    note = HumanMessage(
-        "Task t1 finished.\nhandles: r_0000000000",
-        additional_kwargs={"source": "async_subagent"},
-    )
-    model = ScriptedModel(
-        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
-    )
-    out = run(model, [note])
-    assert out["plan"] == []
-    assert out["answer"].verification.label == "verified"
-    assert not model.script
 
 
 def test_analyst_prompt_uses_run_context():
     model = ScriptedModel(
-        script=[no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
     )
     ctx = AnalystContext(dataset="events", cutoff=date(2024, 2, 15), background=False)
     run(model, [HumanMessage("how many events?")], context=ctx)
-    system = model.seen[1][0]
+    system = model.seen[0][0]
     assert system.type == "system"
-    assert "events" in system.content and "2024-02-15" in system.content
+    text = message_text(system)
+    assert "events" in text and "2024-02-15" in text
 
 
 def test_prompt_has_status_rule_and_no_dataset_literal():
@@ -406,7 +377,6 @@ def test_background_note_numbers_are_not_exempt(key):
     untraced_answer = answer_turn("The worker found 4242 events.", [])
     model = ScriptedModel(script=[untraced_answer, untraced_answer.model_copy()])
     out = run(model, [HumanMessage("how many events?"), note])
-    assert out["plan"] == []
     verification = out["answer"].verification
     assert verification.label == "not_verified"
     assert verification.reason == "no evidence cited"
@@ -428,7 +398,7 @@ def test_no_blocking_calls_on_event_loop(monkeypatch):
 
     monkeypatch.setattr(DataService, "query_metrics", spy)
     model = ScriptedModel(
-        script=[no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
     )
     graph = build_graph(model=model)
 
@@ -444,50 +414,18 @@ def test_no_blocking_calls_on_event_loop(monkeypatch):
     assert tool_threads and not tool_threads & loop_threads  # tools ran off-loop
 
 
-def test_plan_malformed_result_is_empty_plan():
-    from langchain_core.runnables import RunnableLambda
-
-    class BadPlanner(ScriptedModel):
-        def with_structured_output(self, schema, **kwargs):
-            return RunnableLambda(lambda _: {"needs_plan": "maybe", "steps": 3})
-
-    model = BadPlanner(
-        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
-    )
-    out = run(model, [HumanMessage("how many events?")])
-    assert out["plan"] == []
-    assert out["answer"].verification.label == "verified"
-
-
 def test_background_policy_on_with_async_tools():
     from analyst.graph import ASYNC_TASK_TOOLS
 
     assert "start_async_task" in ASYNC_TASK_TOOLS
     model = ScriptedModel(
-        script=[no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
     )
     ctx = AnalystContext(dataset="events", background=True)
     run(model, [HumanMessage("how many events?")], context=ctx)
-    system = model.seen[1][0].content
+    system = message_text(model.seen[0][0])
     assert "## Background work" in system
     assert 'start_async_task(description, subagent_type="worker")' in system
-
-
-def test_plan_skipped_for_real_notification_shape():
-    from langchain_core.messages.notification import add_notification_metadata
-
-    note = add_notification_metadata(
-        HumanMessage(content=[{"type": "text", "text": "Task t1 finished."}]),
-        source="async_subagent",
-        data={"task_id": "t1", "agent_name": "worker", "status": "success"},
-    )
-    model = ScriptedModel(
-        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
-    )
-    out = run(model, [HumanMessage("how many events?"), note])
-    assert out["plan"] == []
-    assert out["answer"].verification.label == "verified"
-    assert not model.script
 
 
 def test_async_tasks_survive_the_analyst_node():
@@ -502,7 +440,7 @@ def test_async_tasks_survive_the_analyst_node():
         "last_updated_at": "2026-01-01T00:00:00Z",
     }
     model = ScriptedModel(
-        script=[no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
     )
     graph = build_graph(model=model)
     out = asyncio.run(
@@ -608,7 +546,6 @@ def test_answer_json_schema_arrays_have_items():
 def test_provider_null_list_fields_do_not_raise():
     model = provider_model(
         [
-            no_plan(),
             tool_turn(call("query_metrics", COUNT, "c1")),
             cite_total_json_with_nulls,
         ]
@@ -620,17 +557,19 @@ def test_provider_null_list_fields_do_not_raise():
 
 
 def test_unrepairable_structured_output_is_not_verified():
+    bad = {"narrative": {"oops": 1}, "claims": "nope"}
     model = provider_model(
         [
-            no_plan(),
             tool_turn(call("query_metrics", COUNT, "c1")),
-            json_turn({"narrative": {"oops": 1}, "claims": "nope"}),
+            json_turn(bad),
         ]
     )
     out = run(model, [HumanMessage("how many events?")])
     verification = out["answer"].verification
     assert verification.label == "not_verified"
     assert verification.reason == "no structured answer"
+    assert "Model call failed" not in out["answer"].narrative
+    assert not any("Model call failed" in message_text(m) for m in out["messages"])
     # the work done before the bad answer stays in the thread
     assert any(
         isinstance(m, ToolMessage) and m.tool_call_id == "c1" for m in out["messages"]
@@ -650,7 +589,6 @@ def test_raw_structured_response_not_persisted(strategy):
     if strategy == "tool":
         model = ScriptedModel(
             script=[
-                no_plan(),
                 tool_turn(call("query_metrics", COUNT, "c1")),
                 cite_total,
             ]
@@ -658,7 +596,6 @@ def test_raw_structured_response_not_persisted(strategy):
     else:
         model = provider_model(
             [
-                no_plan(),
                 tool_turn(call("query_metrics", COUNT, "c1")),
                 cite_total_json_with_nulls,
             ]
@@ -707,7 +644,6 @@ def test_task_cap_sees_thread_tasks(monkeypatch):
     )
     model = ScriptedModel(
         script=[
-            no_plan(),
             tool_turn(start),
             tool_turn(call("query_metrics", COUNT, "c1")),
             cite_total,
@@ -754,7 +690,7 @@ def test_wake_up_run_narrowed_to_task_cutoff():
             context=AnalystContext(dataset="events", background=False),
         )
     )
-    assert "2024-01-31" in model.seen[0][0].content  # the system prompt
+    assert "2024-01-31" in message_text(model.seen[0][0])  # the system prompt
     handle = handles_in(out["messages"])[0]
     assert registry.get_service("events", cutoff).store.exists(handle)
     assert not registry.get_service("events", None).store.exists(handle)
@@ -764,7 +700,7 @@ def test_wake_up_run_narrowed_to_task_cutoff():
 
 def test_wake_context_cleared_on_user_turn():
     model = ScriptedModel(
-        script=[no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
     )
     graph = build_graph(model=model)
     out = asyncio.run(
@@ -777,7 +713,7 @@ def test_wake_context_cleared_on_user_turn():
         )
     )
     assert out["wake_context"] is None
-    assert "2024-01-31" not in model.seen[1][0].content
+    assert "2024-01-31" not in message_text(model.seen[0][0])
 
 
 def test_start_async_task_through_the_graph(monkeypatch):
@@ -812,7 +748,6 @@ def test_start_async_task_through_the_graph(monkeypatch):
     )
     model = ScriptedModel(
         script=[
-            no_plan(),
             tool_turn(start),
             tool_turn(call("query_metrics", COUNT, "c1")),
             cite_total,
@@ -859,7 +794,7 @@ def test_answer_beside_data_call_keeps_the_data_call():
             call("Answer", {"narrative": "There were 5 events.", "claims": []}, "a1"),
         ],
     )
-    model = ScriptedModel(script=[no_plan(), both, cite_total])
+    model = ScriptedModel(script=[both, cite_total])
     out = run(model, [HumanMessage("how many events?")])
     messages = out["messages"]
     _paired(messages)
@@ -926,7 +861,7 @@ def test_narrative_does_not_trace_to_an_earlier_turn():
         return answer_turn(text, [claim])
 
     model = ScriptedModel(
-        script=[no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), stale, stale]
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), stale, stale]
     )
     out = run(model, history)
     verification = out["answer"].verification
@@ -983,7 +918,7 @@ def test_drop_structured_response_strips_provider_copies_of_the_answer_call():
 
 def test_zero_claim_answer_is_not_retried():
     ack = answer_turn("I started a background task; I'll report back when it finishes.", [])
-    model = ScriptedModel(script=[no_plan(), ack])
+    model = ScriptedModel(script=[ack])
     out = run(model, [HumanMessage("forecast daily events")])
     assert out["retries"] == 0
     verification = out["answer"].verification
@@ -995,126 +930,17 @@ def test_zero_claim_answer_is_not_retried():
     )
 
 
-# --- compaction at the graph level ------------------------------------------
-
-
-def _saved(store, value: float, produced_by: str = "query_metrics", governed: bool = True) -> str:
-    return store.save(
-        pa.table({"v": pa.array([value])}),
-        produced_by=produced_by,
-        source="seeded",
-        governed=governed,
-        elapsed_s=0.0,
-    ).handle_id
-
-
-def _digest_turn(goal: str) -> AIMessage:
-    return AIMessage("", tool_calls=[call("Digest", {"goal": goal}, "d0")])
-
-
-@pytest.mark.parametrize(
-    ("produced_by", "governed", "label"),
-    [("query_metrics", True, "verified"), ("run_python", False, "verified_off_model")],
-)
-def test_compaction_graph_keeps_turn_handles_and_prior_handle(
-    monkeypatch, produced_by, governed, label
-):
-    from analyst.middleware.compaction import is_compaction_summary
-
-    monkeypatch.setenv("ANALYST_COMPACTION_TRIGGER_TOKENS", "1500")
-    monkeypatch.setenv("ANALYST_COMPACTION_KEEP_MESSAGES", "1")
-    get_settings.cache_clear()
-    store = registry.get_service("events", None).store
-    handle_a = _saved(store, 123_456.0, produced_by, governed)
-    history = [
-        HumanMessage("how many events last time?"),
-        AIMessage("", tool_calls=[call(produced_by, COUNT, "c0")]),
-        ToolMessage(
-            "card " + "x" * 8000,
-            tool_call_id="c0",
-            artifact={"handle_id": handle_a, "produced_by": produced_by, "governed": governed},
-        ),
-        AIMessage("There were 123,456 events.\n\nVerified"),
-        HumanMessage("how many events now?"),
-    ]
-
-    def cite_both(messages: list[BaseMessage]) -> AIMessage:
-        hid_b = handles_in(messages)[-1]
-        n = int(total(hid_b))
-        text = f"There were {n:,} events, against 123,456 before."
-        claims = [
-            {"text": f"{n:,} events", "type": "descriptive", "values": [n], "handles": [hid_b]},
-            {"text": "123,456 before", "type": "descriptive", "values": [123456], "handles": [handle_a]},
-        ]
-        return answer_turn(text, claims)
-
-    model = ScriptedModel(
-        script=[
-            _digest_turn("events count"),
-            no_plan(),
-            tool_turn(call("query_metrics", COUNT, "c1")),
-            cite_both,
-        ]
-    )
-    out = run(model, history)
-    messages = out["messages"]
-    assert is_compaction_summary(messages[0])
-    assert handle_a in messages[0].content
-    assert messages[1].content == "how many events now?"
-    assert out["answer"].verification.label == label, out["answer"].verification
-
-    # second turn: the thread is already small, so no new digest is made
-    model2 = ScriptedModel(
-        script=[no_plan(), tool_turn(call("query_metrics", COUNT, "c2")), cite_total]
-    )
-    out2 = run(model2, [*messages, HumanMessage("and again?")])
-    assert is_compaction_summary(out2["messages"][0])
-    assert sum(is_compaction_summary(m) for m in out2["messages"]) == 1
-    assert not any(
-        "Summarise the earlier part" in str(m.content)
-        for call_seen in model2.seen
-        for m in call_seen
-    )
-    assert out2["answer"].verification.label == "verified"
-
-
 def test_question_skips_compaction_summary():
     from langchain_core.messages.notification import add_notification_metadata
 
     from analyst.graph import _question
-    from analyst.middleware.compaction import COMPACTION_SOURCE
+    from analyst.turns import COMPACTION_SOURCE
 
     summary = add_notification_metadata(
         HumanMessage("Goal: 5 things"), source=COMPACTION_SOURCE
     )
     real = HumanMessage("real question")
     assert _question([real, summary]) is real
-
-
-def test_compaction_default_model_comes_from_get_model(monkeypatch):
-    import analyst.graph as graph_mod
-    from analyst.middleware.compaction import is_compaction_summary
-
-    monkeypatch.setenv("ANALYST_COMPACTION_TRIGGER_TOKENS", "200")
-    monkeypatch.setenv("ANALYST_COMPACTION_KEEP_MESSAGES", "1")
-    get_settings.cache_clear()
-    specs = []
-    model = ScriptedModel(
-        script=[_digest_turn("g"), no_plan(), AIMessage("Nothing to compute.")]
-    )
-    monkeypatch.setattr(
-        graph_mod, "get_model", lambda spec=None: (specs.append(spec), model)[1]
-    )
-    history = [
-        HumanMessage("first " + "x" * 2000),
-        AIMessage("ok"),
-        HumanMessage("thanks"),
-    ]
-    out = asyncio.run(
-        build_graph().ainvoke({"messages": history}, context=CTX)
-    )
-    assert is_compaction_summary(out["messages"][0])
-    assert specs  # resolved through get_model, not an injected model
 
 
 def test_custom_stream_reaches_protocol_v2_clients():
@@ -1127,24 +953,30 @@ def test_custom_stream_reaches_protocol_v2_clients():
 
 def test_agent_factory_seam_is_used():
     """``build_graph(agent_factory=...)`` builds the inner agent through the factory."""
-    from analyst.graph import build_langchain_agent
+    from langchain.agents.middleware import AgentMiddleware
 
+    from analyst.agent import build_analyst_agent
+
+    class Marker(AgentMiddleware):
+        pass
+
+    marker = Marker()
     calls: list[tuple] = []
 
-    def factory(model, ctx, middleware):
-        calls.append((model, ctx, list(middleware)))
-        return build_langchain_agent(model, ctx, middleware)
+    def factory(model, ctx, extra_middleware):
+        calls.append((model, ctx, list(extra_middleware)))
+        return build_analyst_agent(model, ctx, extra_middleware)
 
     model = ScriptedModel(
-        script=[no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
     )
-    graph = build_graph(model=model, agent_factory=factory)
+    graph = build_graph(model=model, extra_middleware=[marker], agent_factory=factory)
     out = asyncio.run(
         graph.ainvoke({"messages": [HumanMessage("how many events?")]}, context=CTX)
     )
     assert len(calls) == 1
-    built_model, ctx, middleware = calls[0]
+    built_model, ctx, extra_middleware = calls[0]
     assert built_model is model
     assert ctx == CTX
-    assert middleware  # the analyst stack is handed to the factory
+    assert extra_middleware == [marker]
     assert out["answer"].verification.label == "verified", out["answer"].verification
