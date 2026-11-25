@@ -2,13 +2,15 @@
 
 Two anchors govern a thread:
 - **Question start** (:func:`question_start_index`, aliased as
-  :func:`turn_start_index`): the latest real user question (plain or queued;
-  never a compaction summary or worker notification). ``turn_messages`` and
-  ``exempt_text`` anchor here so handles fetched before a background wake-up
-  stay citable and the original question's numbers stay exempt.
-- **Run start** (:func:`run_start_index`, :func:`run_starts`): a question start
-  or a background worker notification. Trace boundaries and interrupted-turn
-  detection anchor here so a woken run is recorded as its own run.
+  :func:`turn_start_index`): the latest real user question (plain or queued, or
+  a ``continue`` that does not follow a partial answer; never a compaction
+  summary or worker notification). ``turn_messages`` and ``exempt_text`` anchor
+  here so handles fetched before a background wake-up, steer, or post-partial
+  Continue stay citable and the original question's numbers stay exempt.
+- **Run start** (:func:`run_start_index`, :func:`run_starts`): a question start,
+  a ``continue`` message, or a background worker notification. Trace boundaries
+  and interrupted-turn detection anchor here so each woken or continued run is
+  recorded as its own run.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ from typing import Any, TypeGuard
 
 from deepagents.middleware.rubric import RUBRIC_GRADER_MESSAGE_SOURCE
 from langchain_core.messages import (
+    AIMessage,
     BaseMessage,
     HumanMessage,
     ToolMessage,
@@ -27,7 +30,9 @@ from langchain_core.messages import (
 from analyst.background import is_background_notification
 
 __all__ = [
+    "ANSWER_KEY",
     "COMPACTION_SOURCE",
+    "CONTINUE_SOURCE",
     "NON_START_SOURCES",
     "SOURCE_KEY",
     "TURN_START_SOURCES",
@@ -45,13 +50,17 @@ __all__ = [
     "turn_start_index",
 ]
 
+#: ``additional_kwargs`` key carrying the turn's structured ``Answer`` record.
+ANSWER_KEY = "analyst_answer"
 #: ``lc_source`` tag on pre-H1 compaction summary messages kept in older threads.
 COMPACTION_SOURCE = "compaction"
+#: ``source`` tag on Continue messages sent after a partial answer.
+CONTINUE_SOURCE = "continue"
 #: key on ``additional_kwargs`` / ``response_metadata`` tagging message provenance.
 SOURCE_KEY = "source"
-#: human message sources that start a new turn.
+#: human message sources that always start a new turn.
 TURN_START_SOURCES: frozenset[str | None] = frozenset({None, "queue"})
-#: human message sources that belong to the current turn rather than starting one.
+#: human message sources that belong to the current turn (``continue`` only after a partial answer).
 NON_START_SOURCES: frozenset[str] = frozenset({"steer", "continue", "verify", "plan"})
 
 
@@ -114,8 +123,20 @@ def is_rubric_feedback(message: object) -> bool:
     return meta is not None and meta["source"] == RUBRIC_GRADER_MESSAGE_SOURCE
 
 
-def is_turn_start(message: BaseMessage) -> TypeGuard[HumanMessage]:
-    """Whether ``message`` starts a user turn (plain or queued; not a worker note)."""
+def _answer_record(message: Any) -> Mapping[str, Any] | None:
+    """The structured ``analyst_answer`` dict riding on an answer AI message, or None."""
+    if isinstance(message, Mapping):
+        kwargs = message.get("additional_kwargs")
+        record = kwargs.get(ANSWER_KEY) if isinstance(kwargs, Mapping) else None
+        return record if isinstance(record, Mapping) else None
+    if not isinstance(message, AIMessage):
+        return None
+    kwargs = getattr(message, "additional_kwargs", None)
+    record = kwargs.get(ANSWER_KEY) if isinstance(kwargs, Mapping) else None
+    return record if isinstance(record, Mapping) else None
+
+
+def _is_plain_or_queued_start(message: BaseMessage) -> bool:
     return (
         isinstance(message, HumanMessage)
         and not is_compaction_summary(message)
@@ -125,21 +146,67 @@ def is_turn_start(message: BaseMessage) -> TypeGuard[HumanMessage]:
     )
 
 
+def _previous_answer_is_partial(messages: Sequence[BaseMessage], index: int) -> bool:
+    """Whether the last answer message before ``index`` in the current turn was partial."""
+    for j in range(index - 1, -1, -1):
+        msg = messages[j]
+        record = _answer_record(msg)
+        if record is not None:
+            return bool(record.get("partial"))
+        if _is_plain_or_queued_start(msg):
+            return False
+    return False
+
+
+def is_turn_start(
+    message: BaseMessage, *, previous_partial: bool = False
+) -> TypeGuard[HumanMessage]:
+    """Whether ``message`` starts a user turn.
+
+    Plain and queued human messages always start a turn (excluding compaction
+    summaries, legacy rubric feedback and worker notifications). A ``continue``
+    message starts a turn unless the previous answer was partial
+    (``previous_partial=True``).
+    """
+    if (
+        not isinstance(message, HumanMessage)
+        or is_compaction_summary(message)
+        or is_rubric_feedback(message)
+        or is_background_notification(message)
+    ):
+        return False
+    source = source_of(message)
+    if source in TURN_START_SOURCES:
+        return True
+    return source == CONTINUE_SOURCE and not previous_partial
+
+
 def is_run_start(message: BaseMessage) -> TypeGuard[HumanMessage]:
-    """Whether ``message`` starts a run: a user/queued question or worker notification."""
+    """Whether ``message`` starts a run: a user/queued question, Continue, or worker note."""
     if (
         not isinstance(message, HumanMessage)
         or is_compaction_summary(message)
         or is_rubric_feedback(message)
     ):
         return False
-    return is_background_notification(message) or source_of(message) in TURN_START_SOURCES
+    source = source_of(message)
+    return (
+        is_background_notification(message)
+        or source in TURN_START_SOURCES
+        or source == CONTINUE_SOURCE
+    )
 
 
 def question_start_index(messages: Sequence[BaseMessage]) -> int | None:
     """Index of the latest real user question (not a worker note), or None."""
     for i in range(len(messages) - 1, -1, -1):
-        if is_turn_start(messages[i]):
+        msg = messages[i]
+        prev_partial = (
+            _previous_answer_is_partial(messages, i)
+            if isinstance(msg, HumanMessage) and source_of(msg) == CONTINUE_SOURCE
+            else False
+        )
+        if is_turn_start(msg, previous_partial=prev_partial):
             return i
     return None
 

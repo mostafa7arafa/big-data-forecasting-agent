@@ -12,6 +12,8 @@ from analyst.turns import (
     SOURCE_KEY,
     TURN_START_SOURCES,
     exempt_text,
+    is_run_start,
+    is_turn_start,
     question_start_index,
     run_start_index,
     source_of,
@@ -64,22 +66,80 @@ def test_steer_is_not_a_turn_start():
     assert scoped == messages[1:]
 
 
-def test_continue_is_not_a_turn_start():
+def _answer(text: str = "answer", *, partial: bool | None = False) -> AIMessage:
+    record: dict = {"narrative": text, "claims": []}
+    if partial is not None:
+        record["partial"] = partial
+    return AIMessage(text, additional_kwargs={"analyst_answer": record})
+
+
+def test_continue_after_partial_is_not_a_turn_start():
     t_a = ToolMessage("card a", tool_call_id="c1", artifact={"handle_id": "r_aaaaaaaaaa"})
     t_b = ToolMessage("card b", tool_call_id="c2", artifact={"handle_id": "r_bbbbbbbbbb"})
+    cont = _human("continue", source="continue")
     messages = [
         _human("q1"),
         AIMessage("", tool_calls=[call("query_metrics", COUNT, "c1")]),
         t_a,
-        _human("continue", source="continue"),
+        _answer("partial so far", partial=True),
+        cont,
         AIMessage("", tool_calls=[call("query_metrics", COUNT, "c2")]),
         t_b,
     ]
     assert turn_start_index(messages) == 0
+    assert run_start_index(messages) == 4
+    assert is_run_start(cont)
+    assert not is_turn_start(cont, previous_partial=True)
     scoped = turn_messages(messages)
     assert t_a in scoped
     assert t_b in scoped
     assert scoped == messages[1:]
+
+
+def test_continue_after_non_partial_or_no_answer_is_turn_start():
+    t_a = ToolMessage("card a", tool_call_id="c1", artifact={"handle_id": "r_aaaaaaaaaa"})
+    cont = _human("continue", source="continue")
+    assert is_turn_start(cont)
+    assert is_run_start(cont)
+
+    # After a full (non-partial) answer -> Continue starts a new turn.
+    after_full = [_human("q1"), t_a, _answer("done", partial=False), cont]
+    assert turn_start_index(after_full) == 3
+    assert run_start_index(after_full) == 3
+    assert t_a not in turn_messages(after_full)
+
+    # After a pre-H1 answer record with no "partial" key -> treated as non-partial.
+    after_legacy = [_human("q1"), t_a, _answer("done", partial=None), cont]
+    assert turn_start_index(after_legacy) == 3
+
+    # With no answer before it -> Continue starts a new turn.
+    no_answer = [_human("q1"), t_a, cont]
+    assert turn_start_index(no_answer) == 2
+    assert turn_start_index([cont]) == 0
+
+    # Earlier turn was partial, then a new unanswered question arrived -> Continue starts a turn.
+    across_question = [_human("q1"), _answer("partial", partial=True), _human("q2"), cont]
+    assert turn_start_index(across_question) == 3
+
+
+def test_continue_twice_after_partials_reaches_original_question():
+    t_a = ToolMessage("card a", tool_call_id="c1", artifact={"handle_id": "r_aaaaaaaaaa"})
+    t_b = ToolMessage("card b", tool_call_id="c2", artifact={"handle_id": "r_bbbbbbbbbb"})
+    t_c = ToolMessage("card c", tool_call_id="c3", artifact={"handle_id": "r_cccccccccc"})
+    messages = [
+        _human("q1"),
+        t_a,
+        _answer("partial 1", partial=True),
+        _human("continue", source="continue"),
+        t_b,
+        _answer("partial 2", partial=True),
+        _human("continue", source="continue"),
+        t_c,
+    ]
+    assert turn_start_index(messages) == 0
+    assert run_start_index(messages) == 6
+    scoped = turn_messages(messages)
+    assert t_a in scoped and t_b in scoped and t_c in scoped
 
 
 def test_queue_starts_a_turn():
@@ -109,6 +169,7 @@ def test_exempt_text_joins_block_content_and_excludes_non_steers():
             [{"type": "text", "text": "trips in "}, {"type": "text", "text": "2024"}],
             source="queue",
         ),
+        _answer("partial", partial=True),
         _human("continue please", source="continue"),
         _human("Verification failed: 999", source="verify"),
         _human("Plan: 1. step", source="plan"),

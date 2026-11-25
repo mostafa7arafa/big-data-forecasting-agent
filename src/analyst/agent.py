@@ -22,15 +22,15 @@ clearing with deepagents' harness:
   background worker), ``SkillsMiddleware`` (dataset-agnostic task skills
   seeded read-only under ``/skills/`` each run),
   ``ModelRetryMiddleware`` (retries transient errors only and re-raises on
-  exhaustion) and ``ToolRetryMiddleware`` (defaults), plus today's runaway call
-  limits via :func:`runaway_guard` until Task 7 replaces them with soft budgets
-  and a hard guard.
+  exhaustion) and ``ToolRetryMiddleware`` (defaults), plus soft budget pacing
+  notes and a hard runaway guard via :func:`analyst_budget` (the background
+  worker keeps a plain 40/25 guard via :func:`worker_guard`).
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -62,14 +62,14 @@ from deepagents.middleware.summarization import (
 from langchain.agents.middleware import (
     AgentMiddleware,
     ModelCallLimitMiddleware,
+    ModelRequest,
     ModelRetryMiddleware,
     TodoListMiddleware,
     ToolCallLimitMiddleware,
     ToolRetryMiddleware,
 )
 from langchain.agents.middleware.todo import Todo
-from langchain.agents.structured_output import StructuredOutputError
-from langchain_core.exceptions import ContextOverflowError, ModelError
+from langchain_core.exceptions import ContextOverflowError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langchain_core.messages.utils import (
@@ -78,7 +78,6 @@ from langchain_core.messages.utils import (
 )
 from langchain_core.runnables import RunnableConfig, RunnableLambda
 from langgraph.graph.state import CompiledStateGraph
-from pydantic import ValidationError
 
 from analyst.background import WORKER, BackgroundGuard
 from analyst.config import Settings, get_settings
@@ -86,6 +85,16 @@ from analyst.context import AnalystContext
 from analyst.data.registry import get_service
 from analyst.middleware import analyst_middleware
 from analyst.middleware.ask_user import AskUserMiddleware
+from analyst.middleware.budget import (
+    HARD_MODEL_LIMIT,
+    HARD_TOOL_LIMIT,
+    SOFT_MODEL_BUDGET,
+    SOFT_TOOL_BUDGET,
+    BudgetNotes,
+)
+from analyst.middleware.budget import (
+    retry_model_error as _retry_model_error,
+)
 from analyst.middleware.cost import _with_cost
 from analyst.middleware.dedupe import DedupeReadCalls
 from analyst.prompts import build_system_prompt
@@ -94,6 +103,7 @@ from analyst.state import Answer
 from analyst.tools import DATA_TOOLS
 from analyst.trace.build import STAMP_KEY
 from analyst.trace.middleware import atimed_model_call
+from analyst.turns import ANSWER_KEY
 
 __all__ = [
     "FILE_PERMISSIONS",
@@ -102,15 +112,16 @@ __all__ = [
     "SKILL_SOURCES",
     "TOOL_CALL_LIMIT",
     "AnalystAgentState",
+    "analyst_budget",
     "build_analyst_agent",
     "collect_summary_steps",
     "ensure_harness_profile",
     "load_skill_files",
-    "runaway_guard",
     "summarization_trigger",
+    "worker_guard",
 ]
 
-#: Runaway call guards carried forward until Task 7 replaces them with paced budgets.
+#: Plain runaway call limits for the background worker (no notes, no partial answer).
 TOOL_CALL_LIMIT = 40
 MODEL_CALL_LIMIT = 25
 
@@ -178,17 +189,24 @@ class AnalystAgentState(DeepAgentState):
     """Inner deep-agent state exposing carried keys to the outer graph.
 
     deepagents annotates ``_summarization_event`` and
-    ``_summarization_session_id`` with ``PrivateStateAttr``, and LangChain's
-    ``PlanningState`` annotates ``todos`` with ``OmitFromInput``. Re-declaring
-    them on the base state schema lets the outer ``analyst`` node carry them
-    into and out of the inner agent across turns, while ``SummarizationState``
-    keeps summarisation keys in ``SubAgentMiddleware``'s private key set so
-    declarative subagents remain isolated.
+    ``_summarization_session_id`` with ``PrivateStateAttr``, LangChain's
+    ``PlanningState`` annotates ``todos`` with ``OmitFromInput``, and LangChain's
+    call-limit middlewares annotate ``run_tool_call_count`` and
+    ``run_model_call_count`` with ``PrivateStateAttr``. Re-declaring them on the
+    base state schema lets the outer ``analyst`` node seed and read them across
+    turns and verify retries, while middleware schemas keep private keys out of
+    declarative subagents.
     """
 
     todos: NotRequired[list[Todo]]
     _summarization_event: NotRequired[SummarizationEvent | None]
     _summarization_session_id: NotRequired[str | None]
+    budget_state: NotRequired[dict[str, Any]]
+    # Plain checkpointed channels (not UntrackedValue) so counts survive an
+    # ask_user interrupt/resume; the outer graph seeds them to 0 on new runs
+    # and carries them across a verify retry.
+    run_tool_call_count: NotRequired[dict[str, int]]
+    run_model_call_count: NotRequired[int]
 
 
 def _profile_key(model: BaseChatModel) -> str | None:
@@ -216,14 +234,63 @@ def ensure_harness_profile(model: BaseChatModel) -> None:
         _REGISTERED_PROFILES.add(key)
 
 
-def runaway_guard() -> list[AgentMiddleware]:
-    """Runaway call limits shared by the analyst and the background worker.
+_RUN_ID_KEY = "analyst_run_id"
 
-    Task 7 replaces these with soft budgets and a hard guard.
+
+def _strip_answer_record(message: AnyMessage) -> AnyMessage:
+    """Copy ``message`` without the bulky structured answer record before model calls."""
+    if isinstance(message, AIMessage) and (
+        ANSWER_KEY in message.additional_kwargs or _RUN_ID_KEY in message.additional_kwargs
+    ):
+        kwargs = {
+            k: v
+            for k, v in message.additional_kwargs.items()
+            if k not in (ANSWER_KEY, _RUN_ID_KEY)
+        }
+        return message.model_copy(update={"additional_kwargs": kwargs})
+    return message
+
+
+class _StripAnswerRecord(AgentMiddleware):
+    """Strip ``analyst_answer`` / ``analyst_run_id`` from outgoing model requests only.
+
+    Keeping ``analyst_answer`` on ``state["messages"]`` lets inner middleware
+    (such as :class:`DedupeReadCalls`) resolve turn boundaries for post-partial
+    Continue via :func:`analyst.turns.turn_start_index`, while never sending the
+    bulky structured record to the model.
     """
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Any],
+    ) -> Any:
+        cleaned = [_strip_answer_record(m) for m in request.messages]
+        return handler(request.override(messages=cleaned))
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest,
+        handler: Callable[[ModelRequest], Awaitable[Any]],
+    ) -> Any:
+        cleaned = [_strip_answer_record(m) for m in request.messages]
+        return await handler(request.override(messages=cleaned))
+
+
+def worker_guard() -> list[AgentMiddleware]:
+    """Plain runaway call limits for the background worker (no notes, no partial answer)."""
     return [
-        ToolCallLimitMiddleware(run_limit=TOOL_CALL_LIMIT),  # Task 7 replaces
-        ModelCallLimitMiddleware(run_limit=MODEL_CALL_LIMIT),  # Task 7 replaces
+        ToolCallLimitMiddleware(run_limit=TOOL_CALL_LIMIT),
+        ModelCallLimitMiddleware(run_limit=MODEL_CALL_LIMIT),
+    ]
+
+
+def analyst_budget() -> list[AgentMiddleware]:
+    """Soft budget pacing notes plus the hard runaway guard for the analyst."""
+    return [
+        BudgetNotes(soft_tools=SOFT_TOOL_BUDGET, soft_models=SOFT_MODEL_BUDGET),
+        ToolCallLimitMiddleware(run_limit=HARD_TOOL_LIMIT, exit_behavior="end"),
+        ModelCallLimitMiddleware(run_limit=HARD_MODEL_LIMIT, exit_behavior="end"),
     ]
 
 
@@ -236,17 +303,6 @@ def collect_summary_steps() -> Iterator[list[AIMessage]]:
         yield steps
     finally:
         _SUMMARY_STEPS.reset(token)
-
-
-def _retry_model_error(exc: BaseException) -> bool:
-    """Retry transient model failures; propagate structured-output and non-retryable errors."""
-    if not isinstance(exc, Exception):
-        return False
-    if isinstance(exc, (StructuredOutputError, ValidationError)):
-        return False
-    if isinstance(exc, ModelError):
-        return exc.is_retryable
-    return True
 
 
 def _format_summary_prompt(messages: list[AnyMessage]) -> str:
@@ -407,7 +463,7 @@ def build_analyst_agent(
     # 7. ModelRetryMiddleware / ToolRetryMiddleware — transient retries; model
     #    retries skip StructuredOutputError and re-raise on exhaustion.
     # 8. AsyncSubAgentMiddleware + BackgroundGuard — background worker tools.
-    # 9. runaway_guard() — temporary call limits until Task 7 replaces them.
+    # 9. analyst_budget() — soft budget notes (40/25) + hard guard (150/60, end).
     # 10. extra_middleware — caller and later-task extensions.
     middleware: list[AgentMiddleware] = [
         FilesystemMiddleware(backend=backend, tools=list(FS_TOOLS)),
@@ -420,6 +476,7 @@ def build_analyst_agent(
             summarizer=_traced_summarizer(model),
         ),
         *analyst_middleware(settings),
+        _StripAnswerRecord(),
         TodoListMiddleware(),
         AskUserMiddleware(),
         DedupeReadCalls(),
@@ -427,7 +484,7 @@ def build_analyst_agent(
         ToolRetryMiddleware(),
         AsyncSubAgentMiddleware(async_subagents=[WORKER]),
         BackgroundGuard(settings.max_background_tasks),
-        *runaway_guard(),
+        *analyst_budget(),
         *extra_middleware,
     ]
 

@@ -48,8 +48,12 @@ class Answer(BaseModel):
     sql: list[str] = Field(default_factory=list)
     verification: Verification | None = None
     background_tasks: list[str] = Field(default_factory=list)
+    #: True when the hard runaway guard ended the run early and wrote a partial answer.
+    partial: bool = False
+    #: Unfinished work items remaining when ``partial`` is True.
+    remaining: list[str] = Field(default_factory=list)
 
-    _lists = _null_lists("claims", "sql", "background_tasks")
+    _lists = _null_lists("claims", "sql", "background_tasks", "remaining")
 
     @field_validator("charts", mode="before")
     @classmethod
@@ -125,3 +129,8 @@ class AnalystState(TypedDict):
     #: deepagents SummarizationMiddleware cursor and offload session id (carried across turns).
     _summarization_event: NotRequired[dict[str, Any] | None]
     _summarization_session_id: NotRequired[str | None]
+    #: per-run tool and model call counts carried across a verify retry, reset on new runs.
+    run_tool_calls: NotRequired[int]
+    run_model_calls: NotRequired[int]
+    #: per-run soft budget progress (soft counts and fired note thresholds) across verify retry.
+    budget_state: NotRequired[dict[str, Any]]

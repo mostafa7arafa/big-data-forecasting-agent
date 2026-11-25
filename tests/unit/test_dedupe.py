@@ -282,17 +282,38 @@ def test_cache_survives_steer_and_continue(monkeypatch, source: str):
 
     monkeypatch.setattr(DataService, "query_metrics", counting_query)
 
-    model = ScriptedModel(
-        script=[
+    if source == "steer":
+        script: list[Any] = [
             tool_turn(call("query_metrics", COUNT, "q1")),
             cite_total,
         ]
-    )
+    else:
+        # Reach a real partial answer through the hard tool guard so Continue stays in the turn.
+        def partial_step(messages: list[BaseMessage]) -> AIMessage:
+            msg = cite_total(messages)
+            msg.tool_calls[0]["args"]["partial"] = True
+            msg.tool_calls[0]["args"]["remaining"] = ["Finish follow-up checks"]
+            return msg
+
+        script = [
+            tool_turn(
+                call("query_metrics", COUNT, "q1"),
+                *(call("describe", {"target": "metrics"}, f"d0_{j}") for j in range(9)),
+            ),
+            *(
+                tool_turn(*(call("describe", {"target": "metrics"}, f"d{b}_{j}") for j in range(10)))
+                for b in range(1, 15)
+            ),
+            tool_turn(call("describe", {"target": "metrics"}, "overflow")),
+            partial_step,
+        ]
+
+    model = ScriptedModel(script=script)
     graph = build_graph(model=model)
     graph.checkpointer = InMemorySaver()
     config = {"configurable": {"thread_id": f"t-dedupe-{source}"}}
 
-    asyncio.run(
+    out1 = asyncio.run(
         graph.ainvoke(
             {"messages": [HumanMessage("how many events?")]},
             config=config,
@@ -300,6 +321,7 @@ def test_cache_survives_steer_and_continue(monkeypatch, source: str):
         )
     )
     assert calls == 1
+    assert out1["answer"].partial is (source == "continue")
 
     model.script.extend(
         [
@@ -323,6 +345,57 @@ def test_cache_survives_steer_and_continue(monkeypatch, source: str):
     by_id = _tool_messages(out2["messages"])
     assert by_id["q2"].content == f"already fetched (same call as q1):\n{by_id['q1'].content}"
     assert by_id["q2"].artifact == by_id["q1"].artifact
+
+
+def test_continue_after_full_answer_resets_dedupe(monkeypatch):
+    """After a non-partial answer, source='continue' starts a new turn and resets dedupe_cache."""
+    calls = 0
+    original_query = DataService.query_metrics
+
+    def counting_query(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original_query(self, *args, **kwargs)
+
+    monkeypatch.setattr(DataService, "query_metrics", counting_query)
+
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("query_metrics", COUNT, "q1")),
+            cite_total,
+        ]
+    )
+    graph = build_graph(model=model)
+    graph.checkpointer = InMemorySaver()
+    config = {"configurable": {"thread_id": "t-dedupe-continue-full"}}
+
+    out1 = asyncio.run(
+        graph.ainvoke(
+            {"messages": [HumanMessage("how many events?")]},
+            config=config,
+            context=CTX,
+        )
+    )
+    assert out1["answer"].partial is False
+    assert calls == 1
+
+    model.script.extend(
+        [
+            tool_turn(call("query_metrics", COUNT, "q2")),
+            cite_total,
+        ]
+    )
+    out2 = asyncio.run(
+        graph.ainvoke(
+            {"messages": [HumanMessage("continue", additional_kwargs={"source": "continue"})]},
+            config=config,
+            context=CTX,
+        )
+    )
+    assert out2["answer"].verification.label == "verified"
+    assert calls == 2
+    by_id = _tool_messages(out2["messages"])
+    assert not str(by_id["q2"].content).startswith("already fetched")
 
 
 def test_make_chart_repeat_returns_same_chart_id(monkeypatch):

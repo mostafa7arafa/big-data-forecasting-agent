@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
@@ -116,13 +116,17 @@ def model_step(
     else:
         cost = _price(tokens_in, tokens_out, tokens_cached, info)
     name = marks.get("name") or (message.response_metadata or {}).get("model_name")
+    raw_status = marks.get("status")
+    status: Literal["ok", "error", "cancelled"] = (
+        raw_status if raw_status in ("ok", "error", "cancelled") else "ok"
+    )
     return StepTrace(
         id=str(marks.get("step_id") or message.id or fallback_id),
         kind="model",
         name=name if isinstance(name, str) and name else "model",
         started_at=_time(marks.get("started_at")),
         ended_at=_time(marks.get("ended_at")),
-        status="ok",
+        status=status,
         tokens_in=tokens_in,
         tokens_out=tokens_out,
         tokens_cached=tokens_cached,

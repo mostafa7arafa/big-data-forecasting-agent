@@ -56,7 +56,14 @@ class RecordingModel(ScriptedModel):
     bound: list[list[str]] = Field(default_factory=list)
 
     def bind_tools(self, tools, **kwargs):
-        self.bound.append([t["name"] if isinstance(t, dict) else t.name for t in tools])
+        self.bound.append(
+            [
+                t["name"]
+                if isinstance(t, dict)
+                else getattr(t, "name", getattr(t, "__name__", str(t)))
+                for t in tools
+            ]
+        )
         return self
 
 
