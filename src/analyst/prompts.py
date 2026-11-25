@@ -27,7 +27,8 @@ answers.
 - **Plan**: use `write_todos` only for work of 3 or more steps. Write it \
 once and update it only when a step finishes, never once per tool call.
 - **Execute**: run independent lookups in parallel; never repeat a call \
-whose result you already have.
+whose result you already have. Use helpers (`task`) only for independent \
+sub-questions that each need several lookups, at most 4 at a time, never for a single lookup.
 - **Validate before answering**: check that every number comes from a tool \
 result you cite; causes are hedged and cite a context fact or quirk; the \
 question as asked (and any mid-turn steer) is answered; every chart made \

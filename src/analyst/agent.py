@@ -36,7 +36,7 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, NotRequired
+from typing import Annotated, Any, NotRequired
 
 from deepagents import (
     AsyncSubAgentMiddleware,
@@ -83,6 +83,7 @@ from analyst.background import WORKER, BackgroundGuard
 from analyst.config import Settings, get_settings
 from analyst.context import AnalystContext
 from analyst.data.registry import get_service
+from analyst.helpers import HELPER, HelperLedger, merge_helper_usage
 from analyst.middleware import analyst_middleware
 from analyst.middleware.ask_user import AskUserMiddleware
 from analyst.middleware.budget import (
@@ -208,6 +209,8 @@ class AnalystAgentState(DeepAgentState):
     # and carries them across a verify retry.
     run_tool_call_count: NotRequired[dict[str, int]]
     run_model_call_count: NotRequired[int]
+    #: helper call deltas folded into the hard-guard counters before the next model call.
+    helper_usage: NotRequired[Annotated[list[dict[str, Any]], merge_helper_usage]]
 
 
 def _profile_key(model: BaseChatModel) -> str | None:
@@ -241,7 +244,8 @@ _RUN_ID_KEY = "analyst_run_id"
 def _strip_answer_record(message: AnyMessage) -> AnyMessage:
     """Copy ``message`` without the bulky structured answer record before model calls."""
     if isinstance(message, AIMessage) and (
-        ANSWER_KEY in message.additional_kwargs or _RUN_ID_KEY in message.additional_kwargs
+        ANSWER_KEY in message.additional_kwargs
+        or _RUN_ID_KEY in message.additional_kwargs
     ):
         kwargs = {
             k: v
@@ -464,9 +468,11 @@ def build_analyst_agent(
     # 7. ModelRetryMiddleware / ToolRetryMiddleware — transient retries; model
     #    retries skip StructuredOutputError and re-raise on exhaustion.
     # 8. AsyncSubAgentMiddleware + BackgroundGuard — background worker tools.
-    # 9. analyst_budget() — soft budget notes (40/25) + hard guard (150/60, end).
-    # 10. extra_middleware — caller and later-task extensions.
-    # 11. SteerInbox — drains the steer inbox before each model call. Analyst
+    # 9. HelperLedger — folds helper call counts before the hard guard sees
+    #    them, and reserves each helper's maximum against that guard.
+    # 10. analyst_budget() — soft budget notes (40/25) + hard guard (150/60, end).
+    # 11. extra_middleware — caller and later-task extensions.
+    # 12. SteerInbox — drains the steer inbox before each model call. Analyst
     #     only: the background worker and helpers do not get this middleware.
     middleware: list[AgentMiddleware] = [
         FilesystemMiddleware(backend=backend, tools=list(FS_TOOLS)),
@@ -487,10 +493,17 @@ def build_analyst_agent(
         ToolRetryMiddleware(),
         AsyncSubAgentMiddleware(async_subagents=[WORKER]),
         BackgroundGuard(settings.max_background_tasks),
+        HelperLedger(),
         *analyst_budget(),
         *extra_middleware,
         SteerInbox(),
     ]
+    specs = [
+        spec
+        for spec in subagents
+        if not (isinstance(spec, Mapping) and spec.get("name") == HELPER["name"])
+    ]
+    specs.insert(0, HELPER)
 
     return create_deep_agent(
         model=model,
@@ -499,7 +512,7 @@ def build_analyst_agent(
             memory, dataset=ctx.dataset, cutoff=ctx.cutoff, background=ctx.background
         ),
         middleware=middleware,
-        subagents=list(subagents) if subagents else None,
+        subagents=specs,
         skills=list(SKILL_SOURCES),
         permissions=FILE_PERMISSIONS,
         backend=backend,

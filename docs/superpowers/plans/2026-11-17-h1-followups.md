@@ -884,3 +884,7 @@ Verified
 ```
 
 A second item written only once the answer text was already on the stream stayed in the inbox (`live-late`). The run had already passed `deliver_leftovers`, so no queued run appeared. Writing the second item earlier, while the model still had another call to make, delivered it into that same run (`status: delivered`) instead of queueing it. The enqueue path is pinned by `tests/unit/test_steer_inbox.py` (`test_steer_after_last_model_call_queues_once`, `test_steer_during_verify_queues`): one `runs.create` with `multitask_strategy="enqueue"` and `source: "queue"`.
+
+## Task 9: helper trace names
+
+Live helper trace events (`TraceMiddleware` step name) use the bare model name. Saved helper steps in the run trace are named `helper:<model>`. W3 must tell a live helper step from the parent by the stream namespace (a `tools:` subgraph of a `task` call), not by the step name alone.

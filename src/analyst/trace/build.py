@@ -160,12 +160,39 @@ def _total(values: list[Any]) -> Any:
     return sum(values)
 
 
+def _helper_steps(message: ToolMessage, info: ModelInfo | None) -> list[StepTrace]:
+    """Model steps a helper attached to its ``task`` tool message.
+
+    A step the provider did not price is priced from the run's catalogue
+    entry. A reported ``total_cost`` is left as recorded.
+    """
+    artifact = message.artifact
+    if not isinstance(artifact, Mapping):
+        return []
+    raw = artifact.get("helper_steps")
+    if not isinstance(raw, list):
+        return []
+    steps: list[StepTrace] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        step = StepTrace.model_validate(item)
+        if step.cost_usd is None:
+            cost = _price(step.tokens_in, step.tokens_out, step.tokens_cached, info)
+            if cost is not None:
+                step = step.model_copy(update={"cost_usd": cost})
+        steps.append(step)
+    return steps
+
+
 def _task_id(message: ToolMessage) -> str | None:
     if isinstance(message.artifact, Mapping) and isinstance(
         message.artifact.get("task_id"), str
     ):
         return message.artifact["task_id"]
-    content = message.content if isinstance(message.content, str) else str(message.content)
+    content = (
+        message.content if isinstance(message.content, str) else str(message.content)
+    )
     found = _TASK_ID.search(content)
     return found.group(1) if found else None
 
@@ -202,6 +229,7 @@ def build_trace(
                 firsts.append(first)
         elif isinstance(message, ToolMessage):
             steps.append(tool_step(message))
+            steps.extend(_helper_steps(message, info))
             if message.name == START_TOOL and message.status != "error":
                 task_id = _task_id(message)
                 if task_id is not None:
@@ -226,7 +254,11 @@ def build_trace(
         if firsts and started_at is not None
         else None
     )
-    analyst_models = [s for s in models if s.name != "summarization"]
+    analyst_models = [
+        s
+        for s in models
+        if s.name != "summarization" and not s.name.startswith("helper:")
+    ]
     context_model = (
         analyst_models[-1] if analyst_models else (models[-1] if models else None)
     )

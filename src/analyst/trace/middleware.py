@@ -322,7 +322,7 @@ class TraceMiddleware(AgentMiddleware):
         self,
         *,
         step_name: str | None = None,
-        on_model_message: Callable[[AIMessage], None] | None = None,
+        on_model_message: Callable[..., None] | None = None,
         stream_writer: Callable[[], Callable[[Any], None] | None] | None = None,
     ) -> None:
         self._step_name = step_name
@@ -370,7 +370,7 @@ class TraceMiddleware(AgentMiddleware):
         result, message = _stamp_model_result(result, marks)
         if message is not None:
             if self._on_model_message is not None:
-                self._on_model_message(message)
+                self._on_model_message(message, _live_info(model))
             done = model_step(message, _live_info(model)).model_copy(
                 update={"name": step.name}
             )

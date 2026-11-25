@@ -107,13 +107,14 @@ def test_no_execute_tool():
     agent = build_analyst_agent(model, CTX)
     node_tools = set(agent.nodes["tools"].bound.tools_by_name)
     assert "execute" not in node_tools
-    assert "task" not in node_tools
+    task_tool = agent.nodes["tools"].bound.tools_by_name["task"]
+    assert "- analyst-helper:" in task_tool.description
+    assert "- general-purpose:" not in task_tool.description
     asyncio.run(agent.ainvoke({"messages": [HumanMessage("hi")]}, context=CTX))
     assert model.bound
     first = set(model.bound[0])
-    assert {"query_metrics", "describe", "write_todos", "read_file", "write_file"} <= first
+    assert {"query_metrics", "describe", "write_todos", "read_file", "write_file", "task"} <= first
     assert "execute" not in first
-    assert "task" not in first
 
 
 def test_writes_outside_scratch_denied():

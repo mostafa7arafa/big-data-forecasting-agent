@@ -55,6 +55,7 @@ from analyst.background import (
 from analyst.config import get_settings
 from analyst.context import AnalystContext
 from analyst.data.registry import get_service
+from analyst.helpers import pending_helper_counts
 from analyst.middleware.budget import (
     collect_partial_steps,
     empty_budget_state,
@@ -517,11 +518,14 @@ def build_graph(
             if isinstance(raw_tool_counts, dict)
             else seed_tool_calls
         )
-        run_tool_calls = max(0, int(raw_tool_count) - answer_calls)
+        # A run can end on the tool step, before the next before_model folds
+        # helper deltas into the counters.
+        extra_tools, extra_models = pending_helper_counts(last)
+        run_tool_calls = max(0, int(raw_tool_count) + extra_tools - answer_calls)
         raw_model_count = last.get("run_model_call_count")
         run_model_calls = (
             int(raw_model_count) if isinstance(raw_model_count, int) else seed_model_calls
-        )
+        ) + extra_models
         raw_budget_after = last.get("budget_state")
         budget_state = (
             dict(raw_budget_after) if isinstance(raw_budget_after, dict) else seed_budget
