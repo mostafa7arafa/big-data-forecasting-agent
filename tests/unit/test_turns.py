@@ -263,3 +263,51 @@ def test_handles_before_steer_are_citable():
     out = run(model, history)
     assert out["answer"].verification.label == "verified", out["answer"].verification
     assert out["retries"] == 0
+
+
+def test_exempt_text_includes_answered_ask_user_only():
+    prior_ask = ToolMessage(
+        "Q: How many?\nA: top 99",
+        name="ask_user",
+        tool_call_id="ask0",
+        status="success",
+        artifact={"status": "answered", "answers": {"q1": "top 99"}},
+    )
+    answered_ask = ToolMessage(
+        "Q: Pick count (e.g. top 12)?\nA: top 7\n\nQ: Pick windows?\nA: [\"top 3\", \"last 10\"]",
+        name="ask_user",
+        tool_call_id="ask1",
+        status="success",
+        artifact={
+            "status": "answered",
+            "answers": {"q1": "top 7", "q2": ["top 3", "last 10"]},
+        },
+    )
+    cancelled_ask = ToolMessage(
+        "Q: Pick?\nA: (cancelled)",
+        name="ask_user",
+        tool_call_id="ask2",
+        status="success",
+        artifact=None,
+    )
+    errored_ask = ToolMessage(
+        "Q: Pick?\nA: (error: bad)",
+        name="ask_user",
+        tool_call_id="ask3",
+        status="error",
+        artifact={"status": "answered", "answers": {"q1": "top 88"}},
+    )
+    messages = [
+        _human("old question"),
+        prior_ask,
+        _human("compare segments"),
+        answered_ask,
+        cancelled_ask,
+        errored_ask,
+    ]
+    exempt = exempt_text(messages)
+    assert exempt == "compare segments\ntop 7\ntop 3\nlast 10"
+    assert "99" not in exempt
+    assert "12" not in exempt
+    assert "88" not in exempt
+

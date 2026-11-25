@@ -47,6 +47,7 @@ from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tracers.context import register_configure_hook
 from langgraph.config import get_config, get_stream_writer
+from langgraph.errors import GraphBubbleUp
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command
@@ -450,6 +451,8 @@ class TraceMiddleware(AgentMiddleware):
         step, started = self._start_tool(request)
         try:
             result = handler(request)
+        except GraphBubbleUp:
+            raise
         except BaseException as exc:
             self._failed(step, exc)
             raise
@@ -461,6 +464,8 @@ class TraceMiddleware(AgentMiddleware):
         step, started = self._start_tool(request)
         try:
             result = await handler(request)
+        except GraphBubbleUp:
+            raise
         except asyncio.CancelledError as exc:
             self._failed(step, exc)
             await _stop_thread_work(step.name)

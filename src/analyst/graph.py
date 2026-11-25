@@ -32,7 +32,7 @@ from langchain_core.messages import (
     RemoveMessage,
     ToolMessage,
 )
-from langchain_core.runnables import Runnable
+from langchain_core.runnables import Runnable, RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.graph.state import CompiledStateGraph
@@ -353,7 +353,9 @@ def build_graph(
         )
         return factory(resolve_model(spec), ctx, list(extra))
 
-    async def analyst(state: AnalystState, runtime: Runtime[AnalystContext]) -> dict:
+    async def analyst(
+        state: AnalystState, runtime: Runtime[AnalystContext], config: RunnableConfig
+    ) -> dict:
         raw_messages = list(state["messages"])
         is_retry = (
             bool(state.get("retries"))
@@ -410,6 +412,7 @@ def build_graph(
                 # outer graph's stream; a nested astream keeps them to itself.
                 async for mode, chunk in agent.astream(
                     inner_input,
+                    config=config,
                     context=ctx,
                     stream_mode=["values", "custom"],
                 ):

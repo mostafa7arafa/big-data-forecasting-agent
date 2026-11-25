@@ -784,3 +784,60 @@ Rewritten (surviving behaviour updated for the new graph/stack):
 - `tests/unit/test_steer.py::test_repair_path_does_no_blocking_io_on_the_loop`: asserted provider-shaped repair without blocking I/O (replacing the removed `interrupted` trace assertion).
 - `tests/unit/test_trace.py::test_trace_plan_without_usage_makes_totals_unknown` → `test_trace_step_without_usage_makes_totals_unknown`: preserved the unknown-usage total check using the first analyst model call instead of the deleted `plan` node.
 
+## Task 5 live check
+
+`uv run langgraph dev --no-browser --no-reload --port 2126` (PID 1140640, stopped cleanly by PID afterwards), driven via `langgraph_sdk` (`version="v2"`, `stream_mode=["values", "updates"]`) against the `analyst` graph on thread `01a21039-fd25-704b-98ed-fb3b65839f91`:
+
+- **Question:** `"Compare performance across areas — show more than one curve."`
+- **First run (`v2` parts: `metadata`, `updates`, `values`):** paused with one interrupt on the `updates` stream in the exact W3 contract shape (`"Other"` last on every choice question, stable ids `q1`–`q3`):
+
+```json
+{
+  "questions": [
+    {
+      "id": "q1",
+      "text": "Which geographic areas should the curves compare?",
+      "type": "choice",
+      "options": ["Pickup boroughs", "Pickup zones", "Dropoff boroughs", "Other"],
+      "required": true
+    },
+    {
+      "id": "q2",
+      "text": "Which performance measure should I plot?",
+      "type": "choice",
+      "options": ["Trip count", "Revenue", "Average fare", "Average trip distance", "Other"],
+      "required": true
+    },
+    {
+      "id": "q3",
+      "text": "What time window and granularity should I use?",
+      "type": "choice",
+      "options": ["Full available history, monthly", "Most recent 12 months, monthly", "Full available history, weekly", "Other"],
+      "required": true
+    }
+  ]
+}
+```
+
+- **Resume command:** `{"resume": {"answers": {"q1": "Pickup boroughs", "q2": "Trip count", "q3": "Full available history, monthly"}}}`
+- **Tool result (`ask_user`, `status="success"`):**
+
+```text
+Q: Which geographic areas should the curves compare?
+A: Pickup boroughs
+
+Q: Which performance measure should I plot?
+A: Trip count
+
+Q: What time window and granularity should I use?
+A: Full available history, monthly
+```
+
+- **Final answer excerpt:** `"The chart compares monthly pickup-trip counts across boroughs through the available-data cutoff of September 30, 2026. A documented imputed gap could affect interpretation of the corresponding monthly pattern, so treat that segment cautiously."` (No further interrupts; answer directly used all three choices. Note: the verifier flagged `"2026"`/`"9"`/`"30"` as untraced — the known year/date label false alarm tracked for Task 10.)
+
+### Deferred item (Task 5)
+
+- **Pre-interrupt summary and rubric grader trace steps:** `collect_summary_steps()` and `collect_rubric_steps()` in `analyst.graph`'s `analyst` node accumulate stamped AI messages in node-local lists that unwind if `ask_user` raises `GraphInterrupt`. On resume, the inner agent continues from its checkpoint after any pre-interrupt summarization or rubric grading, so those pre-interrupt steps are not re-collected and are omitted from `RunTrace` (cost under-reported on that path only). Deferred because `ask_user` normally runs during `understand` before compaction or grading; persisting them would require storing them in checkpointed inner state.
+
+
+

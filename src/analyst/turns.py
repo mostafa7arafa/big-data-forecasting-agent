@@ -17,7 +17,12 @@ from collections.abc import Mapping, Sequence
 from typing import Any, TypeGuard
 
 from deepagents.middleware.rubric import RUBRIC_GRADER_MESSAGE_SOURCE
-from langchain_core.messages import BaseMessage, HumanMessage, get_notification_metadata
+from langchain_core.messages import (
+    BaseMessage,
+    HumanMessage,
+    ToolMessage,
+    get_notification_metadata,
+)
 
 from analyst.background import is_background_notification
 
@@ -163,11 +168,41 @@ def turn_messages(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
     return list(messages[start + 1 :])
 
 
+def _ask_user_answer_values(message: BaseMessage) -> list[str]:
+    """User-chosen answer values from an answered ``ask_user`` ToolMessage artifact.
+
+    Reads only the structured ``artifact`` attached on answered prompts (never
+    the model-visible ``Q:/A:`` transcript), so model-written question text and
+    unchosen options are never exempted, and errored or cancelled asks contribute
+    nothing.
+    """
+    if not isinstance(message, ToolMessage) or message.name != "ask_user":
+        return []
+    if message.status == "error":
+        return []
+    artifact = message.artifact
+    if not isinstance(artifact, Mapping) or artifact.get("status") != "answered":
+        return []
+    answers = artifact.get("answers")
+    if not isinstance(answers, Mapping):
+        return []
+    values: list[str] = []
+    for value in answers.values():
+        if isinstance(value, str) and value:
+            values.append(value)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, str) and item:
+                    values.append(item)
+    return values
+
+
 def exempt_text(messages: Sequence[BaseMessage]) -> str:
     """Text whose rank/count numbers are exempt from tracing in this turn.
 
     The question-starting user message's text (never a worker notification)
-    plus every ``steer`` message after it, newline-joined.
+    plus every ``steer`` message and every answered ``ask_user`` user value
+    after it, newline-joined.
     """
     start = question_start_index(messages)
     parts: list[str] = []
@@ -188,4 +223,6 @@ def exempt_text(messages: Sequence[BaseMessage]) -> str:
             text = message_text(message)
             if text:
                 parts.append(text)
+        else:
+            parts.extend(_ask_user_answer_values(message))
     return "\n".join(parts)

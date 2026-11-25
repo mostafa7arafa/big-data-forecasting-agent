@@ -17,10 +17,12 @@ clearing with deepagents' harness:
   a traced ``summarizer`` runnable that records summary model calls in the run
   trace; :class:`AnalystAgentState` exposes its cursor and session id so the
   outer graph carries them between turns.
-- ``TodoListMiddleware`` (``write_todos``), ``SkillsMiddleware`` (dataset-agnostic
-  workflow skills seeded read-only under ``/skills/`` each run),
-  ``RubricMiddleware`` (self-check before finishing when ``rubric`` is in state,
-  with grader calls traced and costed via ``grader_middleware``),
+- ``TodoListMiddleware`` (``write_todos``), ``AskUserMiddleware`` (``ask_user``
+  clarifying questions via LangGraph interrupt; analyst-only, not on the
+  background worker), ``SkillsMiddleware`` (dataset-agnostic workflow skills
+  seeded read-only under ``/skills/`` each run), ``RubricMiddleware`` (self-check
+  before finishing when ``rubric`` is in state, with grader calls traced and
+  costed via ``grader_middleware``),
   ``ModelRetryMiddleware`` (retries transient errors only and re-raises on
   exhaustion) and ``ToolRetryMiddleware`` (defaults), plus today's runaway call
   limits via :func:`runaway_guard` until Task 7 replaces them with soft budgets
@@ -89,6 +91,7 @@ from analyst.config import Settings, get_settings
 from analyst.context import AnalystContext
 from analyst.data.registry import get_service
 from analyst.middleware import analyst_middleware
+from analyst.middleware.ask_user import AskUserMiddleware
 from analyst.middleware.cost import OpenRouterCost, _with_cost
 from analyst.prompts import build_system_prompt
 from analyst.providers.catalog import model_info, model_spec_of
@@ -449,13 +452,15 @@ def build_analyst_agent(
     #    outermost of our middleware so timing covers retries' wall-clock time
     #    (not failed-attempt tokens) and includes OpenRouter cost.
     # 4. TodoListMiddleware — provides ``write_todos``.
-    # 5. RubricMiddleware — self-check before finishing when ``rubric`` is in state;
+    # 5. AskUserMiddleware — interactive ``ask_user`` clarifying questions via
+    #    LangGraph interrupt (analyst-only; not registered on the background worker).
+    # 6. RubricMiddleware — self-check before finishing when ``rubric`` is in state;
     #    grader calls are traced and costed via ``grader_middleware``.
-    # 6. ModelRetryMiddleware / ToolRetryMiddleware — transient retries; model
+    # 7. ModelRetryMiddleware / ToolRetryMiddleware — transient retries; model
     #    retries skip StructuredOutputError and re-raise on exhaustion.
-    # 7. AsyncSubAgentMiddleware + BackgroundGuard — background worker tools.
-    # 8. runaway_guard() — temporary call limits until Task 7 replaces them.
-    # 9. extra_middleware — caller and later-task extensions.
+    # 8. AsyncSubAgentMiddleware + BackgroundGuard — background worker tools.
+    # 9. runaway_guard() — temporary call limits until Task 7 replaces them.
+    # 10. extra_middleware — caller and later-task extensions.
     middleware: list[AgentMiddleware] = [
         FilesystemMiddleware(backend=backend, tools=list(FS_TOOLS)),
         SummarizationMiddleware(
@@ -468,6 +473,7 @@ def build_analyst_agent(
         ),
         *analyst_middleware(settings),
         TodoListMiddleware(),
+        AskUserMiddleware(),
         rubric_middleware,
         ModelRetryMiddleware(on_failure="error", retry_on=_retry_model_error),
         ToolRetryMiddleware(),
