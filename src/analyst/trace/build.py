@@ -222,6 +222,12 @@ def build_trace(
         if firsts and started_at is not None
         else None
     )
+    analyst_models = [
+        s for s in models if s.name not in ("summarization", "rubric_grader")
+    ]
+    context_model = (
+        analyst_models[-1] if analyst_models else (models[-1] if models else None)
+    )
     return RunTrace(
         run_id=run_id,
         model=model,
@@ -234,7 +240,7 @@ def build_trace(
         tokens_out=_total([s.tokens_out for s in models]),
         tokens_cached=_total([s.tokens_cached for s in models]),
         cost_usd=_total([s.cost_usd for s in models]),
-        context_tokens=models[-1].tokens_in if models else None,
+        context_tokens=context_model.tokens_in if context_model is not None else None,
         context_window=info.context_window if info is not None else None,
         compaction_trigger=compaction_trigger,
         events=[*events, *extra],

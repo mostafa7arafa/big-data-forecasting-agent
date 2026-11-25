@@ -14,6 +14,7 @@ model and agent construction, verification) goes through ``asyncio.to_thread``.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -41,8 +42,11 @@ from langgraph.types import Command
 from pydantic import ValidationError
 
 from analyst.agent import (
+    RUBRIC,
     build_analyst_agent,
+    collect_rubric_steps,
     collect_summary_steps,
+    load_skill_files,
     summarization_trigger,
 )
 from analyst.background import (
@@ -60,6 +64,7 @@ from analyst.turns import (
     SOURCE_KEY,
     exempt_text,
     is_compaction_summary,
+    is_rubric_feedback,
     message_text,
     question_start_index,
     run_start_index,
@@ -85,11 +90,12 @@ _VERIFY_SOURCE = "verify"
 #: work (prompt policy, forecast refusal) is on only while this is non-empty.
 ASYNC_TASK_TOOLS: list[str] = sorted(ASYNC_TASK_TOOL_NAMES)
 #: inner-agent state the thread keeps between turns (background tasks, in-state
-#: files, and deepagents' summarisation cursor/session id).
+#: files, visible todos, and deepagents' summarisation cursor/session id).
 _CARRIED_KEYS = (
     "async_tasks",
     "background_contexts",
     "files",
+    "todos",
     "_summarization_event",
     "_summarization_session_id",
 )
@@ -213,6 +219,16 @@ def _drop_structured_response(
     }
     kept: list[BaseMessage] = []
     for m in new:
+        if is_rubric_feedback(m):
+            if (
+                structured
+                and not answer_ids
+                and kept
+                and isinstance(kept[-1], AIMessage)
+                and not kept[-1].tool_calls
+            ):
+                kept.pop()  # provider strategy: superseded JSON draft before revision
+            continue
         if isinstance(m, AIMessage) and any(tc["id"] in answer_ids for tc in m.tool_calls):
             stripped = _without_answer_call(m, answer_ids)
             if stripped is not None:
@@ -370,13 +386,30 @@ def build_graph(
         # Stream state snapshots so the work done so far survives a
         # structured-output failure; that failure must never escape the graph
         # (it becomes the answer node's "no structured answer" path).
+        skill_files = await asyncio.to_thread(load_skill_files)
+        inner_input: dict[str, Any] = {
+            "messages": messages,
+            "rubric": RUBRIC,
+            **carried,
+            "files": {**carried["files"], **skill_files},
+        }
         last: dict[str, Any] = {"messages": messages}
-        with collect_summary_steps() as summary_steps:
+        # Snapshot the outer node's context so nested rubric grader trace events
+        # emit on the root stream namespace ``()`` even under ``subgraphs=True``.
+        outer_ctx = contextvars.copy_context()
+
+        def emit_root_custom(payload: Any) -> None:
+            outer_ctx.run(runtime.stream_writer, payload)
+
+        with (
+            collect_summary_steps() as summary_steps,
+            collect_rubric_steps(emit_root_custom) as rubric_steps,
+        ):
             try:
                 # Custom events (trace steps, tool progress) are re-emitted on the
                 # outer graph's stream; a nested astream keeps them to itself.
                 async for mode, chunk in agent.astream(
-                    {"messages": messages, **carried},
+                    inner_input,
                     context=ctx,
                     stream_mode=["values", "custom"],
                 ):
@@ -408,12 +441,13 @@ def build_graph(
             msg_update = new
 
         update: dict[str, Any] = {"messages": msg_update, "draft": draft}
-        # Model calls whose message the thread drops (and summarisation calls
-        # that run outside the thread) still cost tokens: keep them for the
-        # run trace (stripped copies keep their id and usage).
+        # Model calls whose message the thread drops (and summarisation/rubric
+        # calls that run outside the thread) still cost tokens: keep them for
+        # the run trace (stripped copies keep their id and usage).
         kept_ids = {m.id for m in new}
         hidden = [
             *summary_steps,
+            *rubric_steps,
             *(m for m in produced if isinstance(m, AIMessage) and m.id not in kept_ids),
         ]
         if not is_retry:
@@ -435,6 +469,9 @@ def build_graph(
                 continue
             before = carried.get(key)
             after = last[key]
+            if key == "files" and isinstance(after, dict):
+                # Read-only skills are re-seeded every run; omit them from checkpoints.
+                after = {k: v for k, v in after.items() if not k.startswith("/skills/")}
             if key in _CARRIED_DICT_KEYS:
                 if after is not None and after != before:
                     update[key] = after

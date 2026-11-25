@@ -89,6 +89,8 @@ class AnalystState(TypedDict):
     compacted: NotRequired[bool]
     #: in-state files for deepagents' StateBackend (carried across turns).
     files: NotRequired[dict[str, Any]]
+    #: visible plan items from TodoListMiddleware (carried across turns).
+    todos: NotRequired[list[dict[str, Any]]]
     #: deepagents SummarizationMiddleware cursor and offload session id (carried across turns).
     _summarization_event: NotRequired[dict[str, Any] | None]
     _summarization_session_id: NotRequired[str | None]

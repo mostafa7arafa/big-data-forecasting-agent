@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, TypeGuard
 
+from deepagents.middleware.rubric import RUBRIC_GRADER_MESSAGE_SOURCE
 from langchain_core.messages import BaseMessage, HumanMessage, get_notification_metadata
 
 from analyst.background import is_background_notification
@@ -27,6 +28,7 @@ __all__ = [
     "TURN_START_SOURCES",
     "exempt_text",
     "is_compaction_summary",
+    "is_rubric_feedback",
     "is_run_start",
     "is_turn_start",
     "message_text",
@@ -86,11 +88,28 @@ def message_text(message: BaseMessage) -> str:
     )
 
 
+def is_rubric_feedback(message: object) -> bool:
+    """Whether ``message`` is a synthetic revision prompt injected by ``RubricMiddleware``."""
+    if isinstance(message, Mapping):
+        kwargs = message.get("additional_kwargs")
+        return (
+            isinstance(kwargs, Mapping)
+            and kwargs.get("lc_source") == RUBRIC_GRADER_MESSAGE_SOURCE
+        )
+    meta = (
+        get_notification_metadata(message)
+        if hasattr(message, "additional_kwargs")
+        else None
+    )
+    return meta is not None and meta["source"] == RUBRIC_GRADER_MESSAGE_SOURCE
+
+
 def is_turn_start(message: BaseMessage) -> TypeGuard[HumanMessage]:
     """Whether ``message`` starts a user turn (plain or queued; not a worker note)."""
     return (
         isinstance(message, HumanMessage)
         and not is_compaction_summary(message)
+        and not is_rubric_feedback(message)
         and not is_background_notification(message)
         and source_of(message) in TURN_START_SOURCES
     )
@@ -98,7 +117,11 @@ def is_turn_start(message: BaseMessage) -> TypeGuard[HumanMessage]:
 
 def is_run_start(message: BaseMessage) -> TypeGuard[HumanMessage]:
     """Whether ``message`` starts a run: a user/queued question or worker notification."""
-    if not isinstance(message, HumanMessage) or is_compaction_summary(message):
+    if (
+        not isinstance(message, HumanMessage)
+        or is_compaction_summary(message)
+        or is_rubric_feedback(message)
+    ):
         return False
     return is_background_notification(message) or source_of(message) in TURN_START_SOURCES
 

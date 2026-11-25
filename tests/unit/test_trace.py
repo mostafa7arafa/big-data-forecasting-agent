@@ -399,9 +399,11 @@ def test_answer_node_appends_trace_per_turn():
     assert len(records) == 2
     for record in records:
         trace = RunTrace.model_validate(record)
-        # the model call with tools, the tool, then the final (Answer) model
-        # call, which the thread drops but the trace keeps.
-        assert [s.kind for s in trace.steps] == ["model", "tool", "model"]
+        # the model call with tools, the tool, the final (Answer) model call,
+        # then the rubric grader call (the thread drops Answer and grader,
+        # the trace keeps both).
+        assert [s.kind for s in trace.steps] == ["model", "tool", "model", "model"]
+        assert trace.steps[-1].name == "rubric_grader"
         assert trace.verification.label == "verified"
         assert trace.model == get_settings().model  # CTX names no model: the default
     assert RunTrace.model_validate(records[1]).steps[1].id == "c2"
@@ -426,7 +428,7 @@ def test_trace_events_stream_through_the_analyst_graph():
         ]
 
     events = [e for e in asyncio.run(go()) if isinstance(e, dict) and e.get("type") == "trace"]
-    assert [e["event"] for e in events].count("step_finished") == 3  # model, tool, model
+    assert [e["event"] for e in events].count("step_finished") == 4  # model, tool, model, rubric_grader
 
 
 def test_worker_records_its_own_trace():
@@ -495,7 +497,15 @@ def test_trace_keeps_both_answer_calls_on_verify_retry():
     out = _run(build_graph(model=model), {"messages": [HumanMessage("how many events?")]})
     assert out["retries"] == 1
     trace = RunTrace.model_validate(out["trace"][-1])
-    assert [s.kind for s in trace.steps] == ["model", "tool", "model", "model"]
+    assert [s.kind for s in trace.steps] == [
+        "model",
+        "tool",
+        "model",
+        "model",
+        "model",
+        "model",
+    ]
+    assert [s.name for s in trace.steps].count("rubric_grader") == 2
 
 
 def test_worker_trace_uses_the_task_header_model():
@@ -534,7 +544,7 @@ def test_trace_events_with_subgraphs_stream():
         (ns, e) for ns, e in asyncio.run(go()) if isinstance(e, dict) and e.get("type") == "trace"
     ]
     assert all(ns == () for ns, _ in events)
-    assert [e["event"] for _, e in events].count("step_finished") == 3  # model, tool, model
+    assert [e["event"] for _, e in events].count("step_finished") == 4  # model, tool, model, rubric_grader
 
 
 def _with_usage(step, i: int, o: int):
@@ -688,7 +698,7 @@ def test_trace_includes_summarization_model_call(monkeypatch):
         _with_usage(tool_turn(call("query_metrics", COUNT, "c1"), text="Fetch total."), 200, 20),
         _with_usage(cite_total, 250, 30),
     ]
-    model = PricedSummarizingModel(script=script)
+    model = PricedSummarizingModel(script=script, grader_usage=_usage(100, 20))
     graph = build_graph(model=model)
     ctx = AnalystContext(dataset="events", model=LUNA, background=False)
     out = asyncio.run(
@@ -708,10 +718,15 @@ def test_trace_includes_summarization_model_call(monkeypatch):
     assert (summary_steps[0].tokens_in, summary_steps[0].tokens_out) == (500, 80)
     assert summary_steps[0].cost_usd == pytest.approx((500 * 0.10 + 80 * 0.50) / 1e6)
 
-    # 11 tool-turn calls (200/20 each) + 1 final answer call (250/30) + 1 summary call (500/80)
-    assert trace.tokens_in == 11 * 200 + 250 + 500
-    assert trace.tokens_out == 11 * 20 + 30 + 80
+    grader_steps = [s for s in trace.steps if s.kind == "model" and s.name == "rubric_grader"]
+    assert len(grader_steps) == 1
+    assert (grader_steps[0].tokens_in, grader_steps[0].tokens_out) == (100, 20)
+
+    # 11 tool-turn calls (200/20 each) + 1 final answer call (250/30)
+    # + 1 summary call (500/80) + 1 rubric grader call (100/20)
+    assert trace.tokens_in == 11 * 200 + 250 + 500 + 100
+    assert trace.tokens_out == 11 * 20 + 30 + 80 + 20
     assert trace.cost_usd == pytest.approx(
         sum(s.cost_usd for s in trace.steps if s.kind == "model")
     )
-    assert trace.context_tokens == 250  # final agent model call, not the summary step
+    assert trace.context_tokens == 250  # final analyst model call, not summary or grader

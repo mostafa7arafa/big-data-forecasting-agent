@@ -15,10 +15,11 @@ STATUS_LINE_RULE = (
     "you are about to do. No numbers from results in it."
 )
 
-PARALLEL_RULE = (
-    "Independent lookups go in one turn as parallel tool calls; only wait for a "
-    "result when the next call needs it."
-)
+WORKFLOW_POLICY = """\
+## Workflow
+Follow the workflow skills under `/skills/`: `understand` → `plan` → `execute` → \
+`validate`, plus task skills (`explore-data`, `compare`, `forecast`, `explain`) \
+when they match the question. Read a skill before starting that kind of work."""
 
 TOOL_POLICY = """\
 ## Tools
@@ -57,7 +58,7 @@ context fact or quirk id in `fact_ids`: a context fact id from the \
 Without one, describe what happened, not why.
 - When you flag a known data quirk, put its quirk id as listed by \
 `read_knowledge("quirks")` (e.g. "kind:YYYY-MM-DD") in the claim's `fact_ids`.
-- Pick the chart kind from the question: a forecast → `forecast_fan` (several series → `small_multiples` of `forecast_fan` on `unique_id`); a share over time → stacked `area`; a ranking → horizontal `bar` with `top_n`; two time dimensions such as hour × weekday → `heatmap`; a geographic breakdown → `map` when the dataset has geometry; a distribution → `histogram` or `box`; two measures against each other → `scatter`; one headline number → `kpi`. List the chart ids `make_chart` returned in `charts`.
+- List the chart ids `make_chart` returned in `charts`.
 - List any SQL you ran in `sql`.
 - Status sentences are not part of the answer and are never checked."""
 
@@ -100,13 +101,14 @@ def build_system_prompt(
         "## Knowledge",
         "Read what you need with `read_knowledge(topic)`; topics: "
         + ", ".join(TOPICS)
-        + ". Check `quirks` before trusting an odd period.",
+        + ".",
+        "",
+        WORKFLOW_POLICY,
         "",
         TOOL_POLICY,
         "",
         "## Working",
         f"- {STATUS_LINE_RULE}",
-        f"- {PARALLEL_RULE}",
         "",
         BACKGROUND_POLICY if background else INLINE_POLICY,
         "",

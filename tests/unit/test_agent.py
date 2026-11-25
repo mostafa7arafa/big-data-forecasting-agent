@@ -404,7 +404,7 @@ def test_pre_h1_thread_answers():
     assert out["retries"] == 0
     assert out["compacted"] is False
     # Stale hidden message from pre-H1 checkpoint did not bleed into the new run's trace.
-    assert len(out["trace"][-1]["steps"]) == 3  # model, tool, model
+    assert len(out["trace"][-1]["steps"]) == 4  # model, tool, model, rubric_grader
 
 
 def test_dangling_tool_call_repaired():
