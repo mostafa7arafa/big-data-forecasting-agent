@@ -1,8 +1,9 @@
-"""Steer/stop consistency: repairing interrupted threads, cancelling in-flight work.
+"""Stop consistency: repairing interrupted threads and cancelling in-flight work.
 
-Steer is the Agent Server's ``multitask_strategy="interrupt"``, queue is
-``"enqueue"``, stop is run cancel; the backend's part is that the next run
-starts from a consistent thread and a cancelled run's work actually stops.
+A steer joins the running run through the inbox (see ``test_steer_inbox``).
+Queue is ``multitask_strategy="enqueue"``. Stop is run cancel. The backend's
+part here is that the next run starts from a consistent thread and a cancelled
+run's work actually stops.
 """
 
 import asyncio
@@ -32,7 +33,7 @@ from tests.unit.test_graph import (  # noqa: F401 - the autouse fixture
 
 
 def dangling_history() -> list[BaseMessage]:
-    """A steered thread: the first run stopped mid-tool, then a new question."""
+    """A stopped thread: the first run died mid-tool, then a new question."""
     return [
         HumanMessage("how many events?", id="q1"),
         AIMessage(

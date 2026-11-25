@@ -14,9 +14,10 @@
 //     the graph compiles with langgraph's CustomTransformer (src/analyst/graph.py).
 //   - The protocol's `values` events strip additional_kwargs from messages, so turns
 //     are read from GET /threads/{id}/state (see `pull` below), not stream.values.
-//   - multitaskStrategy "interrupt" is sent to the server as is (it cancels the running
-//     run); "enqueue" is a server-side queue here (`queue: "server"`), so a queued
-//     question survives a reload.
+//   - A steer while a run is active is written to the Agent Server inbox
+//     (["inbox", threadId]); it does not cancel the run. With no run active, steer
+//     is a normal new question. "enqueue" is a server-side queue (`queue: "server"`),
+//     so a queued question survives a reload.
 import { computed, nextTick, onScopeDispose, shallowRef, watch, type Ref } from "vue";
 import { useChannelEffect, useStream, useSubmissionQueue } from "@langchain/vue";
 import type { RunTrace } from "../lib/trace";
@@ -32,13 +33,14 @@ export const AWAIT_RUN_MS = 30_000;
 export type Strategy = "interrupt" | "enqueue" | undefined;
 
 export function strategyOf(mode: SubmitMode): Strategy {
-  return mode === "steer" ? "interrupt" : mode === "queue" ? "enqueue" : undefined;
+  return mode === "queue" ? "enqueue" : undefined;
 }
 
 /** A question sent but not yet in the thread's state. `id` is the message id it was
  * sent with (and its turn's id, so the card keeps its state when it settles); `seen`
- * holds the ids of the questions the state held when it was sent. */
-export type Pending = { id: string; text: string; seen: string[] };
+ * holds the ids of the questions the state held when it was sent. A steer while a
+ * run is active uses `source: "steer"` and the same id the inbox item was stored under. */
+export type Pending = { id: string; text: string; seen: string[]; source?: "steer" };
 
 const questionsIn = (messages: Message[]) =>
   messages.filter((m) => m.type === "human" && !isInternalHuman(m) && notificationTaskId(m) === null);
@@ -60,17 +62,26 @@ export function pendingOf(text: string, state: ThreadValues | null, id: string =
  * identity, not by position, survives a compaction that replaced the earlier turns. */
 export function settlePending(pending: Pending[], messages: Message[]): Pending[] {
   const questions = questionsIn(messages);
+  const ids = new Set(messages.flatMap((m) => (m.id ? [m.id] : [])));
   return pending.filter(
     (p) =>
-      !questions.some(
-        (m) => m.id === p.id || (textOf(m.content).trim() === p.text && !(m.id && p.seen.includes(m.id))),
-      ),
+      !ids.has(p.id) &&
+      !questions.some((m) => textOf(m.content).trim() === p.text && !(m.id && p.seen.includes(m.id))),
   );
 }
 
 /** The state's messages with the pending questions after them. */
 export function withPending(messages: Message[], pending: Pending[]): Message[] {
-  return pending.length ? [...messages, ...pending.map((p) => ({ type: "human", content: p.text, id: p.id }))] : messages;
+  if (!pending.length) return messages;
+  return [
+    ...messages,
+    ...pending.map((p) => ({
+      type: "human",
+      content: p.text,
+      id: p.id,
+      ...(p.source ? { additional_kwargs: { source: p.source } } : {}),
+    })),
+  ];
 }
 
 /** A custom event's chunk. langgraph-api 0.18 sends the writer's chunk itself as
@@ -186,9 +197,8 @@ export function useAgent(opts: UseAgentOptions) {
   );
   /** Stop was pressed: the run's turn reads interrupted at once, not when the cancel lands. */
   const stopped = shallowRef(false);
-  /** A question was sent and its run has not started streaming yet. A steer cancels the
-   * running run first, and the stream attaches to the new one seconds later; meanwhile
-   * the new question is in progress, not interrupted. Capped, so it never spins forever. */
+  /** A question was sent and its run has not started streaming yet. Capped, so it
+   * never spins forever. */
   const awaitingRun = shallowRef(false);
   let awaitTimer: ReturnType<typeof setTimeout> | null = null;
   const setAwaiting = (on: boolean) => {
@@ -268,7 +278,7 @@ export function useAgent(opts: UseAgentOptions) {
     // A run ended. If a sent question is still waiting for its run, ask the server
     // whether any run is still pending or running on the thread: none means the wait
     // is over (its run came and went without the stream showing a fresh start); one
-    // means a steer's hand-over, so the wait stays.
+    // means the next run is already queued, so the wait stays.
     if (awaitingRun.value) void settleAwaiting();
   });
   async function settleAwaiting() {
@@ -322,8 +332,11 @@ export function useAgent(opts: UseAgentOptions) {
     const v = serverState.value ?? {};
     const messages = withPending(Array.isArray(v.messages) ? v.messages : [], pending.value);
     const out = turnsFrom(messages, Array.isArray(v.trace) ? v.trace : []);
-    // The last question of a run still streaming is not interrupted: it is in progress.
+    // A steer joins the open turn. Show its text until the thread stores that message id.
+    const notes = pending.value.filter((p) => p.source === "steer").map((p) => p.text);
     const last = out.at(-1);
+    if (last && notes.length) last.question = [last.question, ...notes].filter(Boolean).join("\n");
+    // The last question of a run still streaming is not interrupted: it is in progress.
     if (last && last.answer === null && busy.value && !stopped.value) last.interrupted = false;
     return out;
   });
@@ -359,6 +372,28 @@ export function useAgent(opts: UseAgentOptions) {
     const ctx = opts.context();
     if (!ctx) {
       localError.value = "No dataset and model for this thread yet.";
+      return;
+    }
+    const runActive = (stream.isLoading.value && failure.value === null) || awaitingRun.value;
+    if (mode === "steer" && runActive) {
+      const entry: Pending = { ...pendingOf(question, serverState.value), source: "steer" };
+      const messages = Array.isArray(serverState.value?.messages) ? serverState.value.messages : [];
+      const pendingQuestion = [...pending.value].reverse().find((p) => p.source !== "steer");
+      const alreadyInState = questionsIn(messages).some((m) => m.id === pendingQuestion?.id);
+      const lastQuestion = [...questionsIn(messages)].reverse().find((m) => m.id);
+      const turnId = (pendingQuestion && !alreadyInState ? pendingQuestion.id : lastQuestion?.id) ?? pendingQuestion?.id;
+      try {
+        await stream.client.store.putItem(["inbox", threadId], entry.id, {
+          id: entry.id,
+          text: question,
+          created_at: new Date().toISOString(),
+          ...(turnId ? { turn_id: turnId } : {}),
+        });
+      } catch (e) {
+        localError.value = messageOf(e);
+        return;
+      }
+      pending.value = [...pending.value, entry];
       return;
     }
     const multitaskStrategy = strategyOf(mode);

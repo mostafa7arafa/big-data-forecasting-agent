@@ -71,12 +71,16 @@ export function compactedIn(messages: Message[]): boolean {
   return messages.some(isCompactionSummary);
 }
 
+/** Sources that start a user question. `queue` is a steer that arrived after the
+ * answer; `continue` resumes a turn the user asked to go on with. */
+const QUESTION_SOURCES = new Set(["queue", "continue"]);
+
 /** A human message the graph injected that is not a question: an internal prompt
- * (`source`: plan, verification retry) or a marked message such as the compaction
- * digest (`lc_source` other than a task notification). */
+ * (`source`: plan, verification retry, steer) or a marked message such as the
+ * compaction digest (`lc_source` other than a task notification). */
 export function isInternalHuman(m: Message): boolean {
   const kw = m.additional_kwargs ?? {};
-  if (typeof kw.source === "string") return true;
+  if (typeof kw.source === "string" && !QUESTION_SOURCES.has(kw.source)) return true;
   return typeof kw.lc_source === "string" && kw.lc_source !== "async_subagent";
 }
 

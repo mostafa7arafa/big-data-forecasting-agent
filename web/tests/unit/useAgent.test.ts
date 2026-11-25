@@ -46,10 +46,24 @@ describe("pending questions", () => {
 });
 
 describe("strategyOf", () => {
-  it("steer interrupts, queue enqueues, new uses the default", () => {
-    expect(strategyOf("steer")).toBe("interrupt");
+  it("queue enqueues; steer and new use the default (steer joins via the inbox)", () => {
+    expect(strategyOf("steer")).toBeUndefined();
     expect(strategyOf("queue")).toBe("enqueue");
     expect(strategyOf("new")).toBeUndefined();
+  });
+});
+
+describe("steer pending", () => {
+  it("settles when the thread holds the steer message id, even though that message is not a question", () => {
+    const p = { ...pendingOf("only Manhattan", { messages: [q1] }), source: "steer" as const };
+    const held: Message = {
+      type: "human",
+      content: "only Manhattan",
+      id: p.id,
+      additional_kwargs: { source: "steer" },
+    };
+    expect(settlePending([p], [q1, held])).toEqual([]);
+    expect(turnsFrom(withPending([q1], [p]), []).map((t) => t.question)).toEqual(["Trips last month?"]);
   });
 });
 
@@ -87,6 +101,7 @@ function makeStream() {
     client: {
       threads: { getState: vi.fn(async () => ({ values: { messages: [], trace: [] } })) },
       runs: { list: vi.fn(async () => [{ run_id: "r-live" }]), cancel: vi.fn(async () => {}) },
+      store: { putItem: vi.fn(async () => {}) },
     },
   };
 }
@@ -124,7 +139,8 @@ describe("useAgent", () => {
     // The message carries the id of its pending turn (final review I1/M3: stable turn keys).
     expect(input).toEqual({ messages: [{ type: "human", content: "Trips next month?", id: expect.any(String) }] });
     expect(options.config).toEqual({ configurable: { dataset: "demo", cutoff: "2025-06-30", model: "p:m1" } });
-    expect(options.multitaskStrategy).toBe("interrupt");
+    expect(options.multitaskStrategy).toBeUndefined();
+    expect("multitaskStrategy" in options).toBe(false);
     expect(options.threadId).toBe("t1");
 
     await agent.submit("Then April?", "queue");
@@ -223,58 +239,58 @@ describe("useAgent", () => {
     await stopping;
   });
 
-  it("steer marks the running turn interrupted at once; the new question streams", async () => {
+  it("a steer while a run is active writes the inbox and keeps the open turn", async () => {
     const { agent } = setup();
     await flushPromises();
     h.stream.isLoading.value = true;
     await agent.submit("Trips?", "new");
+    const submits = h.stream.submit.mock.calls.length;
     await agent.submit("By region instead", "steer");
     await nextTick();
+    expect(h.stream.submit.mock.calls.length).toBe(submits);
+    const [namespace, key, value] = h.stream.client.store.putItem.mock.calls[0];
+    const questionId = h.stream.submit.mock.calls[0][0].messages[0].id;
+    expect(namespace).toEqual(["inbox", "t1"]);
+    expect(key).toEqual(expect.any(String));
+    expect(value).toMatchObject({ id: key, text: "By region instead", turn_id: questionId });
+    expect(value.created_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
     const turns = agent.turns.value;
-    expect(turns.map((t) => t.question)).toEqual(["Trips?", "By region instead"]);
-    expect(turns[0]!.interrupted).toBe(true);
-    expect(turns[1]!.interrupted).toBe(false);
+    expect(turns).toHaveLength(1);
+    expect(turns[0]!.question).toBe("Trips?\nBy region instead");
+    expect(turns[0]!.interrupted).toBe(false);
+    expect(turns[0]!.id).not.toBe(key);
   });
 
-  it("a steered question stays in progress while the cancelled run hands over to its run", async () => {
-    vi.useFakeTimers();
-    try {
-      const { agent } = setup();
-      await flushPromises();
-      h.stream.isLoading.value = true;
-      await agent.submit("Trips?", "new");
-      await agent.submit("By region instead", "steer");
-      // The server cancels the first run; the stream is idle until the new run attaches,
-      // which the server already lists as pending.
-      h.stream.client.runs.list.mockResolvedValueOnce([{ run_id: "r-new", status: "pending" }]);
-      h.stream.isLoading.value = false;
-      await flushPromises();
-      expect(agent.turns.value.at(-1)!.interrupted).toBe(false);
-      h.stream.isLoading.value = true;
-      await nextTick();
-      h.stream.isLoading.value = false;
-      await flushPromises();
-      // Its run came and went with no answer in the state: now it is interrupted.
-      expect(agent.turns.value.at(-1)!.interrupted).toBe(true);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("a steer whose run streams without a gap stops waiting when its run ends (no 30 s hold)", async () => {
+  it("a steer tags the question already stored on the open turn", async () => {
+    h.stream.client.threads.getState.mockResolvedValue({
+      values: { messages: [{ type: "human", content: "Trips?", id: "q-open" }], trace: [] },
+    });
     const { agent } = setup();
     await flushPromises();
     h.stream.isLoading.value = true;
-    await nextTick();
+    await agent.submit("By region instead", "steer");
+    expect(h.stream.client.store.putItem.mock.calls[0][2].turn_id).toBe("q-open");
+  });
+
+  it("a steer settles when the thread stores that message id, and the turn is not a new question", async () => {
+    const { agent } = setup();
+    await flushPromises();
+    h.stream.isLoading.value = true;
     await agent.submit("Trips?", "new");
     await agent.submit("By region instead", "steer");
-    // The stream never dropped: the steered run ran and ended without an answer.
-    h.stream.client.runs.list.mockResolvedValue([{ run_id: "r-new", status: "interrupted" }]);
+    const steerId = h.stream.client.store.putItem.mock.calls[0][1];
     h.stream.client.threads.getState.mockResolvedValue({
-      values: { messages: [{ type: "human", content: "Trips?", id: "1" }, { type: "human", content: "By region instead", id: "2" }], trace: [] },
+      values: {
+        messages: [
+          { type: "human", content: "Trips?", id: "1" },
+          { type: "human", content: "By region instead", id: steerId, additional_kwargs: { source: "steer" } },
+        ],
+        trace: [],
+      },
     });
     h.stream.isLoading.value = false;
     await flushPromises();
+    expect(agent.turns.value.map((t) => t.question)).toEqual(["Trips?"]);
     expect(agent.busy.value).toBe(false);
     expect(agent.turns.value.at(-1)!.interrupted).toBe(true);
   });

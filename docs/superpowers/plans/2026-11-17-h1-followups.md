@@ -852,3 +852,35 @@ Same 10 ids, live, cost summed from each run's trace (so grader and summariser c
 | After Task 6b (no grader, core workflow in the cached prompt, 4 task skills) | $0.001565 | **+15.4%** | 4/10 |
 
 Where the +259% came from: the rubric grader (uncached, ~45–52% of cost, re-run on every verify retry), 2–6 `read_file` turns per question to read skills, repeated `write_todos`. Owner ruling (2026-11-25): trim and re-measure. After the trim the rebuild is under the +25% bar; Ruling H1-R1 stands. Verified dropped by one (a022); Task 10 (verifier false alarms) and Task 11's full eval decide whether that is noise.
+
+## Ruling H1-R3: claim is an in-process lock
+
+Task 8. A steer is claimed by delete-if-present: a module-level `asyncio.Lock` per thread id around `aget` + `adelete` in `analyst.steer.claim`. The map is a `weakref.WeakValueDictionary` (get and set are synchronous, so no guard lock). That is enough for the single-process Agent Server. A multi-process deployment needs a store-level compare-and-delete so two processes cannot both observe the same inbox item. Do not treat the asyncio lock as correct once more than one server process can drain the same store.
+
+## Ruling H1-R5: each inbox item targets a turn
+
+Task 8 fix round 1. An inbox item is `{id, text, created_at, turn_id}`. `turn_id` is the message id of the question that starts the turn being steered. `SteerInbox` drains only items whose `turn_id` equals that id (`analyst.turns.turn_start_index`). A missing or different `turn_id` is never drained. The analyst node sweeps those items at the start of the run, before the inner agent, and `deliver_leftovers` queues anything still in the inbox. Both paths claim the item and start one `source: "queue"` run. A converted item is never applied as a steer message. An item for a finished turn waits until the thread's next run, then is queued: never dropped, never applied to the wrong turn.
+
+A `runs.create` that succeeded but whose client call timed out, followed by the put-back, can enqueue the same text twice (at-least-once). The claim still lets only one owner delete the item; the duplicate is the timeout, not a second claim.
+
+A settled steer's text is not shown on the turn yet. While the steer is pending, the dashboard appends it to the open question. Once the message id lands, `source: "steer"` stays internal. Tagging that text in the turn is W3.
+
+## Task 8 live check
+
+`uv run langgraph dev --no-browser --no-reload --port 2127` (PID 1731463, stopped with `kill 1731463`). `GET /ok` returned 200.
+
+Mid-run steer on thread `01a210bf-8e12-704b-8d55-7284a275a066`. A count question was streaming; after `query_metrics` started, the client wrote inbox item `live-mid`. The run emitted:
+
+```text
+steer-event {"type": "steer", "id": "live-mid", "status": "delivered"}
+```
+
+The steer message was persisted with that id (`source: steer`), and the final answer was:
+
+```text
+The dataset contains 161,781,771 records in total. PINEAPPLE
+
+Verified
+```
+
+A second item written only once the answer text was already on the stream stayed in the inbox (`live-late`). The run had already passed `deliver_leftovers`, so no queued run appeared. Writing the second item earlier, while the model still had another call to make, delivered it into that same run (`status: delivered`) instead of queueing it. The enqueue path is pinned by `tests/unit/test_steer_inbox.py` (`test_steer_after_last_model_call_queues_once`, `test_steer_during_verify_queues`): one `runs.create` with `multitask_strategy="enqueue"` and `source: "queue"`.

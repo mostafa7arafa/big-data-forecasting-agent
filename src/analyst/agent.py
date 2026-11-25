@@ -100,6 +100,7 @@ from analyst.middleware.dedupe import DedupeReadCalls
 from analyst.prompts import build_system_prompt
 from analyst.providers.catalog import model_info, model_spec_of
 from analyst.state import Answer
+from analyst.steer import SteerInbox
 from analyst.tools import DATA_TOOLS
 from analyst.trace.build import STAMP_KEY
 from analyst.trace.middleware import atimed_model_call
@@ -465,6 +466,8 @@ def build_analyst_agent(
     # 8. AsyncSubAgentMiddleware + BackgroundGuard — background worker tools.
     # 9. analyst_budget() — soft budget notes (40/25) + hard guard (150/60, end).
     # 10. extra_middleware — caller and later-task extensions.
+    # 11. SteerInbox — drains the steer inbox before each model call. Analyst
+    #     only: the background worker and helpers do not get this middleware.
     middleware: list[AgentMiddleware] = [
         FilesystemMiddleware(backend=backend, tools=list(FS_TOOLS)),
         SummarizationMiddleware(
@@ -486,6 +489,7 @@ def build_analyst_agent(
         BackgroundGuard(settings.max_background_tasks),
         *analyst_budget(),
         *extra_middleware,
+        SteerInbox(),
     ]
 
     return create_deep_agent(

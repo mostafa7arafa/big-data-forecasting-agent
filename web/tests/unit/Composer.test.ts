@@ -89,8 +89,8 @@ describe("Composer", () => {
     expect(w.text()).toContain("Waiting for the server's datasets and models.");
   });
 
-  it("maps steer to multitaskStrategy interrupt and queue to enqueue", () => {
-    expect(strategyOf("steer")).toBe("interrupt");
+  it("maps queue to enqueue; steer is not an interrupt strategy", () => {
+    expect(strategyOf("steer")).toBeUndefined();
     expect(strategyOf("queue")).toBe("enqueue");
     expect(strategyOf("new")).toBeUndefined();
   });

@@ -61,6 +61,22 @@ describe("turnsFrom", () => {
     expect(turns.map((t) => t.question)).toEqual(["q1", "q2"]);
     expect(turns[1]!.answer!.narrative).toBe("A2");
   });
+  it("a queued question is its own turn, with its own answer", () => {
+    const turns = turnsFrom(
+      [
+        human("q1", "1"),
+        ai("A1", { additional_kwargs: { analyst_answer: { ...answer, narrative: "A1" } } }),
+        { type: "human", content: "steer for q1", id: "q", additional_kwargs: { source: "queue" } },
+        ai("A2", { additional_kwargs: { analyst_answer: { ...answer, narrative: "A2" } } }),
+        { type: "human", content: "go on", id: "c", additional_kwargs: { source: "continue" } },
+        ai("A3", { additional_kwargs: { analyst_answer: { ...answer, narrative: "A3" } } }),
+      ],
+      [],
+    );
+    expect(turns).toHaveLength(3);
+    expect(turns.map((t) => t.question)).toEqual(["q1", "steer for q1", "go on"]);
+    expect(turns.map((t) => t.answer!.narrative)).toEqual(["A1", "A2", "A3"]);
+  });
   it("a background task's notification opens its own result turn, keyed by the task id", () => {
     const note: Message = {
       type: "human",

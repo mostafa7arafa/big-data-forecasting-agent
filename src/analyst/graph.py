@@ -1,4 +1,4 @@
-"""The analyst graph: analyst -> verify -> answer, served by ``langgraph dev``.
+"""The analyst graph: analyst -> verify -> answer -> deliver_leftovers.
 
 The module-level ``graph`` imports without API keys or ``ANALYST_DATASET``:
 the model, dataset, cutoff and background flag are all resolved per run from
@@ -40,6 +40,7 @@ from langgraph.stream import CustomTransformer
 from langgraph.types import Command
 from pydantic import ValidationError
 
+from analyst import steer as steer_mod
 from analyst.agent import (
     build_analyst_agent,
     collect_summary_steps,
@@ -345,6 +346,8 @@ def build_graph(
     model: BaseChatModel | None = None,
     extra_middleware: list | None = None,
     agent_factory: AgentFactory | None = None,
+    store: Any | None = None,
+    checkpointer: Any | None = None,
 ) -> CompiledStateGraph:
     """Compile the analyst graph.
 
@@ -353,7 +356,9 @@ def build_graph(
     the inner agent with :func:`analyst.agent.build_analyst_agent`; a given
     factory receives the model, the run's context (model, dataset, cutoff,
     background; no ``question_id``, since the agent is cached across questions)
-    and ``extra_middleware``.
+    and ``extra_middleware``. ``store`` and ``checkpointer`` default to
+    ``None`` so the Agent Server injects its own; tests pass an in-memory
+    store and saver.
     """
     extra = list(extra_middleware or [])
     factory = agent_factory or build_analyst_agent
@@ -421,6 +426,19 @@ def build_graph(
         # structured-output failure; that failure must never escape the graph
         # (it becomes the answer node's "no structured answer" path).
         skill_files = await asyncio.to_thread(load_skill_files)
+        # Steers for a finished or untagged turn are queued before the model
+        # runs, so they cannot be drained into this question. The inner agent
+        # reads the same store from the run config.
+        configurable = dict((config or {}).get("configurable") or {})
+        thread_id = configurable.get("thread_id")
+        if runtime.store is not None and thread_id:
+            await steer_mod.queue_foreign(
+                runtime.store,
+                str(thread_id),
+                steer_mod.open_turn_id(raw_messages),
+                configurable=configurable,
+                writer=runtime.stream_writer,
+            )
         inner_input: dict[str, Any] = {
             "messages": messages,
             **carried,
@@ -648,16 +666,43 @@ def build_graph(
             "trace": [trace.model_dump(mode="json")],
         }
 
+    async def deliver_leftovers(
+        state: AnalystState, runtime: Runtime[AnalystContext], config: RunnableConfig
+    ) -> dict:
+        """Queue inbox items that arrived after the last model call."""
+        del state
+        store = runtime.store
+        configurable = dict((config or {}).get("configurable") or {})
+        thread_id = configurable.get("thread_id")
+        if store is None or not thread_id:
+            return {}
+        await steer_mod.queue_remaining(
+            store,
+            str(thread_id),
+            configurable=configurable,
+            writer=runtime.stream_writer,
+        )
+        return {}
+
     builder = StateGraph(AnalystState, context_schema=AnalystContext)
     builder.add_node("analyst", analyst)
     builder.add_node("verify", verify)
     builder.add_node("answer", answer)
+    builder.add_node("deliver_leftovers", deliver_leftovers)
     builder.add_edge(START, "analyst")
     builder.add_edge("analyst", "verify")
-    builder.add_edge("answer", END)
+    builder.add_edge("answer", "deliver_leftovers")
+    builder.add_edge("deliver_leftovers", END)
     # Protocol v2 runs stream through a transformer mux whose built-ins omit
     # "custom"; without this the trace and progress events never reach the UI.
-    return builder.compile(name="analyst", transformers=[CustomTransformer])
+    compile_kwargs: dict[str, Any] = {}
+    if store is not None:
+        compile_kwargs["store"] = store
+    if checkpointer is not None:
+        compile_kwargs["checkpointer"] = checkpointer
+    return builder.compile(
+        name="analyst", transformers=[CustomTransformer], **compile_kwargs
+    )
 
 
 graph = build_graph()
