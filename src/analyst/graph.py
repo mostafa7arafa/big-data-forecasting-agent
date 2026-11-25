@@ -94,12 +94,15 @@ ASYNC_TASK_TOOLS: list[str] = sorted(ASYNC_TASK_TOOL_NAMES)
 _CARRIED_KEYS = (
     "async_tasks",
     "background_contexts",
+    "dedupe_cache",
     "files",
     "todos",
     "_summarization_event",
     "_summarization_session_id",
 )
-_CARRIED_DICT_KEYS = frozenset({"async_tasks", "background_contexts", "files"})
+_CARRIED_DICT_KEYS = frozenset(
+    {"async_tasks", "background_contexts", "dedupe_cache", "files"}
+)
 
 RETRY_TEXT = (
     "Verification failed: {problems}. Fix the answer: cite handles for every "

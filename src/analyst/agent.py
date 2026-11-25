@@ -93,6 +93,7 @@ from analyst.data.registry import get_service
 from analyst.middleware import analyst_middleware
 from analyst.middleware.ask_user import AskUserMiddleware
 from analyst.middleware.cost import OpenRouterCost, _with_cost
+from analyst.middleware.dedupe import DedupeReadCalls
 from analyst.prompts import build_system_prompt
 from analyst.providers.catalog import model_info, model_spec_of
 from analyst.state import Answer
@@ -456,11 +457,14 @@ def build_analyst_agent(
     #    LangGraph interrupt (analyst-only; not registered on the background worker).
     # 6. RubricMiddleware — self-check before finishing when ``rubric`` is in state;
     #    grader calls are traced and costed via ``grader_middleware``.
-    # 7. ModelRetryMiddleware / ToolRetryMiddleware — transient retries; model
+    # 7. DedupeReadCalls — per-turn cache for identical read-only data calls
+    #    (analyst-only; inside TraceMiddleware so deduped calls stay in the trace,
+    #    outside ToolRetryMiddleware so repeats skip retry wrappers).
+    # 8. ModelRetryMiddleware / ToolRetryMiddleware — transient retries; model
     #    retries skip StructuredOutputError and re-raise on exhaustion.
-    # 8. AsyncSubAgentMiddleware + BackgroundGuard — background worker tools.
-    # 9. runaway_guard() — temporary call limits until Task 7 replaces them.
-    # 10. extra_middleware — caller and later-task extensions.
+    # 9. AsyncSubAgentMiddleware + BackgroundGuard — background worker tools.
+    # 10. runaway_guard() — temporary call limits until Task 7 replaces them.
+    # 11. extra_middleware — caller and later-task extensions.
     middleware: list[AgentMiddleware] = [
         FilesystemMiddleware(backend=backend, tools=list(FS_TOOLS)),
         SummarizationMiddleware(
@@ -475,6 +479,7 @@ def build_analyst_agent(
         TodoListMiddleware(),
         AskUserMiddleware(),
         rubric_middleware,
+        DedupeReadCalls(),
         ModelRetryMiddleware(on_failure="error", retry_on=_retry_model_error),
         ToolRetryMiddleware(),
         AsyncSubAgentMiddleware(async_subagents=[WORKER]),

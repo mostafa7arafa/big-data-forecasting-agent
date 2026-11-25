@@ -1,6 +1,7 @@
 """Answer schema and graph state shared by the agent, verifier and UI."""
 
 import operator
+from collections.abc import Mapping
 from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from langgraph.graph.message import add_messages
@@ -68,6 +69,34 @@ def _merge_tasks(
     return {**(existing or {}), **(update or {})}
 
 
+def merge_dedupe_cache(
+    existing: dict[str, Any] | None,
+    update: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """State reducer for ``dedupe_cache``.
+
+    Merges parallel tool updates within the same turn (preserving the earliest
+    cached entry per key) and replaces the cache when ``update["turn"]`` differs
+    from ``existing["turn"]``.
+    """
+    if not isinstance(update, Mapping) or "turn" not in update:
+        return dict(existing) if isinstance(existing, Mapping) else {}
+    update_turn = update["turn"]
+    raw_calls = update.get("calls")
+    update_calls = raw_calls if isinstance(raw_calls, Mapping) else {}
+    if (
+        isinstance(existing, Mapping)
+        and "turn" in existing
+        and existing["turn"] == update_turn
+    ):
+        existing_calls = existing.get("calls")
+        merged_calls = dict(existing_calls) if isinstance(existing_calls, Mapping) else {}
+        for key, entry in update_calls.items():
+            merged_calls.setdefault(key, entry)
+        return {"turn": update_turn, "calls": merged_calls}
+    return {"turn": update_turn, "calls": dict(update_calls)}
+
+
 class AnalystState(TypedDict):
     messages: Annotated[list, add_messages]
     draft: Answer | None
@@ -78,6 +107,8 @@ class AnalystState(TypedDict):
     async_tasks: NotRequired[Annotated[dict[str, Any], _merge_tasks]]
     #: task id -> {"dataset", "cutoff"} each background task started under.
     background_contexts: NotRequired[Annotated[dict[str, Any], _merge_tasks]]
+    #: per-turn read-call dedupe cache: {"turn": <question msg id>, "calls": {...}}.
+    dedupe_cache: NotRequired[Annotated[dict[str, Any], merge_dedupe_cache]]
     #: this turn's woken task context (a run started by a notification), or None.
     wake_context: NotRequired[dict[str, Any] | None]
     #: one RunTrace dict per answered run (analyst.trace), appended by ``answer``.
