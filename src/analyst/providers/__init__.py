@@ -1,7 +1,9 @@
 """One factory for every chat model the analyst can run on.
 
 A model spec is ``"<provider>:<model id>"`` with provider in ``openai``,
-``openrouter`` or ``nanogpt``. The spec defaults to ``ANALYST_MODEL``; keys
+``openrouter`` or ``nanogpt``. An ``openrouter`` id may end in ``@<effort>``
+(``@none``, ``@low``...) to set how much the model thinks; without it the
+provider's own default applies. The spec defaults to ``ANALYST_MODEL``; keys
 come from the environment through :class:`analyst.config.Settings`. Building a
 model never touches the network — only the first call does. OpenAI models
 whose catalogue entry (``config/models.yaml``) sets ``reasoning_summary`` run
@@ -27,6 +29,9 @@ _KEY_ENV = {
 
 PROVIDERS = tuple(_KEY_ENV)
 
+#: thinking efforts ChatOpenRouter accepts.
+_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+
 
 def _parse(spec: str) -> tuple[str, str]:
     provider, _, model_id = spec.partition(":")
@@ -48,6 +53,18 @@ def _parse(spec: str) -> tuple[str, str]:
     return provider, model_id
 
 
+def _split_effort(provider: str, model_id: str, spec: str) -> tuple[str, str | None]:
+    model_id, at, effort = model_id.partition("@")
+    if not at:
+        return model_id, None
+    if provider != "openrouter" or effort not in _EFFORTS:
+        raise InvalidRequestError(
+            f"cannot set thinking effort {effort!r} in spec {spec!r}",
+            hint="only openrouter models take one: @" + ", @".join(_EFFORTS),
+        )
+    return model_id, effort
+
+
 def _api_key(settings: Settings, provider: str) -> str:
     secret = getattr(settings, f"{provider}_api_key")
     if secret is None or not secret.get_secret_value():
@@ -66,6 +83,7 @@ def get_model(
     settings = get_settings() if settings is None else settings
     full = settings.model if spec is None else spec
     provider, model_id = _parse(full)
+    model_id, effort = _split_effort(provider, model_id, full)
     api_key = _api_key(settings, provider)
     # Loads the catalogue for every provider: the live trace prices from it
     # without touching the disk (``cached_model_info``).
@@ -73,7 +91,12 @@ def get_model(
     meta = {MODEL_SPEC_KEY: full}
 
     if provider == "openrouter":
-        return ChatOpenRouter(model=model_id, api_key=api_key, metadata=meta)
+        return ChatOpenRouter(
+            model=model_id,
+            api_key=api_key,
+            reasoning={"effort": effort} if effort else None,
+            metadata=meta,
+        )
     if provider == "nanogpt":
         return ChatOpenAI(
             model=model_id, base_url=settings.nanogpt_base_url, api_key=api_key,

@@ -22,3 +22,24 @@
     cached_input: 0.01
     output: 0.50
   reasoning_summary: true
+
+# openrouter:deepseek/deepseek-v4.1-flash-1214
+#   context_window and prices: https://openrouter.ai/api/v1/models, read
+#     2026-12-24. A trace uses the cost OpenRouter reports for each call when it
+#     has one; these prices are the fallback.
+#   "@none" and "@low" set the thinking effort. Without either, the model's own
+#     default is "high", so only these two are listed.
+- spec: openrouter:deepseek/deepseek-v4.1-flash-1214@none
+  label: DeepSeek V4.1 Flash (no thinking)
+  context_window: 1048576
+  prices:
+    input: 0.02
+    cached_input: 0.018
+    output: 0.10
+- spec: openrouter:deepseek/deepseek-v4.1-flash-1214@low
+  label: DeepSeek V4.1 Flash (low thinking)
+  context_window: 1048576
+  prices:
+    input: 0.02
+    cached_input: 0.018
+    output: 0.10
