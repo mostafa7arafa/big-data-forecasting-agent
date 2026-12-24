@@ -11,8 +11,11 @@
 // significant digits and no thousands separator ("12 months", "3 weeks").
 // Exception: a 4-digit token in 1900..2100 with no suffix beside a month name is a year.
 // Ranges: in "a–b unit" or "a to b unit" ("3.83–4.31 million", "3.83-4.31M") the bare
-// lower bound shares the upper bound's unit, then the rule above applies to it. A "%"
-// is never passed on.
+// lower bound shares the upper bound's unit, then the rule above applies to it. This is
+// the server's rule (verify/numbers.py `_extract`): the bounds have the same number of
+// decimals, a < b, and the join is a hyphen, an en dash or "to". Whole numbers take the
+// dash without spaces only, and an em dash never joins, so the label in "Group 4 - 9M"
+// or "Group 2 — 8.1M" stays a label. A "%" is never passed on, nor a unit to a year.
 
 import type { Claim } from "./turns";
 
@@ -39,43 +42,58 @@ function matches(digits: string, unit: string | undefined, values: number[]): bo
   if (unit === "%") return false;
   if (!unit && !digits.includes(",") && digits.replace(/[.,]/g, "").replace(/^0+/, "").length < 3) return false;
   const shown = Number(digits.replace(/,/g, ""));
-  const decimals = digits.includes(".") ? digits.length - digits.indexOf(".") - 1 : 0;
+  const decimals = decimalsOf(digits);
   const scale = unit ? UNITS[unit] ?? 1 : 1;
   return values.some((v) => Number.isFinite(v) && Number((v / scale).toFixed(decimals)) === shown);
 }
 
-const RANGE_JOIN = /^\s*(?:[–—-]|to)\s*$/;
+const RANGE_JOIN = /^(?:[–-]|\s+to\s+)\$?$/i;
+// "3.42 –3.80M": a dash after a space and against the digits is a sign, not a join.
+const RANGE_JOIN_DECIMAL = /^(?:[–-]\s*|\s+[–-]\s+|\s+to\s+)\$?$/i;
 
-/** The unit a bare lower bound shares with the bound right after it, joined by a dash or "to". */
-function rangeUnit(text: string, end: number, next: RegExpMatchArray | undefined): string | undefined {
-  if (!next) return undefined;
-  const unit = next[2] ?? next[4];
-  if (!unit || unit === "%") return undefined;
-  return RANGE_JOIN.test(text.slice(end, next.index!)) ? unit : undefined;
+const decimalsOf = (digits: string) => (digits.includes(".") ? digits.length - digits.indexOf(".") - 1 : 0);
+
+/** The unit a bare lower bound shares with the bound right after it, when the two are a range. */
+function rangeUnit(text: string, low: RegExpMatchArray, high: RegExpMatchArray | undefined): string | undefined {
+  const unit = high?.[2] ?? high?.[4];
+  if (!high || !unit || unit === "%") return undefined;
+  const [a, b] = [low[1]!, high[1]!];
+  if (a.includes(",") || /^(?:19\d\d|20\d\d|2100)$/.test(a)) return undefined;
+  const decimals = decimalsOf(a);
+  if (decimals !== decimalsOf(b) || Number(a) >= Number(b.replace(/,/g, ""))) return undefined;
+  const gap = text.slice(low.index! + low[0].length, high.index!);
+  return (decimals > 0 ? RANGE_JOIN_DECIMAL : RANGE_JOIN).test(gap) ? unit : undefined;
 }
 
-export function highlightPredicted(narrative: string, claims: Claim[]): Segment[] {
+/** The character ranges of the predicted numbers in `text`, in order. */
+export function predictedRanges(text: string, claims: Claim[]): [start: number, end: number][] {
   const values = claims.filter((c) => c.type === "forecast").flatMap((c) => c.values);
-  const out: Segment[] = [];
-  const push = (text: string, predicted: boolean) => {
-    if (!text) return;
-    const last = out[out.length - 1];
-    if (last && last.predicted === predicted) last.text += text;
-    else out.push({ text, predicted });
-  };
-  const iso = [...narrative.matchAll(ISO_DATE)].map((d) => [d.index!, d.index! + d[0].length] as const);
-  const tokens = [...narrative.matchAll(TOKEN)];
-  let cursor = 0;
+  if (values.length === 0) return [];
+  const iso = [...text.matchAll(ISO_DATE)].map((d) => [d.index!, d.index! + d[0].length] as const);
+  const tokens = [...text.matchAll(TOKEN)];
+  const out: [number, number][] = [];
   tokens.forEach((m, i) => {
     const start = m.index!;
     const end = start + m[0].length;
-    const unit = m[2] ?? m[4] ?? rangeUnit(narrative, end, tokens[i + 1]);
-    const inIso = iso.some(([a, b]) => start >= a && start < b);
-    const hit = values.length > 0 && !inIso && !isDate(narrative, start, end, m[1]!, unit !== undefined) && matches(m[1]!, unit, values);
-    push(narrative.slice(cursor, start), false);
-    push(m[0], hit);
-    cursor = end;
+    if (iso.some(([a, b]) => start >= a && start < b)) return;
+    const unit = m[2] ?? m[4] ?? rangeUnit(text, m, tokens[i + 1]);
+    if (isDate(text, start, end, m[1]!, unit !== undefined)) return;
+    if (matches(m[1]!, unit, values)) out.push([start, end]);
   });
-  push(narrative.slice(cursor), false);
+  return out;
+}
+
+export function highlightPredicted(narrative: string, claims: Claim[]): Segment[] {
+  const out: Segment[] = [];
+  let cursor = 0;
+  const push = (end: number, predicted: boolean) => {
+    if (end > cursor) out.push({ text: narrative.slice(cursor, end), predicted });
+    cursor = end;
+  };
+  for (const [start, end] of predictedRanges(narrative, claims)) {
+    push(start, false);
+    push(end, true);
+  }
+  push(narrative.length, false);
   return out;
 }

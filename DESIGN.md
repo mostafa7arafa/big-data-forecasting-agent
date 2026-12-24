@@ -251,6 +251,15 @@ Small, quiet radii on interactive things only: 6px on buttons, toggles and list 
 - **Composer:** a 10px-radius ink hairline box, auto-growing textarea (max 160px), ink caret, focus shown as a water ring on the whole box. While a run streams it offers Steer, Queue and Stop; Enter queues.
 - **Pickers:** underlined selects in the top bar (rule underline, ink on hover); the cutoff reads "latest data" or "data through…" plus an ISO-bounded date.
 
+### Formatted text
+- Answers and reasoning summaries keep the size, colour and measure of the text around them; formatting adds weight, rules and indents, never a new size step or a fill.
+- **Headings:** body size at 600; the first two levels in ink, deeper ones in second ink.
+- **Tables:** an ink rule on top and sheet rules under each row; 14px cells, 12.5px second-ink heads at 600, columns aligned as written. A wide table scrolls in its own box, which is a tab stop only while it overflows.
+- **Code:** the platform monospace; inline code has no fill, a block sits in a sheet-rule hairline with a 6px radius, as the SQL details do.
+- **Quotes:** second ink behind a hairline.
+- **Links:** water blue, underlined, http(s) only, opening in a new tab. When the link's text looks like another address, its real host follows in second ink.
+- **Red:** predicted values only, at 600, in any of these except code blocks. Bold is weight, never colour.
+
 ### Verification mark (signature)
 - The benchmark triangle: filled with a paper dot for Verified, hollow with an ink dot for Verified · off-model, dashed and broken for Not verified (second ink). Uppercase mark text beside it; the reason is its accessible name and is printed beneath.
 

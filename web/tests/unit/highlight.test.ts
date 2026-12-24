@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { highlightPredicted } from "../../app/lib/highlight";
+import { highlightPredicted, predictedRanges } from "../../app/lib/highlight";
 import type { Claim } from "../../app/lib/turns";
 
 const claim = (type: Claim["type"], values: number[]): Claim => ({
@@ -65,5 +65,38 @@ describe("highlightPredicted", () => {
   it("returns one plain segment without numbers", () => {
     expect(highlightPredicted("no numbers", [])).toEqual([{ text: "no numbers", predicted: false }]);
     expect(highlightPredicted("", [])).toEqual([]);
+  });
+});
+
+// The server's rule for a bare lower bound (src/analyst/verify/numbers.py `_extract`): it
+// shares the next number's unit only in a real range. A label before a dash is not one.
+describe("a bare lower bound shares a unit only in a range", () => {
+  const marks = (text: string, ...values: number[]) => predicted(highlightPredicted(text, [claim("forecast", values)]));
+  it("keeps labels and mixed pairs unscaled", () => {
+    expect(marks("Vendor 2 — 8.1M trips", 2_000_000, 8_100_000)).toEqual(["8.1M"]);
+    expect(marks("Group 4 - 3.9M", 4_000_000, 3_900_000)).toEqual(["3.9M"]);
+    expect(marks("Group 4 - 9M", 4_000_000, 9_000_000)).toEqual(["9M"]);
+    expect(marks("grew from 3 to 4.1M", 3_000_000, 4_100_000)).toEqual(["4.1M"]);
+    expect(marks("1.2—1.5B", 1_200_000_000, 1_500_000_000)).toEqual(["1.5B"]);
+    expect(marks("4.31–3.83M", 4_310_000, 3_830_000)).toEqual(["3.83M"]);
+    expect(marks("3.42 –3.80M", 3_420_000, 3_800_000)).toEqual(["3.80M"]);
+    expect(marks("3,420–4,100K", 3_420_000, 4_100_000)).toEqual(["4,100K"]);
+    expect(marks("2025–2026M", 2_025_000_000, 2_026_000_000)).toEqual(["2026M"]);
+  });
+  it("still scales real ranges", () => {
+    expect(marks("12–18K", 12_000, 18_000)).toEqual(["12", "18K"]);
+    expect(marks("12 to 18K", 12_000, 18_000)).toEqual(["12", "18K"]);
+    expect(marks("3.42 – 3.80M", 3_420_000, 3_800_000)).toEqual(["3.42", "3.80M"]);
+    expect(marks("$3.42–$3.80M", 3_420_000, 3_800_000)).toEqual(["3.42", "3.80M"]);
+  });
+});
+
+describe("predictedRanges", () => {
+  it("gives the character ranges highlightPredicted marks", () => {
+    const text = "between 3.78M and 4.08M";
+    const ranges = predictedRanges(text, [claim("forecast", [3781000, 4079000])]);
+    expect(ranges).toEqual([[8, 13], [18, 23]]);
+    expect(ranges.map(([a, b]) => text.slice(a, b))).toEqual(["3.78M", "4.08M"]);
+    expect(predictedRanges(text, [])).toEqual([]);
   });
 });

@@ -11,6 +11,7 @@ import { computed, shallowReactive } from "vue";
 import ChartCard from "../charts/ChartCard.vue";
 import SurveyMark from "../survey/SurveyMark.vue";
 import Swarm from "../swarm/Swarm.vue";
+import Markdown from "./Markdown.vue";
 import Narrative from "./Narrative.vue";
 import Scorecard from "./Scorecard.vue";
 import QueryDetails from "./QueryDetails.vue";
@@ -111,11 +112,11 @@ const interruptedText = computed(() => answer.value?.narrative || props.partial 
     </header>
 
     <template v-if="mode === 'streaming'">
-      <p v-if="live?.kind === 'narrative'" class="answer__live">{{ live.text }}</p>
+      <Markdown v-if="live?.kind === 'narrative'" class="answer__live" :text="live.text" />
     </template>
 
     <template v-else-if="mode === 'interrupted'">
-      <p v-if="interruptedText" class="answer__partial">{{ interruptedText }}</p>
+      <Markdown v-if="interruptedText" class="answer__partial" :text="interruptedText" />
       <p v-else class="answer__quiet">The run stopped before it answered.</p>
     </template>
 
@@ -171,7 +172,7 @@ const interruptedText = computed(() => answer.value?.narrative || props.partial 
 .answer__label--working { font-weight: 500; letter-spacing: 0; text-transform: none; font-size: 13px; font-style: italic; }
 .answer__reason { color: var(--ink-2); font-size: 12.5px; margin-top: -6px; }
 .answer__live,
-.answer__partial { max-width: 68ch; font-size: 15.5px; line-height: 1.5; white-space: pre-line; }
+.answer__partial { max-width: 68ch; font-size: 15.5px; line-height: 1.5; }
 .answer__partial { color: var(--ink-2); }
 .answer__quiet { color: var(--ink-2); font-size: 13px; }
 .answer__figure { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }

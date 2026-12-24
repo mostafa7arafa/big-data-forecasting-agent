@@ -28,7 +28,7 @@ describe("Narrative", () => {
   });
 
   it("styles the predicted mark with the --red token (happy-dom applies no scoped CSS, so read the rule)", () => {
-    const src = readFileSync(join(WEB, "app/components/chat/Narrative.vue"), "utf8");
+    const src = readFileSync(join(WEB, "app/components/chat/Markdown.vue"), "utf8");
     const rule = src.match(/\.predicted\s*\{([^}]*)\}/);
     expect(rule, "a .predicted rule").not.toBeNull();
     expect(rule![1]).toMatch(/color:\s*var\(--red\)/);
@@ -50,5 +50,15 @@ describe("Narrative", () => {
     });
     expect(w.findAll("[data-predicted]").map((m) => m.text())).toEqual(["3.78M", "4.08M"]);
     expect(w.text()).toBe("Likely between 3.78M and 4.08M (80%).");
+  });
+
+  it("formats the answer's markdown, a predicted value still marked", () => {
+    const w = mount(Narrative, {
+      props: { narrative: "## Outlook\n\nExpect **3.93M** trips:\n\n- slow start", claims: [forecast([3_930_000])] },
+    });
+    expect(w.get("h4").text()).toBe("Outlook");
+    expect(w.get("strong [data-predicted]").text()).toBe("3.93M");
+    expect(w.get("li").text()).toBe("slow start");
+    expect(w.text()).not.toMatch(/\*\*|##/);
   });
 });

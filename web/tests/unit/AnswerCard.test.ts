@@ -259,4 +259,16 @@ describe("AnswerCard", () => {
     await w.setProps({ live: { kind: "commentary", text: "Querying monthly trips." } });
     expect(w.find(".answer__label--working").text()).toBe("Querying monthly trips.");
   });
+
+  it("formats the text while it streams and when it was cut short", async () => {
+    const text = "Expect **more** trips:\n\n- a slow **sta";
+    const live = mountCard(turn({ answer: null, runId: null }), { streaming: true, live: { kind: "narrative", text } });
+    await flushPromises();
+    expect(live.get(".answer__live strong").text()).toBe("more");
+    expect(live.get(".answer__live li").text()).toBe("a slow **sta");
+    const cut = mountCard(turn({ answer: null, interrupted: true, runId: null }), { partial: text });
+    await flushPromises();
+    expect(cut.get(".answer__partial strong").text()).toBe("more");
+    expect(cut.get(".answer__partial li").text()).toBe("a slow **sta");
+  });
 });

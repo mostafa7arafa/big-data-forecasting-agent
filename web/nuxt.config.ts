@@ -40,6 +40,6 @@ export default defineNuxtConfig({
   vite: {
     server: { fs: { allow: [fileURLToPath(new URL("..", import.meta.url))] } },
     // Pre-bundled up front: discovered at runtime, Vite reloads the page mid-session.
-    optimizeDeps: { include: ["@langchain/langgraph-sdk", "@langchain/vue", "d3-geo", "d3-scale", "uplot"] },
+    optimizeDeps: { include: ["@langchain/langgraph-sdk", "@langchain/vue", "d3-geo", "d3-scale", "markdown-it", "uplot"] },
   },
 });

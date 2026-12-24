@@ -198,6 +198,24 @@ describe("TracePanel, reasoning", () => {
     const w = mountPanel({ trace: saved({ steps: [{ ...model1, reasoning: null }, fc] }) });
     expect(w.find("[data-part=reasoning]").text()).toContain("not provided by this model");
   });
+
+  // Moved from reasoning.test.ts: summaries now go through the answers' renderer.
+  const said = (reasoning: string) =>
+    mountPanel({ trace: saved({ steps: [{ ...model1, reasoning }] }) }).get("[data-part=reasoning]");
+
+  it("renders a summary's bold title and its text, with no literal asterisks", () => {
+    const r = said("**Considering data limitations**\nThe data ends in *September*, see `cutoff`.");
+    expect(r.get("strong").text()).toBe("Considering data limitations");
+    expect(r.get("em").text()).toBe("September");
+    expect(r.text()).toContain("The data ends in September, see cutoff.");
+    expect(r.text()).not.toContain("*");
+  });
+
+  it("never turns a summary into HTML", () => {
+    const r = said('**<img src=x onerror="alert(1)">**\n<b>bold</b> [x](javascript:alert(1))');
+    expect(r.find("img, b, a").exists()).toBe(false);
+    expect(r.get("strong").text()).toBe('<img src=x onerror="alert(1)">');
+  });
 });
 
 describe("TracePanel, events as survey ticks", () => {
