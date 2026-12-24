@@ -264,20 +264,36 @@ def test_continue_resumes_from_state():
     """After a partial answer, source='continue' keeps earlier handles citable and resets budget."""
     store = registry.get_service("events", None).store
 
-    # Run 1: fetches a real handle, hits hard tool limit (15 batches x 10 + 1 overflow),
-    # and writes a partial answer.
+    # Run 1: fetches a real handle, makes a chart, hits hard tool limit (15 batches x 10 + 1
+    # overflow), and writes a partial answer.
+    def _make_chart_batch_1(messages: list[BaseMessage]) -> AIMessage:
+        hid = handles_in(messages)[0]
+        spec = {
+            "kind": "kpi",
+            "title": "Events KPI",
+            "handle": hid,
+            "value": "event_count",
+            "label": "Events",
+        }
+        return tool_turn(
+            call("make_chart", {"spec": spec}, "r1_mc1"),
+            *(call("describe", {"target": "metrics"}, f"d1_{j}") for j in range(9)),
+            text="Run 1 batch 1.",
+        )
+
     run1_script: list[Any] = [
         tool_turn(
             call("query_metrics", COUNT, "c0"),
             *(call("describe", {"target": "metrics"}, f"d0_{j}") for j in range(9)),
             text="Run 1 batch 0.",
         ),
+        _make_chart_batch_1,
         *(
             tool_turn(
                 *(call("describe", {"target": "metrics"}, f"d{b}_{j}") for j in range(10)),
                 text=f"Run 1 batch {b}.",
             )
-            for b in range(1, 15)
+            for b in range(2, 15)
         ),
         tool_turn(call("describe", {"target": "metrics"}, "overflow1"), text="Overflow."),
         _cite_partial(["Compute additional totals"], call_id="p1"),
@@ -294,6 +310,12 @@ def test_continue_resumes_from_state():
     assert out1["answer"].remaining
     run1_hid = handles_in(out1["messages"])[0]
     run1_n = int(total(run1_hid))
+    chart1_msgs = [
+        m for m in out1["messages"] if isinstance(m, ToolMessage) and m.name == "make_chart"
+    ]
+    assert len(chart1_msgs) == 1
+    chart1_id = chart1_msgs[0].artifact["chart_id"]
+    assert out1["answer"].charts == [chart1_id]
 
     # Run 2 (Continue): cites run1_hid fetched BEFORE the partial answer without re-querying it,
     # plus runs a fresh tool call (proving budget counters reset after the 150-call run!).
@@ -334,9 +356,10 @@ def test_continue_resumes_from_state():
     # Continue is its own run: trace 2 only contains Continue's steps (model, tool, model).
     trace2 = RunTrace.model_validate(out2["trace"][-1])
     assert [s.kind for s in trace2.steps] == ["model", "tool", "model"]
-    # Earlier handles remain in the turn's collected handles.
+    # Earlier handles and charts remain on the turn (chart included exactly once).
     collected = collect_handles(turn_messages(out2["messages"]), store)
     assert run1_hid in collected
+    assert out2["answer"].charts == [chart1_id]
 
 
 def test_continue_after_full_answer_is_a_question():
@@ -402,13 +425,46 @@ def test_continue_twice_no_duplicates():
     graph.checkpointer = InMemorySaver()
     cfg = {"configurable": {"thread_id": "t-continue-twice"}}
 
-    def _hit_tool_guard(query_args: dict[str, Any], prefix: str, remaining: list[str]) -> list[Any]:
+    def _hit_tool_guard(
+        query_args: dict[str, Any],
+        prefix: str,
+        remaining: list[str],
+        *,
+        chart_titles: tuple[str, ...] = (),
+        metric_col: str = "event_count",
+    ) -> list[Any]:
+        def _batch_1(messages: list[BaseMessage]) -> AIMessage:
+            hid = handles_in(messages)[-1]
+            chart_calls = [
+                call(
+                    "make_chart",
+                    {
+                        "spec": {
+                            "kind": "kpi",
+                            "title": title,
+                            "handle": hid,
+                            "value": metric_col,
+                            "label": title,
+                        }
+                    },
+                    f"{prefix}_mc_{idx}",
+                )
+                for idx, title in enumerate(chart_titles)
+            ]
+            pad = 10 - len(chart_calls)
+            return tool_turn(
+                *chart_calls,
+                *(call("describe", {"target": "metrics"}, f"{prefix}_d1_{j}") for j in range(pad)),
+                text=f"{prefix} batch 1.",
+            )
+
         return [
             tool_turn(
                 call("query_metrics", query_args, f"{prefix}_q"),
                 *(call("describe", {"target": "metrics"}, f"{prefix}_d0_{j}") for j in range(9)),
                 text=f"{prefix} batch 0.",
             ),
+            _batch_1,
             *(
                 tool_turn(
                     *(
@@ -417,15 +473,21 @@ def test_continue_twice_no_duplicates():
                     ),
                     text=f"{prefix} batch {b}.",
                 )
-                for b in range(1, 15)
+                for b in range(2, 15)
             ),
             tool_turn(call("describe", {"target": "metrics"}, f"{prefix}_over"), text="Overflow."),
             _cite_partial(remaining, call_id=f"{prefix}_partial"),
         ]
 
-    # Run 1: fetches event_count, hits guard -> partial #1.
+    # Run 1: fetches event_count, makes chart 1, hits guard -> partial #1.
     graph_model.script.extend(
-        _hit_tool_guard({"metrics": ["event_count"]}, "r1", ["Fetch total_amount"])
+        _hit_tool_guard(
+            {"metrics": ["event_count"]},
+            "r1",
+            ["Fetch total_amount"],
+            chart_titles=("Chart 1",),
+            metric_col="event_count",
+        )
     )
     out1 = asyncio.run(
         graph.ainvoke(
@@ -436,10 +498,22 @@ def test_continue_twice_no_duplicates():
     )
     assert out1["answer"].partial is True
     h1 = handles_in(out1["messages"])[0]
+    chart1_id = next(
+        m.artifact["chart_id"]
+        for m in out1["messages"]
+        if isinstance(m, ToolMessage) and m.name == "make_chart"
+    )
+    assert out1["answer"].charts == [chart1_id]
 
-    # Continue #1: fetches total_amount, hits guard -> partial #2.
+    # Continue #1: fetches total_amount, makes chart 2 (plus duplicate of chart 2), hits guard -> partial #2.
     graph_model.script.extend(
-        _hit_tool_guard({"metrics": ["total_amount"]}, "r2", ["Fetch monthly breakdown"])
+        _hit_tool_guard(
+            {"metrics": ["total_amount"]},
+            "r2",
+            ["Fetch monthly breakdown"],
+            chart_titles=("Chart 2", "Chart 2"),
+            metric_col="total_amount",
+        )
     )
     out2 = asyncio.run(
         graph.ainvoke(
@@ -450,6 +524,14 @@ def test_continue_twice_no_duplicates():
     )
     assert out2["answer"].partial is True
     h2 = next(h for h in handles_in(out2["messages"]) if h != h1)
+    chart2_id = next(
+        m.artifact["chart_id"]
+        for m in out2["messages"]
+        if isinstance(m, ToolMessage)
+        and m.name == "make_chart"
+        and m.artifact["chart_id"] != chart1_id
+    )
+    assert out2["answer"].charts == [chart1_id, chart2_id]
 
     # Continue #2: fetches monthly event_count, cites h1, h2, and h3 together -> verified!
     h3_holder: list[str] = []
@@ -500,6 +582,8 @@ def test_continue_twice_no_duplicates():
     collected_ids = list(collected.keys())
     assert len(collected_ids) == len(set(collected_ids))
     assert h1 in collected and h2 in collected and h3_holder[0] in collected
+    assert out3["answer"].charts == [chart1_id, chart2_id]
+    assert len(out3["answer"].charts) == len(set(out3["answer"].charts))
     assert_provider_shaped(out3["messages"])
 
 

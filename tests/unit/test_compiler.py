@@ -117,6 +117,7 @@ def test_compare_previous_period(engine, model):
         {
             "total_amount": feb,
             "total_amount_compare": jan,
+            "total_amount_change": feb - jan,
             "total_amount_change_pct": round((feb - jan) / jan * 100, 2),
         }
     ]
@@ -143,6 +144,7 @@ def test_previous_period_month_grain_feb_vs_jan(engine, model):
             "period": date(2024, 2, 1),
             "total_amount": feb,
             "total_amount_compare": jan,
+            "total_amount_change": feb - jan,
             "total_amount_change_pct": round((feb - jan) / jan * 100, 2),
         }
     ]
@@ -510,8 +512,10 @@ def test_order_limit_and_output_columns(engine, model):
         "event_count",
         "total_amount",
         "event_count_compare",
+        "event_count_change",
         "event_count_change_pct",
         "total_amount_compare",
+        "total_amount_change",
         "total_amount_change_pct",
         "event_count_share_pct",
         "total_amount_share_pct",
@@ -582,6 +586,7 @@ def test_comparison_by_period_and_dimension(engine, model, grain, start, end, sh
         f"{source} WHERE ts >= DATE '{start}' - INTERVAL {shift} "
         f"AND ts < DATE '{end}' - INTERVAL {shift} GROUP BY 1, 2) "
         "SELECT a.period, a.area, a.n AS event_count, b.n AS event_count_compare, "
+        "(a.n-b.n) AS event_count_change, "
         "round((a.n-b.n)/nullif(b.n,0)*100,2) AS event_count_change_pct FROM a "
         f"LEFT JOIN b ON a.period = b.period + INTERVAL {shift} AND a.area = b.area "
         "ORDER BY 1, 2"
@@ -653,8 +658,36 @@ def test_zero_denominators(engine, model):
         time_range=(date(2024, 2, 1), date(2024, 2, 2)),
         compare_to="previous_period",
     )
+    assert result["zero_change"][0].as_py() == 0
     assert result["zero_change_pct"][0].as_py() is None
     assert result["zero_share_pct"][0].as_py() is None
+
+
+def test_compare_change_column_int_unrounded_and_null(engine, model):
+    import pyarrow.types as pat
+
+    int_res = run(
+        engine,
+        model,
+        metrics=["event_count"],
+        time_range=(date(2024, 2, 1), date(2024, 3, 1)),
+        compare_to="previous_period",
+    )
+    assert pat.is_integer(int_res.schema.field("event_count_change").type)
+    row = int_res.to_pylist()[0]
+    assert row["event_count_change"] == row["event_count"] - row["event_count_compare"]
+
+    # Missing comparison period (LEFT JOIN miss at grain='month') yields NULL <metric>_change.
+    null_res = run(
+        engine,
+        model,
+        metrics=["event_count"],
+        grain="month",
+        time_range=(date(2024, 1, 1), date(2024, 2, 1)),
+        compare_to="previous_period",
+    )
+    assert null_res["event_count_compare"][0].as_py() is None
+    assert null_res["event_count_change"][0].as_py() is None
 
 
 def test_same_period_last_year_description_states_offsets():

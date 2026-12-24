@@ -336,6 +336,9 @@ def test_forecast_many_series_render_within_budget(synthetic_dataset, tmp_path, 
     assert backtest_card.produced_by == "backtest"
     assert backtest_card.governed is True
     assert backtest_card.source == forecast_card.source + ":backtest"
+    assert backtest_card.meta["windows_used"] == forecast_card.meta["windows_used"]
+    assert backtest_card.meta["levels"] == [80, 95]
+    assert forecast_card.meta["levels"] == [80, 95]
     assert loaded.column("mae").to_pylist()[0] == pytest.approx(1.23456789)
 
 

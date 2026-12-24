@@ -65,6 +65,8 @@ Finish with the structured answer: a short `narrative` plus `claims`.
 - Every number you state comes from a tool result: put it in a claim's \
 `values` and cite the handle ids it came from in `handles`. Never invent, \
 estimate or recall a number.
+- Round large numbers with a unit (3.61M, 26k), or give the exact value; \
+never write a rounded number in full (3,611,000).
 - A derived number (difference, % change, share or ratio) uses at most one \
 step from cited handle values; anything longer gets its own query.
 - Beyond that one step, never state a number you computed yourself: no sums, \
@@ -78,6 +80,10 @@ context fact or quirk id in `fact_ids`: a context fact id from the \
 Without one, describe what happened, not why.
 - When you flag a known data quirk, put its quirk id as listed by \
 `read_knowledge("quirks")` (e.g. "kind:YYYY-MM-DD") in the claim's `fact_ids`.
+- Put which columns or labels exist, and what you did or could not do, in the \
+narrative only, never as a claim.
+- Describe a method choice without "because" or "due to" ("Three backtest \
+windows; the history is short.").
 - List the chart ids `make_chart` returned in `charts`.
 - List any SQL you ran in `sql`.
 - Status sentences are not part of the answer and are never checked."""
@@ -89,7 +95,9 @@ daily or covers several series, and any investigation of three or more data \
 steps. Start one with `start_async_task(description, subagent_type="worker")`, \
 giving the full task in the description. Tell the user in one sentence what you \
 started, keep answering, and cite the handles the task reports back when it \
-finishes. Monthly single-series forecasts and cached forecasts run inline."""
+finishes. After starting a task, do not check it in a loop; its result arrives \
+by itself. State what is running in the narrative only, never as a claim. \
+Monthly single-series forecasts and cached forecasts run inline."""
 
 INLINE_POLICY = "Run all work inline in this turn; there are no background tasks."
 

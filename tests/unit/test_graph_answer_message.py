@@ -1,9 +1,7 @@
 """Each answered turn's structured Answer rides on its final AI message."""
 
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from analyst.charts.spec import BarChart
-from analyst.data import registry
 from tests.unit.test_graph import (  # noqa: F401  (autouse fixture)
     COUNT,
     ScriptedModel,
@@ -17,49 +15,63 @@ from tests.unit.test_graph import (  # noqa: F401  (autouse fixture)
 )
 
 
-def cite_with_chart(title: str):
-    """Cite the turn's total and attach a real stored chart (id derives from the spec)."""
+def make_kpi_chart(title: str, call_id: str):
+    """Call make_chart for a KPI over the turn's latest handle."""
 
     def step(messages):
         hid = handles_in(messages)[-1]
-        service = registry.get_service("events", None)
-        cols = service.store.load(hid).column_names
-        chart_id = service.charts.save(
-            BarChart(title=title, handle=hid, category=cols[0], value=cols[-1]),
-            dataset="events",
-            cutoff=None,
-        ).chart_id
-        step.chart_id = chart_id
-        n = int(total(hid))
-        text = f"There were {n:,} events."
-        turn = answer_turn(
-            text,
-            [{"text": text, "type": "descriptive", "values": [n], "handles": [hid]}],
-        )
-        turn.tool_calls[0]["args"]["charts"] = [chart_id]
-        return turn
+        spec = {
+            "kind": "kpi",
+            "title": title,
+            "handle": hid,
+            "value": "event_count",
+            "label": title,
+        }
+        return tool_turn(call("make_chart", {"spec": spec}, call_id))
 
     return step
+
+
+def cite_turn_total(messages):
+    hid = handles_in(messages)[-1]
+    n = int(total(hid))
+    text = f"There were {n:,} events."
+    return answer_turn(
+        text,
+        [{"text": text, "type": "descriptive", "values": [n], "handles": [hid]}],
+    )
+
+
+def _chart_ids_in(messages) -> list[str]:
+    return [
+        m.artifact["chart_id"]
+        for m in messages
+        if isinstance(m, ToolMessage) and m.name == "make_chart" and m.artifact
+    ]
 
 
 def _two_turns():
     model = ScriptedModel(
         script=[
             tool_turn(call("query_metrics", COUNT, "c1")),
-            (first_step := cite_with_chart("First")),
+            make_kpi_chart("First", "mc1"),
+            cite_turn_total,
         ]
     )
     first = run(model, [HumanMessage("how many events?")])
+    first_chart = _chart_ids_in(first["messages"])[-1]
     thread = [*first["messages"], HumanMessage("and again?")]
     first_calls = len(model.seen)
     model.script.extend(
         [
             tool_turn(call("query_metrics", COUNT, "c2")),
-            (second_step := cite_with_chart("Second")),
+            make_kpi_chart("Second", "mc2"),
+            cite_turn_total,
         ]
     )
     second = run(model, thread)
-    return model, first, second, first_calls, (first_step.chart_id, second_step.chart_id)
+    second_chart = _chart_ids_in(second["messages"])[-1]
+    return model, first, second, first_calls, (first_chart, second_chart)
 
 
 def _finals(messages):

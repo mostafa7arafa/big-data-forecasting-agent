@@ -1,6 +1,8 @@
 """Deterministic verdict on an Answer: number tracing, causal policy, labels."""
 
+import math
 import re
+from collections.abc import Sequence
 from datetime import date
 
 from analyst.charts import ChartStore, chart_handles
@@ -8,7 +10,17 @@ from analyst.data.results import ResultStore
 from analyst.errors import UnknownNameError
 from analyst.semantic.model import Memory
 from analyst.state import Answer, Verification
-from analyst.verify.numbers import extract_numbers, matches
+from analyst.verify.numbers import (
+    StatedNumber,
+    extract_label_values,
+    extract_number_words,
+    extract_numbers,
+    horizon_count_matches,
+    int_occurrences,
+    level_count_matches,
+    matches,
+    window_count_matches,
+)
 from analyst.verify.trace import (
     HandleInfo,
     direct_handles,
@@ -89,11 +101,190 @@ def unsupported_causes(
     ]
 
 
+def _allowed_fact_texts(memory: Memory, cutoff: date | None) -> dict[str, str]:
+    """Allowed context fact and quirk ids as of ``cutoff``, mapped to their text."""
+    known = memory.as_of(cutoff)
+    texts = {f.id: f.label for f in known.context_facts}
+    texts.update({q.id: q.description for q in known.quirks})
+    return texts
+
+
 def allowed_fact_ids(memory: Memory, cutoff: date | None) -> set[str]:
     """Ids that may license a hedged cause: context facts and known data quirks
     (spec §5.7 lists known data gaps as allowed facts), as of ``cutoff``."""
-    known = memory.as_of(cutoff)
-    return {f.id for f in known.context_facts} | {q.id for q in known.quirks}
+    return set(_allowed_fact_texts(memory, cutoff))
+
+
+def _fact_numbers(
+    fact_ids: Sequence[str], fact_texts: dict[str, str]
+) -> list[StatedNumber]:
+    """Numbers stated in the text of allowed facts/quirks cited in ``fact_ids``."""
+    return [
+        num
+        for fid in fact_ids
+        if (text := fact_texts.get(fid))
+        for num in extract_numbers(text)
+    ]
+
+
+def _matches_fact_float(value: float, fact_nums: Sequence[StatedNumber]) -> bool:
+    if not math.isfinite(value):
+        return False
+    for fn in fact_nums:
+        actual = fn.value * fn.scale
+        if math.isclose(value, actual, rel_tol=1e-9, abs_tol=1e-12):
+            return True
+        if fn.percent and math.isclose(value, actual / 100.0, rel_tol=1e-9, abs_tol=1e-12):
+            return True
+    return False
+
+
+def _matches_fact_prose(num: StatedNumber, fact_nums: Sequence[StatedNumber]) -> bool:
+    return any(
+        fn.percent == num.percent and matches(num, fn.value * fn.scale)
+        for fn in fact_nums
+    )
+
+
+def _forecast_meta_counts(
+    cited: Sequence[HandleInfo],
+) -> tuple[set[int], set[int], set[int]]:
+    """``(windows_used, horizons, levels)`` from cited forecast/backtest handles."""
+    windows = {
+        int(h.windows_used)
+        for h in cited
+        if h.produced_by in ("forecast", "backtest")
+        and h.windows_used is not None
+        and float(h.windows_used).is_integer()
+    }
+    horizons = {
+        int(h.horizon)
+        for h in cited
+        if h.produced_by == "forecast"
+        and h.horizon is not None
+        and float(h.horizon).is_integer()
+    }
+    levels = {
+        int(lv)
+        for h in cited
+        if h.produced_by in ("forecast", "backtest")
+        for lv in h.levels
+        if float(lv).is_integer()
+    }
+    return windows, horizons, levels
+
+
+def _matches_forecast_meta_value(
+    value: float,
+    cited: Sequence[HandleInfo],
+    claim_text: str,
+) -> bool:
+    """Whether integer ``value`` is uniquely tied to windows/horizon/levels in ``claim_text``."""
+    if not math.isfinite(value) or value <= 0 or not float(value).is_integer():
+        return False
+    iv = int(value)
+    windows, horizons, levels = _forecast_meta_counts(cited)
+    matched_spans: list[tuple[int, int]] = []
+    if iv in windows:
+        matched_spans.extend(span for n, span in window_count_matches(claim_text) if n == iv)
+    if iv in horizons:
+        matched_spans.extend(span for n, span in horizon_count_matches(claim_text) if n == iv)
+    if iv in levels:
+        matched_spans.extend(span for n, span in level_count_matches(claim_text) if n == iv)
+    if not matched_spans:
+        return False
+    occurrences = int_occurrences(claim_text, iv)
+    return all(
+        any(ms <= s and e <= me for ms, me in matched_spans)
+        for s, e in occurrences
+    )
+
+
+def _matches_forecast_meta_prose(
+    num: StatedNumber, text: str, cited: Sequence[HandleInfo]
+) -> bool:
+    """Whether ``num`` at its span in ``text`` is a noun-tied windows/horizon/level on ``cited``."""
+    if num.scale != 1 or num.value <= 0 or not float(num.value).is_integer():
+        return False
+    iv = int(num.value)
+    windows, horizons, levels = _forecast_meta_counts(cited)
+    if num.percent:
+        return iv in levels and any(
+            iv == n and span == num.span for n, span in level_count_matches(text)
+        )
+    if iv in windows and any(
+        iv == n and span == num.span for n, span in window_count_matches(text)
+    ):
+        return True
+    return iv in horizons and any(
+        iv == n and span == num.span for n, span in horizon_count_matches(text)
+    )
+
+
+_CLAUSE_BOUNDARY = re.compile(r"[.!?;]|\s+[\u2013\u2014-]\s+|,\s+")
+_DECREASE_RE = re.compile(
+    r"\b(?:down|fell|fall|drop(?:ped)?|declined?|decreased?|lower|fewer|less)\b",
+    re.IGNORECASE,
+)
+_INCREASE_RE = re.compile(
+    r"\b(?:up|rose|rise|grew|grow|increased?|higher|more|gain(?:ed)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _clause_around(text: str, span: tuple[int, int]) -> str:
+    start, end = span
+    lo = 0
+    for m in _CLAUSE_BOUNDARY.finditer(text, 0, start):
+        lo = m.end()
+    m_after = _CLAUSE_BOUNDARY.search(text, end)
+    hi = m_after.start() if m_after else len(text)
+    return text[lo:hi]
+
+
+def _trace_lost_decimals(
+    value: float,
+    claim_numbers: Sequence[StatedNumber],
+    cited: list[HandleInfo],
+    *,
+    derive: bool = True,
+) -> float | None:
+    """When a whole-number claim value (-3.0 -> -3) matches a decimal token with the same sign."""
+    if not math.isfinite(value) or not float(value).is_integer():
+        return None
+    for n in claim_numbers:
+        if n.decimals <= 0 or n.scale != 1:
+            continue
+        if not math.isclose(n.value, value, rel_tol=1e-9, abs_tol=1e-12):
+            continue
+        matched = trace_float(value, cited, derive=derive, decimals=n.decimals)
+        if matched is not None:
+            return matched
+    return None
+
+
+def _trace_unsigned_decrease(
+    value: float,
+    claim_text: str,
+    claim_numbers: Sequence[StatedNumber],
+    cited: list[HandleInfo],
+    *,
+    derive: bool = True,
+) -> float | None:
+    """Unsigned positive claim value in a decrease-only clause matching ``-value``."""
+    if not math.isfinite(value) or value <= 0:
+        return None
+    for n in claim_numbers:
+        if n.value <= 0 or not math.isclose(
+            n.value * n.scale, value, rel_tol=1e-9, abs_tol=1e-12
+        ):
+            continue
+        clause = _clause_around(claim_text, n.span)
+        if _DECREASE_RE.search(clause) and not _INCREASE_RE.search(clause):
+            matched = trace_float(-value, cited, derive=derive)
+            if matched is not None:
+                return matched
+    return None
 
 
 def verify_answer(
@@ -146,7 +337,8 @@ def verify_answer(
         for handle_id in chart_handles(stored.spec):
             resolve(handle_id)
 
-    fact_ids = allowed_fact_ids(memory, cutoff)
+    fact_texts = _allowed_fact_texts(memory, cutoff)
+    fact_ids = set(fact_texts)
     for claim in answer.claims:
         if claim.type != "causal":
             continue
@@ -162,36 +354,123 @@ def verify_answer(
     ):
         problems.append("unsupported causal claim")
 
-    # Claim values trace (one hop allowed) to the handles that claim cites. Claim
-    # text traces the same way, else directly to any collected handle. The
-    # narrative traces directly to any collected handle. Either may also equal a
-    # traced claim value, which is how a derived number reaches the prose.
-    # "Collected" means this turn's handles (the caller's ``handles``) plus the
-    # handles this answer's claims cite.
+    backtest_cache: dict[str, HandleInfo | None] = {}
+
+    def linked_backtests(cited: Sequence[HandleInfo]) -> list[HandleInfo]:
+        out: list[HandleInfo] = []
+        seen_ids: set[str] = set()
+        for info in cited:
+            bt_id = info.backtest_handle if info.produced_by == "forecast" else None
+            if not bt_id or bt_id in seen_ids:
+                continue
+            if bt_id not in backtest_cache:
+                loaded = load_handle_info(store, bt_id)
+                backtest_cache[bt_id] = (
+                    loaded
+                    if loaded is not None and loaded.produced_by == "backtest"
+                    else None
+                )
+            bt = backtest_cache[bt_id]
+            if bt is not None:
+                seen_ids.add(bt_id)
+                out.append(bt)
+        return out
+
+    claim_backtests = [linked_backtests(cited) for cited in claim_handles]
+    all_cited_backtests = list(
+        {bt.handle_id: bt for bts in claim_backtests for bt in bts}.values()
+    )
+
+    # Claim values trace (one hop allowed) to the handles that claim cites, or
+    # directly (no derivation) to a cited forecast's linked backtest table, or
+    # to a cited forecast/backtest's noun-tied windows_used/horizon/levels, or
+    # an allowed cited fact/quirk's text. Only true handle/derived values from
+    # cited handles enter traced_claim_values.
     cited_by_claims = {h.handle_id: h for cited in claim_handles for h in cited}
+    cited_list = list(cited_by_claims.values())
     everything = list({**handles, **cited_by_claims}.values())
     used: dict[str, HandleInfo] = {h.handle_id: h for h in known.values()}
-    claim_values = [v for claim in answer.claims for v in claim.values]
-    for claim, cited in zip(answer.claims, claim_handles, strict=True):
+    traced_claim_values: list[float] = []
+    claim_fact_nums: list[list[StatedNumber]] = []
+    for claim, cited, bts in zip(
+        answer.claims, claim_handles, claim_backtests, strict=True
+    ):
+        label_values = extract_label_values(claim.text)
+        claim_numbers = extract_numbers(claim.text)
+        stated_words = extract_number_words(claim.text)
+        fnums = _fact_numbers(claim.fact_ids, fact_texts)
+        claim_fact_nums.append(fnums)
         for value in claim.values:
-            if not trace_float(value, cited):
-                problems.append(f"untraced number {value:g}")
+            if (
+                math.isfinite(value)
+                and float(value).is_integer()
+                and int(value) in label_values
+                and int(value) not in stated_words
+                and not any(matches(n, value) for n in claim_numbers)
+            ):
+                continue
+            matched = trace_float(value, cited)
+            if matched is None:
+                matched = _trace_lost_decimals(value, claim_numbers, cited)
+            if matched is None:
+                matched = _trace_unsigned_decrease(
+                    value, claim.text, claim_numbers, cited
+                )
+            if matched is not None:
+                traced_claim_values.append(matched)
+                continue
+            if bts:
+                bt_matched = trace_float(value, bts, derive=False)
+                if bt_matched is None:
+                    bt_matched = _trace_lost_decimals(
+                        value, claim_numbers, bts, derive=False
+                    )
+                if bt_matched is None:
+                    bt_matched = _trace_unsigned_decrease(
+                        value, claim.text, claim_numbers, bts, derive=False
+                    )
+                if bt_matched is not None:
+                    used.update({bt.handle_id: bt for bt in bts})
+                    continue
+            if _matches_forecast_meta_value(value, cited, claim.text):
+                continue
+            if _matches_fact_float(value, fnums):
+                continue
+            problems.append(f"untraced number {value:g}")
 
-    def trace_prose(text: str, cited: list[HandleInfo] | None) -> None:
+    all_cited_fact_nums = [fn for fnums in claim_fact_nums for fn in fnums]
+
+    def trace_prose(
+        text: str,
+        cited: list[HandleInfo] | None,
+        fact_nums: Sequence[StatedNumber],
+        backtests: list[HandleInfo],
+    ) -> None:
+        meta_handles = cited if cited is not None else cited_list
         for number in extract_numbers(text, exclude=question):
             if cited is not None and trace_value(number, cited):
+                continue
+            if _matches_forecast_meta_prose(number, text, meta_handles):
+                continue
+            if _matches_fact_prose(number, fact_nums):
+                continue
+            bt_direct = direct_handles(number, backtests) if backtests else []
+            if bt_direct:
+                used.update({h.handle_id: h for h in bt_direct})
                 continue
             direct = direct_handles(number, everything)
             if direct:
                 used.update({h.handle_id: h for h in direct})
                 continue
-            if any(matches(number, v) for v in claim_values):
+            if any(matches(number, v) for v in traced_claim_values):
                 continue
             problems.append(f"untraced number {number.raw}")
 
-    for claim, cited in zip(answer.claims, claim_handles, strict=True):
-        trace_prose(claim.text, cited)
-    trace_prose(answer.narrative, None)
+    for claim, cited, fnums, bts in zip(
+        answer.claims, claim_handles, claim_fact_nums, claim_backtests, strict=True
+    ):
+        trace_prose(claim.text, cited, fnums, bts)
+    trace_prose(answer.narrative, None, all_cited_fact_nums, all_cited_backtests)
 
     if not answer.claims:
         # Numbers stated but nothing cited: never verified.

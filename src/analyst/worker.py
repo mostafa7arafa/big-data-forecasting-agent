@@ -49,8 +49,9 @@ period counts). If the task needs one, get it from a tool (`query_metrics` with 
 the right grain and time_range, or `run_sql`). Your report lists only numbers \
 present in the results of the handles you cite.
 - Write a short report of what you found, naming the handle each number came from.
-- End your report with exactly one line "handles: r_…, r_…" listing every handle \
-id you used."""
+- End your report with a line "handles: r_…, r_…" listing every handle id you \
+used, and if you made any charts, a line "charts: c_…, c_…" listing every chart \
+id you made."""
 
 
 class _UnconfiguredModel(BaseChatModel):

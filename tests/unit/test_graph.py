@@ -466,6 +466,30 @@ def test_prompt_quirk_ids_in_fact_ids():
     assert "context fact or quirk id" in p
 
 
+def test_prompt_rounding_rule():
+    memory = registry.get_service("events", None).memory
+    p = build_system_prompt(memory, dataset="ds", cutoff=None, background=False)
+    assert (
+        "Round large numbers with a unit (3.61M, 26k), or give the exact value; "
+        "never write a rounded number in full (3,611,000)."
+    ) in p
+
+
+def test_prompt_background_no_polling_and_no_status_claim():
+    memory = registry.get_service("events", None).memory
+    p = build_system_prompt(memory, dataset="ds", cutoff=None, background=True)
+    assert "do not check it in a loop" in p.lower() or "do not poll" in p.lower()
+    assert "narrative only, never as a claim" in p.lower()
+
+
+def test_prompt_claim_rules_narrative_only_and_method_wording():
+    memory = registry.get_service("events", None).memory
+    p = build_system_prompt(memory, dataset="ds", cutoff=None, background=False)
+    assert "never as a claim" in p.lower()
+    assert '"because"' in p or "'because'" in p or "`because`" in p
+    assert '"due to"' in p or "'due to'" in p or "`due to`" in p
+
+
 # --- fix round 2 -----------------------------------------------------------
 
 

@@ -693,14 +693,17 @@ def test_derive_key_values_units():
     from evals.graders.agent import derive_key_values
 
     table = pa.table({
-        "trips": [10], "trips_compare": [12], "trips_change_pct": [-16.67],
-        "tip_rate": [0.13], "tip_rate_compare": [0.16], "airport_share_pct": [7.99],
+        "trips": [10], "trips_compare": [12], "trips_change": [-2], "trips_change_pct": [-16.67],
+        "tip_rate": [0.13], "tip_rate_compare": [0.16], "tip_rate_change": [-0.03],
+        "airport_share_pct": [7.99],
         "share_2023_pct": [87.9], "change_pp": [-1.37], "avg_fare": [19.8],
     })
     units = {kv["label"]: kv["unit"] for kv in derive_key_values({"id": "x", "category": "lookup"}, table)}
     assert units == {
-        "trips": "value", "trips_compare": "value", "trips_change_pct": "percent",
-        "tip_rate": "ratio", "tip_rate_compare": "ratio", "airport_share_pct": "percent",
+        "trips": "value", "trips_compare": "value", "trips_change": "value",
+        "trips_change_pct": "percent",
+        "tip_rate": "ratio", "tip_rate_compare": "ratio", "tip_rate_change": "ratio",
+        "airport_share_pct": "percent",
         "share_2023_pct": "percent", "change_pp": "value", "avg_fare": "value",
     }
 

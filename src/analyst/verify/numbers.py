@@ -40,13 +40,70 @@ _NUMBER_WORDS = {
 }
 _NUMBER_WORD = re.compile(r"\b(?:" + "|".join(_NUMBER_WORDS) + r")\b", re.IGNORECASE)
 
+_MONTH_NUM: dict[str, int] = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
+
+# Interval levels ("80% interval", "95% prediction interval", "80% and 95% intervals").
+_INTERVAL_PHRASE = re.compile(
+    r"\b\d{2}%(?:\s*(?:and|&|/)\s*\d{2}%)?\s+"
+    r"(?:prediction\s+)?(?:intervals?|bands?|PIs?|confidence)\b",
+    re.IGNORECASE,
+)
+
+_ISO_DATE = re.compile(r"\b((?:19|20|21)\d{2})-(\d{1,2})-(\d{1,2})\b")
+_SLASH_DATE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{2,4})\b")
+_YEAR_MONTH = re.compile(r"\b((?:19|20|21)\d{2})-(\d{1,2})\b")
+_MONTH_YEAR_SLASH = re.compile(r"\b(\d{1,2})/((?:19|20|21)\d{2})\b")
+_MONTH_DAY_DATE = re.compile(
+    rf"\b(?P<mon>{_MONTH})\.?\s+(?P<d1>{_DAY})"
+    rf"(?:\s*(?:[-\u2013]|to)\s*(?P<d2>{_DAY}))?"
+    rf"(?:,?\s+(?P<y>(?:19|20|21)\d{{2}})(?!\d))?",
+    re.IGNORECASE,
+)
+_DAY_MONTH_DATE = re.compile(
+    rf"(?<![\d.,])\b(?P<d1>{_DAY})"
+    rf"(?:\s*(?:[-\u2013]|to)\s*(?P<d2>{_DAY}))?"
+    rf"(?:\s+of)?\s+(?P<mon>{_MONTH})\b"
+    rf"(?:,?\s+(?P<y>(?:19|20|21)\d{{2}})(?!\d))?",
+    re.IGNORECASE,
+)
+_MONTH_YEAR_TEXT = re.compile(
+    rf"\b(?P<mon>{_MONTH})\.?,?\s+(?P<y>(?:19|20|21)\d{{2}})\b",
+    re.IGNORECASE,
+)
+_YEAR_MONTH_TEXT = re.compile(
+    rf"\b(?P<y>(?:19|20|21)\d{{2}})\s+(?P<mon>{_MONTH})\b",
+    re.IGNORECASE,
+)
+_ORDINAL_DIGITS = re.compile(r"\d+")
+
 # Calendar-ish tokens that are never claims; blanked out before extraction.
-_MASKS = [
-    # Interval levels ("80% interval", "95% prediction interval") name the band.
-    re.compile(
-        r"\b\d{2}%\s+(?:prediction\s+)?(?:interval|band|PI|confidence)\b",
-        re.IGNORECASE,
-    ),
+_DATE_TIME_MASKS = [
+    _INTERVAL_PHRASE,
     re.compile(r"\b\d{4}-\d{2}-\d{2}\b"),
     re.compile(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b"),
     re.compile(r"\b\d{4}-\d{1,2}\b"),
@@ -62,6 +119,9 @@ _MASKS = [
     ),
     re.compile(rf"(?<![\d.,])\b\d{{1,2}}(?:st|nd|rd|th)?(?: of)? {_MONTH}\b"),
     re.compile(r"\b\d+(?:st|nd|rd|th)\b"),
+]
+_MASKS = [
+    *_DATE_TIME_MASKS,
     # Integer window phrases only ("12 months", "4-day gap"); decimals such as
     # "14.2 minutes" are metric values and stay.
     re.compile(
@@ -77,7 +137,7 @@ _NUMBER = re.compile(
     r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
     # Scientific notation ("1e6", "2.5E-3") is one value: the exponent is a scale.
     r"(?:[eE](?P<exp>[-+]?\d+)\b)?"
-    r"(?:\s?(?:(?P<suf>%|(?i:percent|billion|million|bn|mn)\b)|(?P<suf1>[kKmMB]\b)))?"
+    r"(?:\s?(?:(?P<suf>%|(?i:percentage\s+points?|percent|pp|billion|million|bn|mn)\b)|(?P<suf1>[kKmMB]\b)))?"
 )
 
 _YEAR_RANGE_BEFORE = re.compile(r"\b(?:19|20|21)\d{2}\s*[-–—/]\s*$")
@@ -85,13 +145,76 @@ _YEAR_RANGE_BEFORE = re.compile(r"\b(?:19|20|21)\d{2}\s*[-–—/]\s*$")
 # directly before it (optionally with one filler word) AND a plural count noun
 # after it (optionally after one adjective): "There were 2000 events".
 _QUANTITY_CUE_BEFORE = re.compile(
-    r"\b(?:were|was|had|has|have|total\s+of|about|around|approximately|roughly|nearly"
-    r"|almost|over|under|reached|recorded|exactly|only)\s+(?:[A-Za-z-]+\s+)?$",
+    r"\b(?:were|was|had|has|have|total\s+of|totalled|totaled|hit|saw|about|around"
+    r"|approximately|roughly|nearly|almost|over|under|reached|recorded|exactly|only)"
+    r"\s+(?:[A-Za-z-]+\s+)?$",
     re.IGNORECASE,
 )
 _COUNT_NOUN_AFTER = re.compile(
     r"\s+(?:[A-Za-z-]+\s+)?(?:events|trips|rides|rows|records|people|passengers|vehicles"
-    r"|orders|items|cases|users|customers|visits|transactions)\b",
+    r"|orders|items|cases|users|customers|visits|transactions|pickups|dropoffs)\b",
+    re.IGNORECASE,
+)
+_PER_UNIT_AFTER = re.compile(r"\s+per\s+[A-Za-z]+\b", re.IGNORECASE)
+_POSITIVE_YEAR_BEFORE = re.compile(
+    r"\b(?:in|since|during|until|through)\s+$",
+    re.IGNORECASE,
+)
+_COVER_YEAR_BEFORE = re.compile(
+    r"\b(?:results|data|series|history|records|dataset|table|query)\s+cover(?:s|ing)?\s+$",
+    re.IGNORECASE,
+)
+_CLAUSE_END_AFTER = re.compile(
+    r"(?:\s*(?:$|[.,;:!?)\u2013\u2014])|\s+(?:and|but|while|whereas)\b)",
+    re.IGNORECASE,
+)
+_YEAR_SPAN_WORDS = re.compile(
+    r"\b(?:from|since|between)\s+((?:19|20|21)\d{2})\s+(?:to|and|until|through)\s+((?:19|20|21)\d{2})\b",
+    re.IGNORECASE,
+)
+_YEAR_RANGE_PREFIXED = re.compile(
+    r"\b(?:in|for|during|over)\s+((?:19|20|21)\d{2})\s*[-–—/]\s*((?:19|20|21)\d{2})\b",
+    re.IGNORECASE,
+)
+
+_WORD_NUM = "|".join(_NUMBER_WORDS)
+_WINDOW_NOUN_RE = re.compile(
+    rf"\b(?P<n>\d+|{_WORD_NUM})\s+(?:(?:rolling|backtest)\s+){{0,2}}(?:windows?|folds?)\b",
+    re.IGNORECASE,
+)
+_H_UNIT = r"(?:month|day|week|period|step)"
+_HORIZON_NOUN_RES = (
+    re.compile(rf"\bnext\s+(?P<n>\d+|{_WORD_NUM})\s+{_H_UNIT}s?\b", re.IGNORECASE),
+    re.compile(
+        rf"\b(?P<n>\d+|{_WORD_NUM})[-\s]{_H_UNIT}s?\s+(?:[A-Za-z0-9_-]+\s+)?(?:forecast|horizon|projection)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(rf"\b(?P<n>\d+|{_WORD_NUM})\s+{_H_UNIT}s?\s+ahead\b", re.IGNORECASE),
+    re.compile(rf"\bhorizon\s+of\s+(?P<n>\d+|{_WORD_NUM})\b", re.IGNORECASE),
+)
+_PCT_TOKEN = r"\d{2}\s?(?:%|percent\b)"
+_LEVEL_NOUN = (
+    r"(?:(?:prediction|nominal|interval)\s+){0,2}"
+    r"(?:intervals?|bands?|PIs?|confidence|coverage)"
+)
+_LEVEL_BEFORE_RES = (
+    re.compile(
+        rf"\b(?P<p1>{_PCT_TOKEN})(?:\s*(?:and|&|/)\s*(?P<p2>{_PCT_TOKEN}))?\s+{_LEVEL_NOUN}\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b(?:coverage|intervals?|bands?|PIs?)\s+(?:at|of|for)\s+(?:the\s+)?"
+        rf"(?P<p1>{_PCT_TOKEN})(?:\s*(?:and|&|/)\s*(?P<p2>{_PCT_TOKEN}))?",
+        re.IGNORECASE,
+    ),
+)
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
+_ACTUAL_COVERAGE_RE = re.compile(
+    r"\b(?:actual|empirical|observed|achieved|reached)\b", re.IGNORECASE
+)
+_INT_TOKEN_RE = re.compile(
+    rf"(?<![\w.])(?P<d>\d{{1,3}}(?:,\d{{3}})*(?:\.0+)?|\d+(?:\.0+)?)(?![\w.])"
+    rf"|\b(?P<w>{_WORD_NUM})\b",
     re.IGNORECASE,
 )
 
@@ -124,33 +247,42 @@ def _mask(text: str) -> str:
     return text
 
 
+def _is_year_label(masked: str, m: re.Match[str]) -> bool:
+    digits = m.group("num")
+    suffix = m.group("suf") or m.group("suf1")
+    exponent = m.group("exp")
+    sign = m.group("sign")
+    return bool(
+        suffix is None
+        and exponent is None
+        and m.group("dollar") is None
+        and re.fullmatch(r"\d{4}", digits)
+        and 1900 <= int(digits) <= 2100
+        and (sign is None or _YEAR_RANGE_BEFORE.search(masked[: m.start("num")]))
+        and not (
+            _QUANTITY_CUE_BEFORE.search(masked, 0, m.start())
+            and _COUNT_NOUN_AFTER.match(masked, m.end("num"))
+        )
+    )
+
+
 def _extract(text: str) -> list[StatedNumber]:
     out: list[StatedNumber] = []
     masked = _mask(text)
     for m in _NUMBER.finditer(masked):
+        if _is_year_label(masked, m):
+            continue
         digits = m.group("num")
         suffix = m.group("suf") or m.group("suf1")
         exponent = m.group("exp")
         sign = m.group("sign")
-        if (
-            suffix is None
-            and exponent is None
-            and m.group("dollar") is None
-            and re.fullmatch(r"\d{4}", digits)
-            and 1900 <= int(digits) <= 2100
-            and (sign is None or _YEAR_RANGE_BEFORE.search(masked[: m.start("num")]))
-            and not (
-                _QUANTITY_CUE_BEFORE.search(masked, 0, m.start())
-                and _COUNT_NOUN_AFTER.match(masked, m.end("num"))
-            )
-        ):
-            continue
         value = float(digits.replace(",", ""))
         if sign in ("-", "−", "–"):
             value = -value
         decimals = len(digits.split(".")[1]) if "." in digits else 0
-        percent = suffix is not None and suffix.lower() in ("%", "percent")
-        scale = _SCALES.get(suffix.lower(), 1) if suffix else 1
+        suf_low = suffix.lower() if suffix else ""
+        percent = suf_low in ("%", "percent", "pp") or suf_low.startswith("percentage")
+        scale = _SCALES.get(suf_low, 1) if suffix else 1
         if exponent is not None:
             scale *= 10.0 ** int(exponent)
         out.append(
@@ -164,6 +296,160 @@ def _extract(text: str) -> list[StatedNumber]:
             )
         )
     return out
+
+
+def _day_int(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    hit = _ORDINAL_DIGITS.search(raw)
+    return int(hit.group(0)) if hit else None
+
+
+def _parse_int_or_word(raw: str) -> int:
+    low = raw.lower()
+    return int(_NUMBER_WORDS[low]) if low in _NUMBER_WORDS else int(raw)
+
+
+def extract_number_words(text: str) -> set[int]:
+    """Integer values written as number words (one..twenty) in ``text``."""
+    return {int(_NUMBER_WORDS[m.group(0).lower()]) for m in _NUMBER_WORD.finditer(text)}
+
+
+def window_count_matches(text: str) -> list[tuple[int, tuple[int, int]]]:
+    """``(count, span)`` pairs for ``<n> [rolling|backtest] window(s)/fold(s)`` in ``text``."""
+    return [
+        (_parse_int_or_word(m.group("n")), m.span("n"))
+        for m in _WINDOW_NOUN_RE.finditer(text)
+    ]
+
+
+def horizon_count_matches(text: str) -> list[tuple[int, tuple[int, int]]]:
+    """``(count, span)`` pairs for horizon phrases (next N months, N-month forecast, N months ahead)."""
+    out: list[tuple[int, tuple[int, int]]] = []
+    for pattern in _HORIZON_NOUN_RES:
+        for m in pattern.finditer(text):
+            out.append((_parse_int_or_word(m.group("n")), m.span("n")))
+    return out
+
+
+def level_count_matches(text: str) -> list[tuple[int, tuple[int, int]]]:
+    """``(level, span)`` pairs for interval/coverage level percentages in ``text``.
+
+    Refuses any sentence mentioning actual/empirical/observed/achieved/reached.
+    """
+    out: list[tuple[int, tuple[int, int]]] = []
+    pos = 0
+    for sent in _SENTENCE_SPLIT.split(text):
+        start = text.find(sent, pos)
+        pos = start + len(sent)
+        if _ACTUAL_COVERAGE_RE.search(sent):
+            continue
+        for pattern in _LEVEL_BEFORE_RES:
+            for m in pattern.finditer(sent):
+                for key in ("p1", "p2"):
+                    raw = m.group(key)
+                    if raw is None:
+                        continue
+                    digits = _ORDINAL_DIGITS.search(raw)
+                    if digits:
+                        s, e = m.span(key)
+                        out.append((int(digits.group(0)), (start + s, start + e)))
+    return out
+
+
+def int_occurrences(text: str, target: int) -> list[tuple[int, int]]:
+    """Spans where ``target`` appears in ``text`` as digits or a number word (excluding date/time tokens)."""
+    blanked = text
+    for pattern in _DATE_TIME_MASKS:
+        blanked = pattern.sub(lambda m: " " * len(m.group(0)), blanked)
+    spans: list[tuple[int, int]] = []
+    for m in _INT_TOKEN_RE.finditer(blanked):
+        if m.group("w") is not None:
+            val = int(_NUMBER_WORDS[m.group("w").lower()])
+        else:
+            val = int(float(m.group("d").replace(",", "")))
+        if val == target:
+            spans.append(m.span())
+    return spans
+
+
+def extract_label_values(text: str) -> set[int]:
+    """Integer values that appear in ``text`` strictly as year, date, or interval labels.
+
+    A 4-digit year 1900-2100 is included only via a short allowlist: ISO/slash
+    date, month name + year, ``in/since/during/until/through/by <year>``,
+    ``from|since|between <year> to|and|until|through <year>``, or a year range
+    after ``in/for/during/over``. Never when ``per <word>`` or a count noun
+    follows.
+    """
+    labels: set[int] = set()
+    for m in _INTERVAL_PHRASE.finditer(text):
+        for pct in re.findall(r"(\d{2})%", m.group(0)):
+            labels.add(int(pct))
+    for m in _ISO_DATE.finditer(text):
+        y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            labels.update((y, mo, d))
+    for m in _SLASH_DATE.finditer(text):
+        a, b, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= a <= 31 and 1 <= b <= 31:
+            labels.update((a, b))
+        if 1900 <= y <= 2100:
+            labels.add(y)
+    for m in _YEAR_MONTH.finditer(text):
+        y, mo = int(m.group(1)), int(m.group(2))
+        if 1 <= mo <= 12:
+            labels.update((y, mo))
+    for m in _MONTH_YEAR_SLASH.finditer(text):
+        mo, y = int(m.group(1)), int(m.group(2))
+        if 1 <= mo <= 12:
+            labels.update((mo, y))
+    for pattern in (_MONTH_DAY_DATE, _DAY_MONTH_DATE):
+        for m in pattern.finditer(text):
+            mon = _MONTH_NUM.get(m.group("mon").lower())
+            if mon is not None:
+                labels.add(mon)
+            for key in ("d1", "d2"):
+                day = _day_int(m.group(key))
+                if day is not None:
+                    labels.add(day)
+            if m.group("y"):
+                labels.add(int(m.group("y")))
+    for pattern in (_MONTH_YEAR_TEXT, _YEAR_MONTH_TEXT):
+        for m in pattern.finditer(text):
+            mon = _MONTH_NUM.get(m.group("mon").lower())
+            if mon is not None:
+                labels.add(mon)
+            labels.add(int(m.group("y")))
+    for pattern in (_YEAR_SPAN_WORDS, _YEAR_RANGE_PREFIXED):
+        for m in pattern.finditer(text):
+            if not _COUNT_NOUN_AFTER.match(text, m.end()) and not _PER_UNIT_AFTER.match(
+                text, m.end()
+            ):
+                labels.update((int(m.group(1)), int(m.group(2))))
+    masked = _mask(text)
+    for m in _NUMBER.finditer(masked):
+        digits = m.group("num")
+        suffix = m.group("suf") or m.group("suf1")
+        if (
+            suffix is not None
+            or m.group("exp") is not None
+            or m.group("dollar") is not None
+            or m.group("sign") is not None
+            or not re.fullmatch(r"\d{4}", digits)
+            or not (1900 <= int(digits) <= 2100)
+        ):
+            continue
+        if _COUNT_NOUN_AFTER.match(masked, m.end("num")) or _PER_UNIT_AFTER.match(
+            masked, m.end("num")
+        ):
+            continue
+        if _POSITIVE_YEAR_BEFORE.search(masked, 0, m.start()) or (
+            _COVER_YEAR_BEFORE.search(masked, 0, m.start())
+            and _CLAUSE_END_AFTER.match(masked, m.end("num"))
+        ):
+            labels.add(int(digits))
+    return labels
 
 
 def extract_numbers(text: str, *, exclude: str = "") -> list[StatedNumber]:

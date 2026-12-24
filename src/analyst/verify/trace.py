@@ -3,6 +3,8 @@
 import math
 import re
 from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
 
 import numpy as np
 import pyarrow as pa
@@ -11,22 +13,28 @@ import pyarrow.types as pat
 from analyst.background import is_background_notification
 from analyst.data.results import ResultStore
 from analyst.errors import UnknownNameError
-from analyst.verify.numbers import StatedNumber, intervals, matches
+from analyst.verify.numbers import StatedNumber, _round, intervals, matches
 
 MAX_CELLS = 2000
 MAX_DERIVATION_CELLS = 200
-_HANDLES_LINE = re.compile(r"^\s*handles:\s*(.+?)\s*$", re.MULTILINE | re.IGNORECASE)
+_HANDLES_LINE = re.compile(
+    r"^\s*(?:[-*]\s+)?(?:\*\*)?handles(?:\*\*)?:(?:\*\*)?\s*(.+?)\s*$",
+    re.MULTILINE | re.IGNORECASE,
+)
 _HANDLE_ID = re.compile(r"r_[0-9a-f]{10}")
+_INTERVAL_COL_PREFIXES = ("lo_", "hi_")
 
 
 @dataclass
 class HandleInfo:
     """A result handle's numeric cells. ``columns`` holds them per column.
 
-    Derivations pair cells of one column, or cells of two different handles;
-    ``values`` alone (no ``columns``) counts as a single column. ``levels`` are
-    a forecast's interval levels (card meta, e.g. 80 and 95): a stated number
-    may equal one directly, but they never enter a derivation.
+    Derivations pair cells of one column, or cells of two different handles
+    (excluding interval columns ``lo_*``/``hi_*``, and date-aligned when both
+    handles carry a date column); ``values`` alone (no ``columns``) counts as a
+    single column. ``levels`` are a forecast's interval levels; ``windows_used``
+    and ``horizon`` are forecast metadata counts checked strictly with matching
+    noun context and never enter derivations.
     """
 
     handle_id: str
@@ -35,15 +43,38 @@ class HandleInfo:
     values: list[float] = field(default_factory=list)
     columns: list[list[float]] = field(default_factory=list)
     levels: list[float] = field(default_factory=list)
+    windows_used: float | None = None
+    horizon: float | None = None
+    backtest_handle: str | None = None
+    column_names: list[str] = field(default_factory=list)
+    column_dates: list[list[date | None]] = field(default_factory=list)
 
     def column_lists(self) -> list[list[float]]:
         return self.columns or ([self.values] if self.values else [])
 
 
-def _numeric_columns(table: pa.Table) -> list[list[float]]:
-    """Numeric cells per column; head and tail kept within MAX_CELLS overall."""
-    cols = [
-        col
+def _row_dates(table: pa.Table) -> list[date | None] | None:
+    """Dates from the first date/timestamp column of ``table``, or None."""
+    for col, field_ in zip(table.columns, table.schema, strict=True):
+        if pat.is_date(field_.type) or pat.is_timestamp(field_.type):
+            out: list[date | None] = []
+            for item in col.to_pylist():
+                if isinstance(item, datetime):
+                    out.append(item.date())
+                elif isinstance(item, date):
+                    out.append(item)
+                else:
+                    out.append(None)
+            return out
+    return None
+
+
+def _extract_columns(
+    table: pa.Table,
+) -> tuple[list[list[float]], list[str], list[list[date | None]]]:
+    """Numeric cells, names, and aligned row dates per column within MAX_CELLS."""
+    selected = [
+        (field_.name, col)
         for col, field_ in zip(table.columns, table.schema, strict=True)
         if (
             pat.is_integer(field_.type)
@@ -51,12 +82,15 @@ def _numeric_columns(table: pa.Table) -> list[list[float]]:
             or pat.is_decimal(field_.type)
         )
     ]
-    if not cols:
-        return []
-    cols = cols[: MAX_CELLS // 2]
-    per_col = max(2, MAX_CELLS // len(cols))
-    out: list[list[float]] = []
-    for col in cols:
+    if not selected:
+        return [], [], []
+    selected = selected[: MAX_CELLS // 2]
+    per_col = max(2, MAX_CELLS // len(selected))
+    raw_dates = _row_dates(table)
+    out_cols: list[list[float]] = []
+    out_names: list[str] = []
+    out_dates: list[list[date | None]] = []
+    for name, col in selected:
         n = len(col)
         if n > per_col:
             half = per_col // 2
@@ -64,6 +98,7 @@ def _numeric_columns(table: pa.Table) -> list[list[float]]:
         else:
             idx = list(range(n))
         cells: list[float] = []
+        dates: list[date | None] = []
         for i in idx:
             cell = col[i].as_py()
             if cell is None:
@@ -71,8 +106,21 @@ def _numeric_columns(table: pa.Table) -> list[list[float]]:
             number = float(cell)
             if math.isfinite(number):
                 cells.append(number)
-        out.append(cells)
-    return out
+                if raw_dates is not None:
+                    dates.append(raw_dates[i])
+        out_cols.append(cells)
+        out_names.append(name)
+        out_dates.append(dates if raw_dates is not None else [])
+    return out_cols, out_names, out_dates
+
+
+def _meta_count(card, key: str, *, allowed_producers: tuple[str, ...]) -> float | None:
+    if card.produced_by not in allowed_producers:
+        return None
+    raw = card.meta.get(key)
+    if isinstance(raw, int | float) and not isinstance(raw, bool):
+        return float(raw)
+    return None
 
 
 def load_handle_info(store: ResultStore, handle_id: str) -> HandleInfo | None:
@@ -81,18 +129,36 @@ def load_handle_info(store: ResultStore, handle_id: str) -> HandleInfo | None:
         if not store.exists(handle_id):
             return None
         card = store.card(handle_id)
-        columns = _numeric_columns(store.load(handle_id))
+        columns, col_names, col_dates = _extract_columns(store.load(handle_id))
     except (UnknownNameError, OSError, ValueError):
         return None
     values = [v for col in columns for v in col]
-    levels = card.meta.get("levels") if card.produced_by == "forecast" else None
+    levels = (
+        card.meta.get("levels")
+        if card.produced_by in ("forecast", "backtest")
+        else None
+    )
     levels = [
         float(x)
         for x in (levels if isinstance(levels, list) else [])
         if isinstance(x, int | float) and not isinstance(x, bool)
     ]
+    raw_bt = card.meta.get("backtest_handle") if card.produced_by == "forecast" else None
+    backtest_handle = raw_bt if isinstance(raw_bt, str) and raw_bt else None
     return HandleInfo(
-        handle_id, card.produced_by, card.governed, values, columns, levels
+        handle_id=handle_id,
+        produced_by=card.produced_by,
+        governed=card.governed,
+        values=values,
+        columns=columns,
+        levels=levels,
+        windows_used=_meta_count(
+            card, "windows_used", allowed_producers=("forecast", "backtest")
+        ),
+        horizon=_meta_count(card, "horizon", allowed_producers=("forecast",)),
+        backtest_handle=backtest_handle,
+        column_names=col_names,
+        column_dates=col_dates,
     )
 
 
@@ -137,15 +203,14 @@ def collect_handles(messages, store: ResultStore) -> dict[str, HandleInfo]:
         if entries:
             for entry in entries:
                 hid = entry["handle_id"]
-                # The store card is authoritative for produced_by/governed:
-                # a message artifact can be stale or forged.
                 loaded = load_handle_info(store, hid)
                 if loaded is not None:
                     found[hid] = loaded
             continue
         if is_background_notification(message):
-            for line in _HANDLES_LINE.findall(_text(message)):
-                for hid in _HANDLE_ID.findall(line):
+            lines = _HANDLES_LINE.findall(_text(message))
+            if lines:
+                for hid in _HANDLE_ID.findall(lines[-1]):
                     if hid in found:
                         continue
                     loaded = load_handle_info(store, hid)
@@ -155,13 +220,13 @@ def collect_handles(messages, store: ResultStore) -> dict[str, HandleInfo]:
 
 
 def direct_handles(x: StatedNumber, handles: list[HandleInfo]) -> list[HandleInfo]:
-    """Handles holding a cell (or interval level) that matches ``x`` as stated."""
+    """Handles holding a cell that matches ``x`` as stated."""
     spans = intervals(x)
     found = []
     for h in handles:
-        if not h.values and not h.levels:
+        if not h.values:
             continue
-        arr = np.array(h.values + h.levels, dtype=float)
+        arr = np.array(h.values, dtype=float)
         mask = np.zeros(arr.shape, dtype=bool)
         for lo, hi in spans:
             mask |= (arr >= lo) & (arr <= hi)
@@ -170,21 +235,82 @@ def direct_handles(x: StatedNumber, handles: list[HandleInfo]) -> list[HandleInf
     return found
 
 
+def _direct_value_match(x: StatedNumber, handles: list[HandleInfo]) -> float | None:
+    """First cell matching ``x``, or None."""
+    spans = intervals(x)
+    for h in handles:
+        if not h.values:
+            continue
+        arr = np.array(h.values, dtype=float)
+        mask = np.zeros(arr.shape, dtype=bool)
+        for lo, hi in spans:
+            mask |= (arr >= lo) & (arr <= hi)
+        for v in arr[mask]:
+            fv = float(v)
+            if matches(x, fv):
+                return fv
+    return None
+
+
 def _derivable(cited: list[HandleInfo]) -> bool:
     return sum(len(h.values) for h in cited) <= MAX_DERIVATION_CELLS
 
 
-def _derive_hit(cited: list[HandleInfo], spans, confirm) -> bool:
+def _dates_align(a: date | None, b: date | None) -> bool:
+    """Whether two row dates pair in cross-handle derivations.
+
+    Pairs same date, same month any whole number of years apart (monthly grain),
+    same calendar date one year apart, or same week / 364 days one year apart.
+    """
+    if a is None or b is None:
+        return False
+    if a == b:
+        return True
+    if a.day == 1 and b.day == 1 and a.month == b.month:
+        return True
+    if a.month == b.month and a.day == b.day and abs(a.year - b.year) == 1:
+        return True
+    if abs((a - b).days) == 364:
+        return True
+    ai, bi = a.isocalendar(), b.isocalendar()
+    return (
+        a.weekday() == b.weekday()
+        and ai.week == bi.week
+        and abs(ai.year - bi.year) == 1
+    )
+
+
+def _derivable_columns(
+    cited: list[HandleInfo],
+) -> list[tuple[int, np.ndarray, list[date | None]]]:
+    """Non-interval columns of ``cited`` with their handle index and aligned dates."""
+    out: list[tuple[int, np.ndarray, list[date | None]]] = []
+    for hi, h in enumerate(cited):
+        col_lists = h.column_lists()
+        for ci, col in enumerate(col_lists):
+            if not col:
+                continue
+            name = h.column_names[ci] if ci < len(h.column_names) else ""
+            if name.startswith(_INTERVAL_COL_PREFIXES):
+                continue
+            dates = (
+                h.column_dates[ci]
+                if ci < len(h.column_dates) and len(h.column_dates[ci]) == len(col)
+                else []
+            )
+            out.append((hi, np.array(col, dtype=float), dates))
+    return out
+
+
+def _derive_hit(cited: list[HandleInfo], spans, confirm) -> float | None:
     """One-hop a-b, (a-b)/b*100, a/b*100, a/b between allowed cell pairs.
 
     Allowed: two cells of the same column, or cells of two different cited
-    handles. Cells of two different columns of one handle are not paired.
+    handles (date-aligned when both handles carry dates). Interval columns
+    (``lo_*``, ``hi_*``) and pairs from two columns of one handle are excluded.
+    Returns the true derived float on hit, else None.
     """
-    cols = []
-    for hi, h in enumerate(cited):
-        for col in h.column_lists():
-            uniq, counts = np.unique(np.array(col, dtype=float), return_counts=True)
-            cols.append((hi, uniq, counts))
+    raw_cols = _derivable_columns(cited)
 
     def hit(derived: np.ndarray) -> np.ndarray:
         mask = np.zeros(derived.shape, dtype=bool)
@@ -192,60 +318,143 @@ def _derive_hit(cited: list[HandleInfo], spans, confirm) -> bool:
             mask |= (derived >= lo) & (derived <= hi)
         return mask
 
+    def check_pair(a: float, bvals: np.ndarray, usable: np.ndarray) -> float | None:
+        nonzero = bvals != 0
+        candidates = (
+            (a - bvals, usable),
+            ((a - bvals) / bvals * 100, usable & nonzero),
+            (a / bvals * 100, usable & nonzero),
+            (a / bvals, usable & nonzero),
+        )
+        for derived, mask in candidates:
+            for idx in np.nonzero(hit(derived) & mask)[0]:
+                val = float(derived[idx])
+                if confirm(val):
+                    return val
+        return None
+
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        for ai, (ah, avals, _) in enumerate(cols):
-            for bi, (bh, bvals, bcounts) in enumerate(cols):
-                if ah == bh and ai != bi:
+        for ai, (ah, aarr, adates) in enumerate(raw_cols):
+            # Same-column pairs: deduplicate for speed while respecting multiplicity.
+            auniq, acounts = np.unique(aarr, return_counts=True)
+            for i, a in enumerate(auniq):
+                usable = np.ones(len(auniq), dtype=bool)
+                usable[i] = acounts[i] >= 2
+                found = check_pair(float(a), auniq, usable)
+                if found is not None:
+                    return found
+
+            for bi, (bh, barr, bdates) in enumerate(raw_cols):
+                if ah == bh:
                     continue
-                nonzero = bvals != 0
-                for i, a in enumerate(avals):
-                    usable = np.ones(len(bvals), dtype=bool)
-                    if ai == bi:
-                        usable[i] = bcounts[i] >= 2
-                    candidates = (
-                        (a - bvals, usable),
-                        ((a - bvals) / bvals * 100, usable & nonzero),
-                        (a / bvals * 100, usable & nonzero),
-                        (a / bvals, usable & nonzero),
-                    )
-                    for derived, mask in candidates:
-                        for idx in np.nonzero(hit(derived) & mask)[0]:
-                            if confirm(float(derived[idx])):
-                                return True
-    return False
+                if adates and bdates:
+                    for i, (a, da) in enumerate(zip(aarr, adates, strict=True)):
+                        aligned = np.array(
+                            [_dates_align(da, db) for db in bdates], dtype=bool
+                        )
+                        if not aligned.any():
+                            continue
+                        found = check_pair(float(a), barr[aligned], np.ones(int(aligned.sum()), dtype=bool))
+                        if found is not None:
+                            return found
+                else:
+                    buniq = np.unique(barr)
+                    usable = np.ones(len(buniq), dtype=bool)
+                    for a in auniq:
+                        found = check_pair(float(a), buniq, usable)
+                        if found is not None:
+                            return found
+    return None
+
+
+def trace_value_match(
+    x: StatedNumber, cited: list[HandleInfo], *, derive: bool = True
+) -> float | None:
+    """True matched cell or one-hop derived value for ``x`` over ``cited``, or None."""
+    direct = _direct_value_match(x, cited)
+    if direct is not None:
+        return direct
+    if not derive or not _derivable(cited):
+        return None
+    return _derive_hit(cited, intervals(x), lambda d: matches(x, d))
 
 
 def trace_value(
     x: StatedNumber, cited: list[HandleInfo], *, derive: bool = True
 ) -> bool:
     """A direct match, or (``derive``) a one-hop derivation over ``cited``."""
-    if direct_handles(x, cited):
-        return True
-    if not derive or not _derivable(cited):
-        return False
-    return _derive_hit(cited, intervals(x), lambda d: matches(x, d))
+    return trace_value_match(x, cited, derive=derive) is not None
 
 
 def _close(a: float, b: float) -> bool:
     return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
 
 
-def trace_float(value: float, cited: list[HandleInfo]) -> bool:
-    """Trace an exact claim value (rel. tolerance 1e-9), directly or one hop.
+def _float_decimals(value: float) -> int:
+    exp = Decimal(repr(float(value))).as_tuple().exponent
+    return -exp if isinstance(exp, int) and exp < 0 else 0
 
-    A percent given as a number (-2.99) also matches the fraction (-0.0299).
+
+def trace_float(
+    value: float,
+    cited: list[HandleInfo],
+    *,
+    derive: bool = True,
+    decimals: int | None = None,
+) -> float | None:
+    """Trace a claim value directly or (if ``derive``) via one-hop derivation over ``cited``.
+
+    Returns the true matched cell or derived float, or None. Integer-valued
+    numbers keep an exact check (rel. tolerance 1e-9) unless ``decimals`` is
+    given explicitly. Numbers with a fractional part (or explicit ``decimals``)
+    match any handle cell or one-hop derived value that rounds to ``value`` at
+    that precision (Plan B §7). A percent given as a number (-5.4) also matches
+    the fraction (-0.054).
     """
-    targets = (value, value / 100)
+    if not math.isfinite(value):
+        return None
+    if decimals is None and float(value).is_integer():
+        targets = (value, value / 100)
 
-    def confirm(d: float) -> bool:
-        return any(_close(d, t) for t in targets)
+        def confirm(d: float) -> bool:
+            return any(_close(d, t) for t in targets)
 
-    if any(confirm(v) for h in cited for v in h.values):
-        return True
-    if not _derivable(cited):
-        return False
-    spans = []
-    for t in targets:
-        pad = 2e-9 * max(abs(t), 1e-3)
-        spans.append((t - pad, t + pad))
-    return _derive_hit(cited, spans, confirm)
+        for h in cited:
+            for v in h.values:
+                if confirm(v):
+                    return v
+        if not derive or not _derivable(cited):
+            return None
+        spans = []
+        for t in targets:
+            pad = 2e-9 * max(abs(t), 1e-3)
+            spans.append((t - pad, t + pad))
+        return _derive_hit(cited, spans, confirm)
+
+    if decimals is None:
+        decimals = _float_decimals(value)
+    target = Decimal(repr(float(value)))
+
+    def confirm_rounded(d: float) -> bool:
+        if not math.isfinite(d):
+            return False
+        if _round(d, decimals) == target:
+            return True
+        d100 = d * 100.0
+        if math.isfinite(d100) and _round(d100, decimals) == target:
+            return True
+        return math.isclose(d, value, rel_tol=1e-12, abs_tol=1e-15) or math.isclose(
+            d, value / 100.0, rel_tol=1e-12, abs_tol=1e-15
+        )
+
+    for h in cited:
+        for v in h.values:
+            if confirm_rounded(v):
+                return v
+    if not derive or not _derivable(cited):
+        return None
+    half = 0.5 * 10.0 ** (-decimals)
+    pad = 1e-9 * max(1.0, abs(value))
+    lo, hi = value - half - pad, value + half + pad
+    spans = [(lo, hi), (lo / 100.0, hi / 100.0)]
+    return _derive_hit(cited, spans, confirm_rounded)

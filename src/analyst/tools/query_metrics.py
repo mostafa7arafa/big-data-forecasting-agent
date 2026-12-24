@@ -28,7 +28,9 @@ class MetricQueryArgs(MetricQuery):
 def query_metrics(runtime: ToolRuntime[AnalystContext], **kwargs) -> Result:
     """Run a governed metric query (metrics, dimensions, filters, grain, time range).
 
-    Returns a summary card and a result handle; prefer this over run_sql.
+    With ``compare_to``, returns ``<metric>_compare``, ``<metric>_change``
+    (current minus compare), and ``<metric>_change_pct``. Returns a summary card
+    and a result handle; prefer this over run_sql.
     """
     return run_tool(
         "query_metrics",

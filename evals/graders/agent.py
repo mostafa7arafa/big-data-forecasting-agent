@@ -216,7 +216,7 @@ def key_unit(col: str) -> str:
     """
     if col.endswith("_pct"):
         return "percent"
-    base = col.removesuffix("_compare")
+    base = col.removesuffix("_compare").removesuffix("_change")
     return "ratio" if base in _ratio_metrics() else "value"
 
 

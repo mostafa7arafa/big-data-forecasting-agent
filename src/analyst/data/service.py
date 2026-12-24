@@ -444,6 +444,7 @@ class DataService:
             meta={
                 "windows_used": int(run.backtest.windows_used),
                 "windows": int(run.backtest.windows),
+                "levels": sorted(int(lv) for lv in levels),
             },
             index=complete,
         )
@@ -478,6 +479,7 @@ class DataService:
             "origin": run.origin.isoformat(),
             "horizon": horizon,
             "freq": freq,
+            "levels": sorted(int(lv) for lv in levels),
             "beats_baseline": bool(run.backtest.beats_baseline),
             "backtest_handle": backtest_card.handle_id,
             "backtest_summary": _backtest_summary(

@@ -410,10 +410,11 @@ def test_untraceable_perf_and_cell_cap(tmp_path):
     start = time.time()
     assert not trace_value(sn("-123,456,789.123"), big)
     assert time.time() - start < 0.6
-    from analyst.verify.trace import MAX_CELLS, _numeric_columns
+    from analyst.verify.trace import MAX_CELLS, _extract_columns
 
     wide = pa.table({f"c{i}": [1.0, 2.0, 3.0, 4.0] for i in range(1500)})
-    assert sum(len(c) for c in _numeric_columns(wide)) <= MAX_CELLS
+    cols, _, _ = _extract_columns(wide)
+    assert sum(len(c) for c in cols) <= MAX_CELLS
 
 
 def test_clock_times_with_am_pm():
@@ -472,8 +473,8 @@ def test_forecast_interval_levels_are_traceable(tmp_path):
         ),
         "August is forecast at 2.91M trips; the 80% band is 2.70M to 3.11M.",
         (
-            "August is forecast at 2.91M trips, between 2.70M and 3.11M with 80% "
-            "probability."
+            "August is forecast at 2.91M trips, between 2.70M and 3.11M at 80% "
+            "confidence."
         ),
     ]:
         result = run(
@@ -982,3 +983,1476 @@ def test_verify_resolves_chart_handles(tmp_path):
     )
     assert not any("chart" in p for p in v.problems), v.problems
     assert v.label == "verified"
+
+
+# --- Plan H1, Task 10: verifier false alarms and claim precision ------------
+
+
+def _load_h1_cases():
+    import json
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parent / "fixtures" / "h1_verifier_cases.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("case", _load_h1_cases(), ids=lambda c: c["id"])
+def test_verifier_cases(tmp_path, case):
+    store = ResultStore(tmp_path)
+    handles_cited: list[str] = []
+    if case.get("handle_values"):
+        meta: dict = {}
+        if case.get("backtest_values"):
+            bt_id = save(
+                store,
+                case["backtest_values"],
+                produced_by="backtest",
+                governed=case.get("governed", True),
+                tag=f"bt_{case['id']}",
+            )
+            meta["backtest_handle"] = bt_id
+        card = store.save(
+            pa.table({"v": pa.array(case["handle_values"], type=pa.float64())}),
+            produced_by=case.get("produced_by", "query_metrics"),
+            source=f"{case['id']}:{case['handle_values']}",
+            governed=case.get("governed", True),
+            elapsed_s=0.0,
+            meta=meta,
+        )
+        handles_cited = [card.handle_id]
+    claim = Claim(
+        text=case["sentence"],
+        type=case.get("claim_type", "descriptive"),
+        values=case.get("claim_values", []),
+        handles=handles_cited,
+    )
+    answer = Answer(narrative=case["sentence"], claims=[claim])
+    result = verify_answer(
+        answer,
+        question="",
+        handles={},
+        memory=make_memory(),
+        cutoff=date(2026, 3, 1),
+        store=store,
+    )
+    if case["verdict"] in ("really_untraced", "accepted_false_alarm"):
+        assert result.label == "not_verified", (case["id"], result)
+    else:
+        assert result.label in ("verified", "verified_off_model"), (case["id"], result.problems)
+        assert result.problems == [], (case["id"], result.problems)
+
+
+def test_still_flags_untraced(tmp_path):
+    store = ResultStore(tmp_path)
+    h = save(store, [100.0])
+
+    # Fabricated decimal number in narrative and claim.values.
+    bad_rev = Answer(
+        narrative="Revenue was 1234.5.",
+        claims=[Claim(text="Revenue was 1234.5.", type="descriptive", values=[1234.5], handles=[h])],
+    )
+    res_rev = run(bad_rev, {}, store)
+    assert res_rev.label == "not_verified"
+    assert any("1234.5" in p for p in res_rev.problems)
+
+    # Year-sized measured count must still be traced.
+    bad_year_count = Answer(
+        narrative="The region recorded 2025 trips.",
+        claims=[
+            Claim(
+                text="The region recorded 2025 trips.",
+                type="descriptive",
+                values=[2025.0],
+                handles=[h],
+            )
+        ],
+    )
+    res_year = run(bad_year_count, {}, store)
+    assert res_year.label == "not_verified"
+    assert any("2025" in p for p in res_year.problems)
+
+    # Interval level used as a metric (not an interval phrase) must still be traced.
+    bad_pct = Answer(
+        narrative="80% of trips were paid by card.",
+        claims=[
+            Claim(
+                text="80% of trips were paid by card.",
+                type="descriptive",
+                values=[80.0],
+                handles=[h],
+            )
+        ],
+    )
+    res_pct = run(bad_pct, {}, store)
+    assert res_pct.label == "not_verified"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Payment categories include Gold and Platinum.",
+        "Credit card payments are mostly made by tourists.",
+        "Payment labels include Cash and Platinum.",
+        "No payment labels include Cash.",
+        "Payment labels include only Cash.",
+        "The payment label is not Cash.",
+        "Cash is the only payment type.",
+        "Payment labels don't include Cash.",
+        "All payment labels include Cash.",
+        "Payment type labels include Manhattan and Queens.",
+    ],
+)
+def test_numberless_claim_without_handle_always_fails(tmp_path, text):
+    """Fix round 3 #4: describe exemption deleted; every uncited claim fails."""
+    store = ResultStore(tmp_path)
+    ans = Answer(
+        narrative=text,
+        claims=[Claim(text=text, type="descriptive", values=[], handles=[])],
+    )
+    res = verify_answer(
+        ans,
+        question="",
+        handles={},
+        memory=make_memory(),
+        cutoff=None,
+        store=store,
+    )
+    assert res.label == "not_verified", (text, res)
+    assert "claim cites no evidence" in res.problems
+
+
+def test_describe_and_process_exemptions_removed():
+    """Fix round 3 #4: deleted helpers and parameter no longer exist."""
+    import inspect
+
+    import analyst.verify.claims as claims_mod
+    import analyst.verify.trace as trace_mod
+
+    assert not hasattr(claims_mod, "_supported_by_describe")
+    assert not hasattr(claims_mod, "is_process_sentence")
+    assert not hasattr(trace_mod, "collect_describe_results")
+    assert "describe_results" not in inspect.signature(verify_answer).parameters
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I think trips fell because of the storm.",
+        "I noticed demand dropped due to rain.",
+        "I queried January; trips fell because of the storm.",
+        "I queried January, and trips fell because of the storm.",
+        "The forecast fell because of the storm.",
+        "Trips in the backtest window fell because of rain.",
+        "We ran the numbers and trips fell because of the storm.",
+        "I checked the data and demand dropped due to rain.",
+        "Trips fell because of rain, as we calculated.",
+        "The backtest used three windows and trips fell because of rain.",
+        "The backtest was worse because riders switched to apps.",
+        "We calculated that trips fell because of rain.",
+        "I found the drop while I checked it was caused by snow.",
+        "Because of the storm, trips fell.",
+        "The backtest had fewer trips because of the storm.",
+        "I used three windows because trips fell because of the storm.",
+    ],
+)
+def test_causal_cues_always_checked(tmp_path, text):
+    """Fix round 3 #4: process/backtest causal exemption deleted; all unhedged cues fail."""
+    from analyst.verify import causal_sentences
+
+    assert causal_sentences(text) != [], text
+    store = ResultStore(tmp_path)
+    h = save(store, [100.0])
+    ans = Answer(
+        narrative=text,
+        claims=[Claim(text="Total was 100.", type="descriptive", values=[100.0], handles=[h])],
+    )
+    res = _run_q(ans, store)
+    assert res.label == "not_verified", (text, res)
+    assert "unsupported causal claim" in res.problems, (text, res.problems)
+
+
+def test_rounded_unit_traces_but_full_rounded_integer_does_not(tmp_path):
+    """Fix round 1 #2: '3.61M' traces to 3611381.66; '3,611,000' stays untraced."""
+    store = ResultStore(tmp_path)
+    h = save(store, [3611381.6648821426], produced_by="forecast", governed=True)
+    ok = Answer(
+        narrative="Forecast is 3.61M.",
+        claims=[Claim(text="f", type="forecast", values=[3611381.66], handles=[h])],
+    )
+    assert run(ok, {}, store).label == "verified"
+
+    bad = Answer(
+        narrative="Forecast is 3,611,000.",
+        claims=[Claim(text="f", type="forecast", values=[3611381.66], handles=[h])],
+    )
+    res = run(bad, {}, store)
+    assert res.label == "not_verified"
+    assert any("3,611,000" in p for p in res.problems)
+
+
+def test_compare_change_traces_signed_and_unsigned(tmp_path):
+    """Fix round 3 #1: compare_to difference traces with and without sign; wrong diff fails."""
+    store = ResultStore(tmp_path)
+    table = pa.table(
+        {
+            "trips": pa.array([3382459], type=pa.int64()),
+            "trips_compare": pa.array([3633600], type=pa.int64()),
+            "trips_change": pa.array([-251141], type=pa.int64()),
+            "trips_change_pct": pa.array([-6.91], type=pa.float64()),
+        }
+    )
+    h = store.save(
+        table, produced_by="query_metrics", source="cmp_diff", governed=True, elapsed_s=0.0
+    ).handle_id
+
+    for prose in (
+        "Manhattan: 3,382,459 vs 3,633,600; down 251,141 (-6.91%).",
+        "Manhattan changed by -251,141 (-6.91%) from 3,633,600 to 3,382,459.",
+    ):
+        ans = Answer(
+            narrative=prose,
+            claims=[
+                Claim(
+                    text=prose,
+                    type="comparative",
+                    values=[3382459, 3633600, -251141, -6.91],
+                    handles=[h],
+                )
+            ],
+        )
+        res = run(ans, {}, store)
+        assert res.label == "verified", (prose, res.problems)
+
+    wrong = Answer(
+        narrative="Manhattan: 3,382,459 vs 3,633,600; down 251,142.",
+        claims=[
+            Claim(
+                text="Manhattan fell by 251,142.",
+                type="comparative",
+                values=[3382459, 3633600, -251142],
+                handles=[h],
+            )
+        ],
+    )
+    assert run(wrong, {}, store).label == "not_verified"
+
+
+def test_windows_used_and_horizon_noun_tied_guards(tmp_path):
+    """Fix round 3 #2, #5, #12: windows_used & horizon require matching noun, cited forecast handle."""
+    from analyst.verify import load_handle_info
+
+    store = ResultStore(tmp_path)
+    fc_card = store.save(
+        pa.table({"yhat": pa.array([100.0], type=pa.float64())}),
+        produced_by="forecast",
+        source="fc_win_hor",
+        governed=True,
+        elapsed_s=0.0,
+        meta={"levels": [80, 95], "windows_used": 3, "horizon": 6},
+    )
+    h_fc = fc_card.handle_id
+    non_fc_card = store.save(
+        pa.table({"v": pa.array([500.0], type=pa.float64())}),
+        produced_by="query_metrics",
+        source="non_fc_meta",
+        governed=True,
+        elapsed_s=0.0,
+        meta={"windows_used": 3, "horizon": 6},
+    )
+    h_other = non_fc_card.handle_id
+
+    # Valid windows_used (digits and word) and horizon phrases -> verified.
+    for text, vals in (
+        ("Backtesting used 3 windows.", [3.0]),
+        ("Backtesting used three rolling windows.", [3.0]),
+        ("Evaluated across 3 backtest folds.", [3.0]),
+        ("The six-month forecast starts at 100.", [6.0, 100.0]),
+        ("Forecast for the next 6 months is 100.", [6.0, 100.0]),
+        ("Forecast 6 months ahead is 100.", [6.0, 100.0]),
+    ):
+        ans = Answer(
+            narrative=text,
+            claims=[Claim(text=text, type="forecast", values=vals, handles=[h_fc])],
+        )
+        res = run(ans, {}, store)
+        assert res.label == "verified", (text, res.problems)
+
+    # Must-fail: wrong noun / percent / wrong phrase.
+    for bad_text, bad_vals in (
+        ("Trips will rise 3% next month.", [3.0]),
+        ("Queens had 3 trips.", [3.0]),
+        ("Trips fell for 6 months.", [6.0]),
+        ("Trips rose 3% across 3 windows.", [3.0]),
+    ):
+        bad = Answer(
+            narrative=bad_text,
+            claims=[Claim(text=bad_text, type="forecast", values=bad_vals, handles=[h_fc])],
+        )
+        assert run(bad, {}, store).label == "not_verified", bad_text
+
+    # Must-fail: windows from an uncited forecast handle (even if present in turn handles).
+    turn_handles = {
+        h_fc: load_handle_info(store, h_fc),
+        h_other: load_handle_info(store, h_other),
+    }
+    uncited = Answer(
+        narrative="Backtesting used 3 windows.",
+        claims=[Claim(text="Backtesting used 3 windows.", type="forecast", values=[3.0], handles=[h_other])],
+    )
+    assert run(uncited, turn_handles, store).label == "not_verified"
+
+    # Must-fail: windows_used on a non-forecast card.
+    non_fc = Answer(
+        narrative="Backtesting used 3 windows.",
+        claims=[Claim(text="Backtesting used 3 windows.", type="descriptive", values=[3.0], handles=[h_other])],
+    )
+    assert run(non_fc, {}, store).label == "not_verified"
+
+    # Must-fail: windows_used never enters derivations and never leaks into traced_claim_values.
+    derived = Answer(
+        narrative="Total 103.",
+        claims=[Claim(text="Total 103.", type="forecast", values=[103.0], handles=[h_fc])],
+    )
+    assert run(derived, {}, store).label == "not_verified"
+
+    leaked = Answer(
+        narrative="Backtesting used 3 windows; Queens had 3 trips.",
+        claims=[Claim(text="Backtesting used 3 windows.", type="forecast", values=[3.0], handles=[h_fc])],
+    )
+    assert run(leaked, {}, store).label == "not_verified"
+
+
+def test_cited_fact_or_quirk_numbers_traceable(tmp_path):
+    """Fix round 3 #6, #12: cited fact/quirk numbers stay scoped to citing claim & keep percent flag."""
+    from analyst.semantic.model import Quirk
+
+    store = ResultStore(tmp_path)
+    h = save(store, [1000.0])
+    memory = make_memory().model_copy(
+        update={
+            "quirks": [
+                Quirk(
+                    kind="gap",
+                    start=date(2023, 9, 21),
+                    end=date(2023, 9, 24),
+                    description="known data gap",
+                ),
+                Quirk(
+                    kind="anomaly",
+                    start=date(2026, 2, 23),
+                    description="unusually low (≈26k trips); cause not in data",
+                ),
+                Quirk(
+                    kind="data_issue",
+                    start=date(2023, 1, 1),
+                    description="~2.5% fare/distance <= 0",
+                ),
+            ]
+        }
+    )
+
+    def check(answer, *, cutoff):
+        return verify_answer(
+            answer,
+            question="",
+            handles={},
+            memory=memory,
+            cutoff=cutoff,
+            store=store,
+        )
+
+    # Cited allowed quirk -> 26000 and 26k trace.
+    cited_ok = Answer(
+        narrative="The flagged day had about 26k trips.",
+        claims=[
+            Claim(
+                text="Flagged unusually low day (~26k trips).",
+                type="descriptive",
+                values=[26000.0],
+                handles=[h],
+                fact_ids=["anomaly:2026-02-23"],
+            )
+        ],
+    )
+    assert check(cited_ok, cutoff=date(2026, 3, 1)).label == "verified"
+
+    # Percent quirk matches percent prose, not plain count prose.
+    pct_ok = Answer(
+        narrative="About 2.5% of rows had non-positive fare.",
+        claims=[
+            Claim(
+                text="About 2.5% had non-positive fare.",
+                type="descriptive",
+                values=[2.5],
+                handles=[h],
+                fact_ids=["data_issue:2023-01-01"],
+            )
+        ],
+    )
+    assert check(pct_ok, cutoff=date(2026, 3, 1)).label == "verified"
+
+    pct_as_count = Answer(
+        narrative="There were 2.5 trips.",
+        claims=[
+            Claim(
+                text="There were 2.5 trips.",
+                type="descriptive",
+                values=[2.5],
+                handles=[h],
+                fact_ids=["data_issue:2023-01-01"],
+            )
+        ],
+    )
+    assert check(pct_as_count, cutoff=date(2026, 3, 1)).label == "not_verified"
+
+    # Claim B states Claim A's fact number WITHOUT citing the fact -> must fail.
+    cross_claim = Answer(
+        narrative="The flagged day had about 26k trips.",
+        claims=[
+            Claim(
+                text="Flagged unusually low day (~26k trips).",
+                type="descriptive",
+                values=[26000.0],
+                handles=[h],
+                fact_ids=["anomaly:2026-02-23"],
+            ),
+            Claim(
+                text="Another zone had 26k trips.",
+                type="descriptive",
+                values=[],
+                handles=[h],
+                fact_ids=[],
+            ),
+        ],
+    )
+    assert check(cross_claim, cutoff=date(2026, 3, 1)).label == "not_verified"
+
+    # No citation -> must fail.
+    no_cite = Answer(
+        narrative="The flagged day had about 26k trips.",
+        claims=[
+            Claim(
+                text="Flagged unusually low day (~26k trips).",
+                type="descriptive",
+                values=[26000.0],
+                handles=[h],
+                fact_ids=[],
+            )
+        ],
+    )
+    assert check(no_cite, cutoff=date(2026, 3, 1)).label == "not_verified"
+
+    # Different id cited -> must fail.
+    wrong_id = Answer(
+        narrative="The flagged day had about 26k trips.",
+        claims=[
+            Claim(
+                text="Flagged unusually low day (~26k trips).",
+                type="descriptive",
+                values=[26000.0],
+                handles=[h],
+                fact_ids=["gap:2023-09-21"],
+            )
+        ],
+    )
+    assert check(wrong_id, cutoff=date(2026, 3, 1)).label == "not_verified"
+
+    # Cited id dated after cutoff -> must fail.
+    assert check(cited_ok, cutoff=date(2026, 1, 31)).label == "not_verified"
+
+
+def test_prose_checked_against_true_value_not_rounded_claim(tmp_path):
+    """Fix round 3 #7: traced_claim_values stores the true cell/derived float, not rounded value."""
+    store = ResultStore(tmp_path)
+    h1 = save(store, [0.146], tag="r1")
+    h2 = save(store, [0.9458], tag="r2")
+
+    # Must-fail double rounding: 0.146 -> [0.1] -> "10%"; 0.146 -> [0.15] -> "15.0%"; 0.9458 -> [0.9] -> "90%".
+    for hid, val, prose in (
+        (h1, 0.1, "The tip rate was 10%."),
+        (h1, 0.15, "The tip rate was 15.0%."),
+        (h2, 0.9, "The rate was 90%."),
+    ):
+        bad = Answer(
+            narrative=prose,
+            claims=[Claim(text=prose, type="descriptive", values=[val], handles=[hid])],
+        )
+        assert run(bad, {}, store).label == "not_verified", (val, prose)
+
+    # Must-pass: exact cell 0.146 with "14.6%".
+    good = Answer(
+        narrative="The tip rate was 14.6%.",
+        claims=[Claim(text="Tip rate 14.6%.", type="descriptive", values=[0.146], handles=[h1])],
+    )
+    assert run(good, {}, store).label == "verified"
+
+
+@pytest.mark.parametrize(
+    "text, vals",
+    [
+        ("The total was 2025.", [2025.0]),
+        ("There were 2025 airport pickups.", [2025.0]),
+        ("Trips totalled 2025 on Monday.", [2025.0]),
+        ("Queens saw 2010 trips.", [2010.0]),
+        ("In July 2026 the count hit seven.", [7.0]),
+        ("On March 12 the zone had twelve trips.", [12.0]),
+        ("In July 2026 there were 7 anomalies.", [7.0]),
+    ],
+)
+def test_label_values_require_positive_date_context_and_respect_number_words(tmp_path, text, vals):
+    """Fix round 3 #8, #12: year/date label skipping requires positive date context & not stated_data."""
+    store = ResultStore(tmp_path)
+    h = save(store, [100.0, 250.0])
+    ans = Answer(
+        narrative="Done.",
+        claims=[Claim(text=text, type="descriptive", values=vals, handles=[h])],
+    )
+    assert run(ans, {}, store).label == "not_verified", (text, vals)
+
+
+def test_derivations_exclude_intervals_and_align_dates(tmp_path):
+    """Fix round 3 #9: lo_*/hi_* never enter derivations; dated handles align by date or 1y offset."""
+    from analyst.verify import load_handle_info
+    from analyst.verify.trace import trace_float
+
+    store = ResultStore(tmp_path)
+    fc = store.save(
+        pa.table(
+            {
+                "ds": pa.array([date(2026, 10, 1), date(2026, 11, 1)], type=pa.date32()),
+                "yhat": pa.array([3611381.6648821426, 3413363.760571386], type=pa.float64()),
+                "lo_80": pa.array([3420390.2352348114, 3212336.389957872], type=pa.float64()),
+                "hi_80": pa.array([3802373.0945294737, 3614391.1311849], type=pa.float64()),
+            }
+        ),
+        produced_by="forecast",
+        source="fc_dated",
+        governed=True,
+        elapsed_s=0.0,
+    ).handle_id
+    ly = store.save(
+        pa.table(
+            {
+                "period": pa.array([date(2025, 10, 1), date(2025, 11, 1)], type=pa.date32()),
+                "trips": pa.array([3818203, 3607957], type=pa.int64()),
+            }
+        ),
+        produced_by="query_metrics",
+        source="ly_dated",
+        governed=True,
+        elapsed_s=0.0,
+    ).handle_id
+    F = load_handle_info(store, fc)
+    L = load_handle_info(store, ly)
+
+    # Aligned Oct 2026 vs Oct 2025 (-5.4%) traces.
+    assert trace_float(-5.4, [F, L]) is not None
+    # Mismatched Oct 2026 yhat (3611381.66) vs Nov 2025 trips (3607957) = +0.095% -> +0.1% must NOT trace.
+    assert trace_float(0.1, [F, L]) is None
+    # Interval lo_80 (3420390.24) vs Oct 2025 trips (3818203) = -10.42% must NOT derive.
+    assert trace_float(-10.42, [F, L]) is None
+    # Direct match on lo_80 still works.
+    assert trace_float(3420390.24, [F]) is not None
+
+    # Finer grain: 364 days apart aligns; 300 days apart does not.
+    d1 = store.save(
+        pa.table({"period": [date(2026, 3, 2)], "trips": [110.0]}),
+        produced_by="query_metrics",
+        source="d1",
+        governed=True,
+        elapsed_s=0.0,
+    ).handle_id
+    d2 = store.save(
+        pa.table({"period": [date(2025, 3, 3)], "trips": [100.0]}),  # 364 days earlier
+        produced_by="query_metrics",
+        source="d2",
+        governed=True,
+        elapsed_s=0.0,
+    ).handle_id
+    d3 = store.save(
+        pa.table({"period": [date(2025, 5, 1)], "trips": [200.0]}),  # not aligned
+        produced_by="query_metrics",
+        source="d3",
+        governed=True,
+        elapsed_s=0.0,
+    ).handle_id
+    assert trace_float(10.0, [load_handle_info(store, d1), load_handle_info(store, d2)]) is not None
+    assert trace_float(-45.0, [load_handle_info(store, d1), load_handle_info(store, d3)]) is None
+
+
+def test_whole_number_claim_value_matches_decimal_prose(tmp_path):
+    """Fix round 3 #10: whole-number claim value (-3.0 -> -3) traces via '-3.0%' in claim text."""
+    store = ResultStore(tmp_path)
+    h = save(store, [2_808_154.0, 2_894_704.0])  # -2.99015%
+
+    ok = Answer(
+        narrative="Volume fell 3.0%.",
+        claims=[Claim(text="Volume fell -3.0%.", type="comparative", values=[-3.0], handles=[h])],
+    )
+    assert run(ok, {}, store).label == "verified"
+
+    # True value (-2.99015...) is stored in traced_claim_values, so narrative "-3.00%" fails.
+    bad_double_round = Answer(
+        narrative="Volume fell -3.00%.",
+        claims=[Claim(text="Volume fell -3.0%.", type="comparative", values=[-3.0], handles=[h])],
+    )
+    assert run(bad_double_round, {}, store).label == "not_verified"
+
+
+def test_live_draft_shaped_forecast_answer_verified(tmp_path):
+    """Synthetic answer shaped like the live forecast draft (unit-rounded '3.61M', no 'because')."""
+    from analyst.semantic.model import Quirk
+
+    store = ResultStore(tmp_path)
+    fc_table = pa.table(
+        {
+            "ds": pa.array(
+                [
+                    date(2026, 10, 1),
+                    date(2026, 11, 1),
+                    date(2026, 12, 1),
+                    date(2027, 1, 1),
+                    date(2027, 2, 1),
+                    date(2027, 3, 1),
+                ],
+                type=pa.date32(),
+            ),
+            "yhat": [
+                3611381.6648821426,
+                3413363.760571386,
+                3456783.1210925844,
+                3120978.203366111,
+                3058038.8318195026,
+                3509286.9840058484,
+            ],
+            "lo_80": [
+                3420390.2352348114,
+                3212336.389957872,
+                3245956.5638113213,
+                2902487.1973454608,
+                2832432.8181292918,
+                3274638.3160436335,
+            ],
+            "hi_80": [
+                3802373.0945294737,
+                3614391.1311849,
+                3667609.6783738476,
+                3339469.2093867613,
+                3283644.8455097135,
+                3743935.6519680633,
+            ],
+            "lo_95": [
+                3319285.479657236,
+                3105918.928149182,
+                3134351.7259264835,
+                2786825.0453818524,
+                2713004.2086199615,
+                3150422.814517045,
+            ],
+            "hi_95": [
+                3903477.850107049,
+                3720808.5929935905,
+                3779214.5162586854,
+                3455131.3613503696,
+                3403073.4550190438,
+                3868151.153494652,
+            ],
+        }
+    )
+    h_fc = store.save(
+        fc_table,
+        produced_by="forecast",
+        source="live_shaped_fc",
+        governed=True,
+        elapsed_s=0.0,
+        meta={"levels": [80, 95], "windows_used": 3, "horizon": 6},
+    ).handle_id
+    prior = [3818203.0, 3607957.0, 3707212.0, 3180614.0, 2909336.0, 3391937.0]
+    h_last = store.save(
+        pa.table(
+            {
+                "period": pa.array(
+                    [
+                        date(2025, 10, 1),
+                        date(2025, 11, 1),
+                        date(2025, 12, 1),
+                        date(2026, 1, 1),
+                        date(2026, 2, 1),
+                        date(2026, 3, 1),
+                    ],
+                    type=pa.date32(),
+                ),
+                "trips": pa.array(prior, type=pa.float64()),
+            }
+        ),
+        produced_by="query_metrics",
+        source="live_shaped_ly",
+        governed=True,
+        elapsed_s=0.0,
+    ).handle_id
+    h_bt = save(
+        store,
+        [0.6843654687552462, 0.4455592720198285],
+        produced_by="backtest",
+        governed=True,
+        tag="bt",
+    )
+    memory = make_memory().model_copy(
+        update={
+            "quirks": [
+                Quirk(
+                    kind="gap",
+                    start=date(2023, 9, 21),
+                    end=date(2023, 9, 24),
+                    description="known data gap",
+                ),
+                Quirk(
+                    kind="anomaly",
+                    start=date(2026, 2, 23),
+                    description="unusually low (≈26k trips); cause not in data",
+                ),
+            ]
+        }
+    )
+
+    fc_2dp = [
+        round(v, 2)
+        for col in ("yhat", "lo_80", "hi_80", "lo_95", "hi_95")
+        for v in fc_table.column(col).to_pylist()
+    ]
+    yhat_2dp = [round(v, 2) for v in fc_table.column("yhat").to_pylist()]
+    answer = Answer(
+        narrative=(
+            "AutoETS forecasts 3.61M in Oct 2026 (−5.4% vs 3,818,203; 80% interval "
+            "3.42M–3.80M, 95% interval 3.32M–3.90M), dipping to 3.06M in Feb 2027 (+5.1%) "
+            "and rebounding to 3.51M in Mar 2027 (+3.5%). "
+            "AutoETS beat SeasonalNaive in backtesting (three backtest windows; limited history; "
+            "MASE 0.4456 vs 0.6844). "
+            "February includes a documented unusually low day (~26k trips)."
+        ),
+        claims=[
+            Claim(
+                text="Six-month AutoETS forecast and 80%/95% intervals.",
+                type="forecast",
+                values=[6.0, *fc_2dp],
+                handles=[h_fc],
+            ),
+            Claim(
+                text="YoY changes are −5.4%, −5.4%, −6.8%, −1.9%, +5.1%, +3.5%.",
+                type="comparative",
+                values=[
+                    yhat_2dp[0], prior[0], -5.4,
+                    yhat_2dp[1], prior[1], -5.4,
+                    yhat_2dp[2], prior[2], -6.8,
+                    yhat_2dp[3], prior[3], -1.9,
+                    yhat_2dp[4], prior[4], 5.1,
+                    yhat_2dp[5], prior[5], 3.5,
+                ],
+                handles=[h_fc, h_last],
+            ),
+            Claim(
+                text="Backtesting across 3 windows gave MASE 0.4456 vs 0.6844.",
+                type="forecast",
+                values=[yhat_2dp[0], yhat_2dp[4], yhat_2dp[5], 0.4456, 0.6844, 3.0],
+                handles=[h_fc, h_bt],
+            ),
+            Claim(
+                text="Documented unusually low day (~26k trips) in February 2026.",
+                type="descriptive",
+                values=[26000.0],
+                handles=[h_fc],
+                fact_ids=["anomaly:2026-02-23", "gap:2023-09-21"],
+            ),
+        ],
+    )
+    res = verify_answer(
+        answer,
+        question="Forecast the next 6 months and compare with last year.",
+        handles={},
+        memory=memory,
+        cutoff=None,
+        store=store,
+    )
+    assert res.label == "verified", res.problems
+
+
+def test_claim_values_card_rounded_precision_pass(tmp_path):
+    """Bug A: fractional claim values match handle/derived values at stated precision."""
+    store = ResultStore(tmp_path)
+    forecast_vals = [
+        3611381.6648821426,
+        3413363.760571386,
+        3456783.1210925844,
+        3120978.203366111,
+        3058038.8318195026,
+        3509286.9840058484,
+    ]
+    h_fc = save(store, forecast_vals, produced_by="forecast", governed=True, tag="fc")
+    h_last = save(store, [3818203.0], produced_by="query_metrics", governed=True, tag="ly")
+    h_bt = save(
+        store,
+        [0.6843654687552462, 0.4455592720198285, 0.653840004877264],
+        produced_by="backtest",
+        governed=True,
+        tag="bt",
+    )
+
+    shown_2dp = [round(v, 2) for v in forecast_vals]
+    answer = Answer(
+        narrative="Forecast starts at 3,611,381.66 (-5.4% vs prior year), backtest MASE 0.4456.",
+        claims=[
+            Claim(
+                text="Six-month forecast values copied from card at 2 decimals.",
+                type="forecast",
+                values=shown_2dp,
+                handles=[h_fc],
+            ),
+            Claim(
+                text="First month is -5.4% vs prior year.",
+                type="comparative",
+                values=[-5.4],
+                handles=[h_fc, h_last],
+            ),
+            Claim(
+                text="Backtest MASE is 0.4456.",
+                type="descriptive",
+                values=[0.4456],
+                handles=[h_bt],
+            ),
+        ],
+    )
+    result = run(answer, {}, store)
+    assert result.label == "verified", result.problems
+
+
+def test_claim_values_precision_must_fail(tmp_path):
+    """Bug A must-fail guards: wrong rounding, off-by-one integer, wrong % change, uncited handle."""
+    store = ResultStore(tmp_path)
+    h_fc = save(store, [3611381.6648821426], produced_by="forecast", governed=True, tag="fc")
+    h_last = save(store, [3818203.0], produced_by="query_metrics", governed=True, tag="ly")
+    h_bt = save(store, [0.4455592720198285], produced_by="backtest", governed=True, tag="bt")
+
+    # 3611381.67 when cell rounds to .66 -> must fail.
+    bad_round = Answer(
+        narrative="Forecast is 3,611,381.67.",
+        claims=[Claim(text="f", type="forecast", values=[3611381.67], handles=[h_fc])],
+    )
+    assert run(bad_round, {}, store).label == "not_verified"
+
+    # Integer off by one -> must fail.
+    bad_int = Answer(
+        narrative="Prior year was 3,818,204.",
+        claims=[Claim(text="ly", type="descriptive", values=[3818204], handles=[h_last])],
+    )
+    assert run(bad_int, {}, store).label == "not_verified"
+
+    # % change off by 0.1 (-5.5 or -5.3 when true is -5.4167...) -> must fail.
+    for wrong_pct in (-5.5, -5.3):
+        bad_pct = Answer(
+            narrative=f"Change was {wrong_pct}%.",
+            claims=[
+                Claim(
+                    text="chg",
+                    type="comparative",
+                    values=[wrong_pct],
+                    handles=[h_fc, h_last],
+                )
+            ],
+        )
+        assert run(bad_pct, {}, store).label == "not_verified", wrong_pct
+
+    # Value from an uncited handle (h_bt in turn handles, but claim only cites h_fc) -> must fail.
+    from analyst.verify import load_handle_info
+
+    turn_handles = {
+        h_fc: load_handle_info(store, h_fc),
+        h_bt: load_handle_info(store, h_bt),
+    }
+    uncited = Answer(
+        narrative="MASE was 0.4456.",
+        claims=[Claim(text="mase", type="descriptive", values=[0.4456], handles=[h_fc])],
+    )
+    assert run(uncited, turn_handles, store).label == "not_verified"
+
+
+# --- Plan H1, Task 10 Fix round 4 -------------------------------------------
+
+
+def test_forecast_brings_its_own_backtest_direct_only(tmp_path):
+    """Fix round 4 #1: citing a forecast brings its meta['backtest_handle'] cells directly."""
+    store = ResultStore(tmp_path)
+    bt1 = store.save(
+        pa.table(
+            {
+                "mae": [139261.27371, 212989.83334],
+                "mase": [0.445559, 0.684365],
+            }
+        ),
+        produced_by="backtest",
+        source="bt1",
+        governed=True,
+        elapsed_s=0.0,
+    ).handle_id
+    bt2 = store.save(
+        pa.table({"mae": [99999.0], "mase": [0.9123]}),
+        produced_by="backtest",
+        source="bt2",
+        governed=True,
+        elapsed_s=0.0,
+    ).handle_id
+    fc1 = store.save(
+        pa.table({"yhat": [3611381.66]}),
+        produced_by="forecast",
+        source="fc1",
+        governed=True,
+        elapsed_s=0.0,
+        meta={"backtest_handle": bt1, "windows_used": 3, "horizon": 6, "levels": [80, 95]},
+    ).handle_id
+    fc2 = store.save(
+        pa.table({"yhat": [500000.0]}),
+        produced_by="forecast",
+        source="fc2",
+        governed=True,
+        elapsed_s=0.0,
+        meta={"backtest_handle": bt2, "windows_used": 3, "horizon": 6, "levels": [80, 95]},
+    ).handle_id
+    non_bt = save(store, [0.7777], produced_by="query_metrics", tag="notbt")
+    fc_bad_meta = store.save(
+        pa.table({"yhat": [100.0]}),
+        produced_by="forecast",
+        source="fc_bad_meta",
+        governed=True,
+        elapsed_s=0.0,
+        meta={"backtest_handle": non_bt},
+    ).handle_id
+    fc_missing_meta = store.save(
+        pa.table({"yhat": [100.0]}),
+        produced_by="forecast",
+        source="fc_missing_meta",
+        governed=True,
+        elapsed_s=0.0,
+        meta={"backtest_handle": "r_deadbeef00"},
+    ).handle_id
+
+    # Live case: scores pass when citing only fc1.
+    live_text = "AutoETS MAE 139261.2737, MASE 0.4456; SeasonalNaive MAE 212989.8333, MASE 0.6844."
+    ok = Answer(
+        narrative=live_text,
+        claims=[
+            Claim(
+                text=live_text,
+                type="comparative",
+                values=[139261.2737, 0.4456, 212989.8333, 0.6844],
+                handles=[fc1],
+            )
+        ],
+    )
+    assert run(ok, {}, store).label == "verified"
+
+    # Must-fail: score from another forecast's backtest (even when fc2 is cited by another claim).
+    other_bt = Answer(
+        narrative="Forecast 500,000; MASE 0.9123.",
+        claims=[
+            Claim(text="Other forecast is 500,000.", type="forecast", values=[500000.0], handles=[fc2]),
+            Claim(text="MASE was 0.9123.", type="comparative", values=[0.9123], handles=[fc1]),
+        ],
+    )
+    assert run(other_bt, {}, store).label == "not_verified"
+
+    # Must-fail: claim B's prose citing fc1 cannot reuse fc2's backtest score (0.9123).
+    other_bt_prose = Answer(
+        narrative="Done.",
+        claims=[
+            Claim(text="Other forecast is 500,000.", type="forecast", values=[500000.0], handles=[fc2]),
+            Claim(text="MASE was 0.9123.", type="comparative", values=[], handles=[fc1]),
+        ],
+    )
+    assert run(other_bt_prose, {}, store).label == "not_verified"
+
+    # Must-fail: derived number needing a backtest cell (0.684365 - 0.445559 = 0.2388).
+    derived_bt = Answer(
+        narrative="MASE gap was 0.2388.",
+        claims=[Claim(text="MASE gap was 0.2388.", type="comparative", values=[0.2388], handles=[fc1])],
+    )
+    assert run(derived_bt, {}, store).label == "not_verified"
+
+    # Must-fail: non-backtest id in meta["backtest_handle"].
+    non_bt_ans = Answer(
+        narrative="Score was 0.7777.",
+        claims=[Claim(text="Score was 0.7777.", type="descriptive", values=[0.7777], handles=[fc_bad_meta])],
+    )
+    assert run(non_bt_ans, {}, store).label == "not_verified"
+
+    # Must-fail: missing id in meta["backtest_handle"].
+    missing_ans = Answer(
+        narrative="Score was 0.4456.",
+        claims=[Claim(text="Score was 0.4456.", type="descriptive", values=[0.4456], handles=[fc_missing_meta])],
+    )
+    assert run(missing_ans, {}, store).label == "not_verified"
+
+
+def test_backtest_direct_windows_and_levels(tmp_path):
+    """Fix round 4 #2: backtest card carries windows_used & levels; '95% of trips' must fail."""
+    store = ResultStore(tmp_path)
+    bt = store.save(
+        pa.table({"mase": [0.4456], "coverage_80": [0.81], "coverage_95": [0.94]}),
+        produced_by="backtest",
+        source="bt_meta",
+        governed=True,
+        elapsed_s=0.0,
+        meta={"windows_used": 12, "windows": 12, "levels": [80, 95]},
+    ).handle_id
+    bt_old = store.save(
+        pa.table({"mase": [0.4456], "coverage_80": [0.81], "coverage_95": [0.94]}),
+        produced_by="backtest",
+        source="bt_old",
+        governed=True,
+        elapsed_s=0.0,
+        meta={},
+    ).handle_id
+
+    ok = Answer(
+        narrative="Across 12 windows, 80% coverage was 0.81 and 95% coverage was 0.94.",
+        claims=[
+            Claim(
+                text="Across 12 windows, 80% and 95% coverage levels were 0.81 and 0.94.",
+                type="descriptive",
+                values=[12, 80, 95, 0.81, 0.94],
+                handles=[bt],
+            )
+        ],
+    )
+    assert run(ok, {}, store).label == "verified"
+
+    # Old cards without windows_used/levels stay as they are (fail).
+    old_ans = Answer(
+        narrative="Across 12 windows, 80% coverage was 0.81.",
+        claims=[
+            Claim(
+                text="Across 12 windows, 80% coverage was 0.81.",
+                type="descriptive",
+                values=[12, 80, 0.81],
+                handles=[bt_old],
+            )
+        ],
+    )
+    assert run(old_ans, {}, store).label == "not_verified"
+
+    # Must-fail: '95% of trips' citing a backtest (prose and claim value).
+    for vals in ([], [95]):
+        bad = Answer(
+            narrative="95% of trips were paid by card.",
+            claims=[
+                Claim(
+                    text="95% of trips were paid by card.",
+                    type="descriptive",
+                    values=vals,
+                    handles=[bt],
+                )
+            ],
+        )
+        assert run(bad, {}, store).label == "not_verified", vals
+
+
+def test_windows_horizon_must_be_about_this_number(tmp_path):
+    """Fix round 4 #3 & #9: claim value tied through claim text only, never duplicate uses or uncited narrative."""
+    from analyst.verify import load_handle_info
+
+    store = ResultStore(tmp_path)
+    h_fc = store.save(
+        pa.table({"yhat": [100.0]}),
+        produced_by="forecast",
+        source="fc_r4_3",
+        governed=True,
+        elapsed_s=0.0,
+        meta={"windows_used": 3, "horizon": 6, "levels": [80, 95]},
+    ).handle_id
+    h_other = save(store, [500.0], tag="other_r4_3")
+
+    # 1. Horizon in narrative does not tie claim value in claim text.
+    a1 = Answer(
+        narrative="The six-month forecast is below.",
+        claims=[Claim(text="Queens will lose six percent.", type="forecast", values=[6], handles=[h_fc])],
+    )
+    assert run(a1, {}, store).label == "not_verified"
+
+    # 2. Windows in narrative does not tie claim value in claim text.
+    a2 = Answer(
+        narrative="Three backtest windows were used.",
+        claims=[Claim(text="Queens had three trips.", type="forecast", values=[3], handles=[h_fc])],
+    )
+    assert run(a2, {}, store).label == "not_verified"
+
+    # 3. Same number also appears outside the matched windows phrase in claim text.
+    a3 = Answer(
+        narrative="Three backtest windows were used.",
+        claims=[
+            Claim(
+                text="Three backtest windows; trips will rise three percent.",
+                type="forecast",
+                values=[3],
+                handles=[h_fc],
+            )
+        ],
+    )
+    assert run(a3, {}, store).label == "not_verified"
+
+    # 4. Narrative number tied by its own phrase still passes when forecast is cited.
+    ok_narr = Answer(
+        narrative="The 6-month forecast is 100 across 3 backtest windows.",
+        claims=[Claim(text="Forecast is 100.", type="forecast", values=[100.0], handles=[h_fc])],
+    )
+    assert run(ok_narr, {}, store).label == "verified"
+
+    # Item 9 guard: an uncited forecast in turn handles cannot supply windows/horizon in narrative.
+    turn_handles = {
+        h_fc: load_handle_info(store, h_fc),
+        h_other: load_handle_info(store, h_other),
+    }
+    uncited_narr = Answer(
+        narrative="Total is 500 across 3 backtest windows.",
+        claims=[Claim(text="Total is 500.", type="descriptive", values=[500.0], handles=[h_other])],
+    )
+    assert run(uncited_narr, turn_handles, store).label == "not_verified"
+
+
+@pytest.mark.parametrize(
+    "text, vals, question",
+    [
+        ("The count rose to 2025.", [2025.0], ""),
+        ("Daily trips dropped to 2010.", [2010.0], ""),
+        ("An average of 2025 per day.", [2025.0], ""),
+        ("Queens averaged a total of 2025.", [2025.0], ""),
+        ("Trips ran 2010-2025 per day.", [2010.0], ""),
+        ("In July 2026 Queens had 7 trips.", [7.0], "What are the top 7 zones?"),
+        # Item 9 guard: count-noun check blocks even after a valid preposition.
+        ("In 2025 trips were recorded.", [2025.0], ""),
+        ("Over 2010-2025 per day volume was flat.", [2010.0], ""),
+    ],
+)
+def test_year_label_allowlist_and_question_isolation(tmp_path, text, vals, question):
+    """Fix round 4 #4 & #9: strict year allowlist, per/count-noun guard, unfiltered claim numbers."""
+    store = ResultStore(tmp_path)
+    h = save(store, [100.0, 250.0])
+    ans = Answer(
+        narrative="Done.",
+        claims=[Claim(text=text, type="descriptive", values=vals, handles=[h])],
+    )
+    assert run(ans, {}, store, question=question).label == "not_verified", (text, vals)
+
+
+def test_year_label_allowlist_valid_forms_pass(tmp_path):
+    """Fix round 4 #4: allowlisted year forms still pass when copied into claim.values."""
+    store = ResultStore(tmp_path)
+    h = save(store, [100.0])
+    for text, vals in (
+        ("In 2025, volume was 100.", [2025, 100]),
+        ("Since 2024, volume was 100.", [2024, 100]),
+        ("During 2025, volume was 100.", [2025, 100]),
+        ("Until 2026, volume was 100.", [2026, 100]),
+        ("Through 2025, volume was 100.", [2025, 100]),
+        ("The data covers 2025.", [2025]),
+        ("From 2023 to 2025, volume was 100.", [2023, 2025, 100]),
+        ("Between 2023 and 2025, volume was 100.", [2023, 2025, 100]),
+        ("Over 2023-2025, volume was 100.", [2023, 2025, 100]),
+        ("For 2023–2025, volume was 100.", [2023, 2025, 100]),
+        ("As of 2026-07-01, volume was 100.", [2026, 7, 1, 100]),
+        ("October 2026 volume was 100.", [2026, 10, 100]),
+    ):
+        ans = Answer(
+            narrative="Total was 100.",
+            claims=[Claim(text=text, type="descriptive", values=vals, handles=[h])],
+        )
+        res = run(ans, {}, store)
+        assert res.label == "verified", (text, res.problems)
+
+
+def test_unsigned_negative_change_and_prose_fallback_sign_rule(tmp_path):
+    """Fix round 4 #5 & #9: unsigned negative delta passes storing true value; sign rule enforced."""
+    store = ResultStore(tmp_path)
+    h_neg = save(store, [-251141.0], tag="neg")
+    ok = Answer(
+        narrative="Trips are down 251,141.",
+        claims=[
+            Claim(
+                text="Trips are down 251,141.",
+                type="comparative",
+                values=[251141],
+                handles=[h_neg],
+            )
+        ],
+    )
+    assert run(ok, {}, store).label == "verified"
+
+    # True value (-251141) is stored, so narrative "+251,141" does not trace? Wait:
+    # check sign rule explicitly (Item 9): text "-3.0%" must NEVER support +3.
+    h_pct = save(store, [2_808_154.0, 2_894_704.0], tag="pct")  # -2.99015%
+    bad_sign = Answer(
+        narrative="Volume changed -3.0%.",
+        claims=[Claim(text="Volume changed -3.0%.", type="comparative", values=[3.0], handles=[h_pct])],
+    )
+    assert run(bad_sign, {}, store).label == "not_verified"
+
+    # Unsigned "3.0%" with negative claim value [-3.0] must NOT match positive cell +2.99015.
+    h_pos = save(store, [2.99015], tag="pos")
+    bad_neg_against_pos = Answer(
+        narrative="Volume changed 3.0%.",
+        claims=[Claim(text="Volume fell 3.0%.", type="comparative", values=[-3.0], handles=[h_pos])],
+    )
+    assert run(bad_neg_against_pos, {}, store).label == "not_verified"
+
+
+def test_percentage_points_and_pp_read_as_percent(tmp_path):
+    """Fix round 4 #6: 'percentage points' and 'pp' read as percent; 'points' stays plain."""
+    store = ResultStore(tmp_path)
+    h = save(store, [0.1])
+
+    for text in ("A gap of 10 percentage points.", "A gap of 10 pp.", "A gap of 10pp."):
+        ok = Answer(
+            narrative=text,
+            claims=[Claim(text=text, type="comparative", values=[10], handles=[h])],
+        )
+        res = run(ok, {}, store)
+        assert res.label == "verified", (text, res.problems)
+
+    # '10 points' stays a plain number and fails against cell 0.1.
+    plain = Answer(
+        narrative="A gap of 10 points.",
+        claims=[Claim(text="A gap of 10 points.", type="comparative", values=[10], handles=[h])],
+    )
+    assert run(plain, {}, store).label == "not_verified"
+
+
+def test_date_pairing_multi_year_same_date_and_364_day_rule(tmp_path):
+    """Fix round 4 #7 & #9: same month N years apart, same calendar date 1y apart, 364-day rule."""
+    from analyst.verify import load_handle_info
+    from analyst.verify.trace import trace_float
+
+    store = ResultStore(tmp_path)
+
+    def dated(d: date, val: float, tag: str):
+        hid = store.save(
+            pa.table({"period": pa.array([d], type=pa.date32()), "trips": [val]}),
+            produced_by="query_metrics",
+            source=tag,
+            governed=True,
+            elapsed_s=0.0,
+        ).handle_id
+        return load_handle_info(store, hid)
+
+    # Same month 2 years apart (Oct 2026 vs Oct 2024): pairs.
+    assert trace_float(10.0, [dated(date(2026, 10, 1), 110.0, "m26"), dated(date(2024, 10, 1), 100.0, "m24")]) is not None
+    # Same calendar date 1 year apart (Mar 15 2026 vs Mar 15 2025): pairs.
+    assert trace_float(10.0, [dated(date(2026, 3, 15), 110.0, "c26"), dated(date(2025, 3, 15), 100.0, "c25")]) is not None
+    # Consecutive months across two handles stay unpaired.
+    assert trace_float(10.0, [dated(date(2026, 11, 1), 110.0, "n26"), dated(date(2026, 10, 1), 100.0, "o26")]) is None
+    # Item 9 guard: 364-day rule across 53-week ISO year 2026 (2027-01-04 is 2027-W01-1, 2026-01-05 is 2026-W02-1).
+    # Calendar dates differ (Jan 4 vs Jan 5) AND ISO weeks differ (W01 vs W02), so ONLY 364-day rule pairs them.
+    assert (date(2027, 1, 4) - date(2026, 1, 5)).days == 364
+    assert date(2027, 1, 4).isocalendar().week != date(2026, 1, 5).isocalendar().week
+    assert trace_float(10.0, [dated(date(2027, 1, 4), 110.0, "w27"), dated(date(2026, 1, 5), 100.0, "w26")]) is not None
+
+
+def test_worker_handles_line_last_and_markdown_forms(tmp_path):
+    """Fix round 4 #8: worker handles: line accepts bullet/bold forms and reads only the last line."""
+    store = ResultStore(tmp_path)
+    h1 = save(store, [1.0], tag="h1")
+    h2 = save(store, [2.0], tag="h2")
+    for fmt in (
+        f"Earlier draft\nhandles: {h1}\nFinal summary\n- handles: {h2}",
+        f"handles: {h1}\n* handles: {h2}",
+        f"handles: {h1}\n**handles:** {h2}",
+        f"handles: {h1}\n- **handles:** {h2}",
+        f"handles: {h1}\n* **handles:** {h2}",
+    ):
+        note = HumanMessage(content=fmt, additional_kwargs={"source": "async_subagent"})
+        assert set(collect_handles([note], store)) == {h2}, fmt
+
+
+# --- Plan H1, Task 10 Fix round 5 -------------------------------------------
+
+
+def test_prose_fallback_narrow_lost_decimals_and_decrease_only(tmp_path):
+    """Fix round 5 #1: narrow lost-decimals and unsigned-decrease fallbacks; 0/129 false hits."""
+    store = ResultStore(tmp_path)
+    fc_table = pa.table(
+        {
+            "ds": pa.array(
+                [
+                    date(2026, 10, 1),
+                    date(2026, 11, 1),
+                    date(2026, 12, 1),
+                    date(2027, 1, 1),
+                    date(2027, 2, 1),
+                    date(2027, 3, 1),
+                ],
+                type=pa.date32(),
+            ),
+            "yhat": [
+                3611381.6648821426,
+                3413363.760571386,
+                3456783.1210925844,
+                3120978.203366111,
+                3058038.8318195026,
+                3509286.9840058484,
+            ],
+        }
+    )
+    h_fc = store.save(
+        fc_table,
+        produced_by="forecast",
+        source="r5_fc",
+        governed=True,
+        elapsed_s=0.0,
+        meta={"levels": [80, 95], "windows_used": 3, "horizon": 6},
+    ).handle_id
+    h_ly = store.save(
+        pa.table(
+            {
+                "period": pa.array([date(2025, 10, 1)], type=pa.date32()),
+                "trips": [3818203.0],
+            }
+        ),
+        produced_by="query_metrics",
+        source="r5_ly",
+        governed=True,
+        elapsed_s=0.0,
+    ).handle_id
+    h_neg = save(store, [-251141.0], tag="r5_neg")
+    h_pct = save(store, [2_808_154.0, 2_894_704.0], tag="r5_pct")
+
+    # Must-fail: 'Queens had 3 trips.' [3] on a forecast whose months differ by ~3%.
+    q3 = Answer(
+        narrative="Queens had 3 trips.",
+        claims=[Claim(text="Queens had 3 trips.", type="forecast", values=[3], handles=[h_fc])],
+    )
+    assert run(q3, {}, store).label == "not_verified"
+
+    # Must-fail: rise 5.4% when true YoY is -5.4167%.
+    rise_pct = Answer(
+        narrative="October trips will rise 5.4% vs last year.",
+        claims=[
+            Claim(
+                text="October trips will rise 5.4% vs last year.",
+                type="comparative",
+                values=[5.4],
+                handles=[h_fc, h_ly],
+            )
+        ],
+    )
+    assert run(rise_pct, {}, store).label == "not_verified"
+
+    # Must-fail: 'Trips rose 251,141.' [251141] with cell -251141.
+    rose_neg = Answer(
+        narrative="Trips rose 251,141.",
+        claims=[Claim(text="Trips rose 251,141.", type="comparative", values=[251141], handles=[h_neg])],
+    )
+    assert run(rose_neg, {}, store).label == "not_verified"
+
+    # Must-fail: mixed decrease + increase word in same clause, or decrease only in earlier clause.
+    for bad_text in (
+        "Trips fell then rose 251,141.",
+        "Trips fell in Jan; trips rose 251,141 in Feb.",
+    ):
+        bad = Answer(
+            narrative=bad_text,
+            claims=[Claim(text=bad_text, type="comparative", values=[251141], handles=[h_neg])],
+        )
+        assert run(bad, {}, store).label == "not_verified", bad_text
+
+    # Must-pass: unsigned decrease with decrease word and no increase word; lost-decimal '-3.0%'.
+    down_ok = Answer(
+        narrative="Trips are down 251,141.",
+        claims=[Claim(text="Trips are down 251,141.", type="comparative", values=[251141], handles=[h_neg])],
+    )
+    assert run(down_ok, {}, store).label == "verified"
+
+    fall_pct = Answer(
+        narrative="October trips will fall 5.4% vs last year.",
+        claims=[
+            Claim(
+                text="October trips will fall 5.4% vs last year.",
+                type="comparative",
+                values=[5.4],
+                handles=[h_fc, h_ly],
+            )
+        ],
+    )
+    assert run(fall_pct, {}, store).label == "verified"
+
+    lost_dec = Answer(
+        narrative="Volume changed -3.0%.",
+        claims=[Claim(text="Volume changed -3.0%.", type="comparative", values=[-3], handles=[h_pct])],
+    )
+    assert run(lost_dec, {}, store).label == "verified"
+
+    # Pin count through verify_answer: for n = 1..129, "Queens had {n} trips." [n] verifies 0 times.
+    verified_ns = [
+        n
+        for n in range(1, 130)
+        if run(
+            Answer(
+                narrative=f"Queens had {n} trips.",
+                claims=[Claim(text=f"Queens had {n} trips.", type="forecast", values=[n], handles=[h_fc])],
+            ),
+            {},
+            store,
+        ).label
+        == "verified"
+    ]
+    assert verified_ns == []
+
+
+@pytest.mark.parametrize(
+    "text, vals",
+    [
+        ("Trips fell by 2025.", [2025]),
+        ("The data covers 2025 routes.", [2025]),
+    ],
+)
+def test_year_allowlist_drops_by_and_requires_clause_end_for_cover(tmp_path, text, vals):
+    """Fix round 5 #2: bare 'by' dropped; 'cover(s/ing) <year>' requires clause end."""
+    store = ResultStore(tmp_path)
+    h = save(store, [100.0, 250.0])
+    ans = Answer(
+        narrative="Done.",
+        claims=[Claim(text=text, type="descriptive", values=vals, handles=[h])],
+    )
+    assert run(ans, {}, store).label == "not_verified", (text, vals)
+
+
+@pytest.mark.parametrize(
+    "text, vals",
+    [
+        ("Actual interval coverage of 80%.", [80]),
+        ("Empirical 80% coverage was 0.81.", [80, 0.81]),
+        ("Observed coverage of 80%.", [80]),
+        ("Achieved 80% coverage.", [80]),
+        ("80% coverage reached.", [80]),
+        ("Trips are at 95% level of last year.", [95]),
+        ("80% probability was expected.", [80]),
+    ],
+)
+def test_levels_reject_actual_empirical_probability_and_bare_level(tmp_path, text, vals):
+    """Fix round 5 #3: drop empirical/probability/bare level; refuse actual/empirical/observed/achieved/reached."""
+    store = ResultStore(tmp_path)
+    bt = store.save(
+        pa.table({"mase": [0.4456], "coverage_80": [0.81], "coverage_95": [0.94]}),
+        produced_by="backtest",
+        source="r5_bt_levels",
+        governed=True,
+        elapsed_s=0.0,
+        meta={"windows_used": 12, "levels": [80, 95]},
+    ).handle_id
+    ans = Answer(
+        narrative=text,
+        claims=[Claim(text=text, type="descriptive", values=vals, handles=[bt])],
+    )
+    assert run(ans, {}, store).label == "not_verified", (text, vals)
+
+
+def test_numeric_columns_helper_removed():
+    """Fix round 5 #5: unused _numeric_columns removed from analyst.verify.trace."""
+    import analyst.verify.trace as trace_mod
+
+    assert not hasattr(trace_mod, "_numeric_columns")

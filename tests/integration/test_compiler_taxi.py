@@ -119,6 +119,7 @@ def test_previous_period_day_grain_march_vs_february(taxi):
         date(2024, 3, 31),
     ]
     assert all(row["trips_compare"] is None for row in rows[29:])
+    assert all(row["trips_change"] is None for row in rows[29:])
     assert all(row["trips_change_pct"] is None for row in rows[29:])
 
 

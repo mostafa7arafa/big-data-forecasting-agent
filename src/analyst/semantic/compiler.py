@@ -286,7 +286,13 @@ def compile_query(
     output = [name for name, _ in keys] + [metric.name for metric in metrics]
     if q.compare_to:
         for metric in metrics:
-            output.extend([f"{metric.name}_compare", f"{metric.name}_change_pct"])
+            output.extend(
+                [
+                    f"{metric.name}_compare",
+                    f"{metric.name}_change",
+                    f"{metric.name}_change_pct",
+                ]
+            )
     if q.share:
         output.extend(f"{metric.name}_share_pct" for metric in metrics)
     for name in output:
@@ -334,6 +340,7 @@ def compile_query(
             columns.extend(
                 [
                     f"cmp.{name} AS {_identifier(metric.name + '_compare')}",
+                    f"(cur.{name} - cmp.{name}) AS {_identifier(metric.name + '_change')}",
                     (
                         f"round((cur.{name} - cmp.{name}) / nullif(cmp.{name}, 0) * 100, 2) "
                         f"AS {_identifier(metric.name + '_change_pct')}"

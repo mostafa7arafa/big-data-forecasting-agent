@@ -75,7 +75,12 @@ from analyst.turns import (
     source_of,
     turn_messages,
 )
-from analyst.verify import NO_CLAIMS, collect_handles, verify_answer
+from analyst.verify import (
+    NO_CLAIMS,
+    collect_artifacts,
+    collect_handles,
+    verify_answer,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -587,10 +592,14 @@ def build_graph(
 
         def check() -> Verification:  # reads the result store: off the loop
             service = get_service(ctx.dataset, ctx.cutoff)
+            turn = _turn(messages)
+            checked_draft = draft.model_copy(
+                update={"charts": collect_artifacts(turn, service.charts)}
+            )
             return verify_answer(
-                draft,
+                checked_draft,
                 question=exempt_text(messages),
-                handles=collect_handles(_turn(messages), service.store),
+                handles=collect_handles(turn, service.store),
                 memory=service.memory,
                 cutoff=ctx.cutoff,
                 store=service.store,
@@ -624,12 +633,19 @@ def build_graph(
     async def answer(state: AnalystState, runtime: Runtime[AnalystContext]) -> dict:
         draft = state.get("draft")
         verification = state.get("verification")
+        turn = _turn(state["messages"])
+
+        def resolve_charts() -> list[str]:
+            ctx = _context(runtime, state.get("wake_context"))
+            return collect_artifacts(turn, get_service(ctx.dataset, ctx.cutoff).charts)
+
+        turn_charts = await asyncio.to_thread(resolve_charts)
         if draft is None:
             # The latest prose reply of this turn, never an earlier turn's answer.
             last_ai = next(
                 (
                     m
-                    for m in reversed(_turn(state["messages"]))
+                    for m in reversed(turn)
                     if isinstance(m, AIMessage) and not m.tool_calls
                 ),
                 None,
@@ -640,12 +656,15 @@ def build_graph(
             final = Answer(
                 narrative=_text(last_ai) if last_ai is not None else "",
                 claims=[],
+                charts=turn_charts,
                 verification=verification,
             )
         else:
             if verification is None:  # unreachable via verify; keep the label honest
                 verification = Verification(label="not_verified", reason="not checked")
-            final = draft.model_copy(update={"verification": verification})
+            final = draft.model_copy(
+                update={"verification": verification, "charts": turn_charts}
+            )
         run_id = run_id_of(runtime)
         message = AIMessage(
             content=final.narrative + "\n\n" + label_chip(verification),
