@@ -118,6 +118,8 @@ class AnalystState(TypedDict):
     wake_context: NotRequired[dict[str, Any] | None]
     #: id of the message that started this run.
     run_start_id: NotRequired[str | None]
+    #: inbox keys earlier runs left behind, which this run neither reads nor queues.
+    steers_left: NotRequired[list[str]]
     #: first message id of a run a background result started (or of its
     #: Continue) -> ids of the questions that run answered.
     woken_runs: NotRequired[Annotated[dict[str, list[str]], _merge_tasks]]

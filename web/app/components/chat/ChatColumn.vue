@@ -10,7 +10,7 @@ import Swarm from "../swarm/Swarm.vue";
 import PanelHeading from "../survey/PanelHeading.vue";
 import SurveyMark from "../survey/SurveyMark.vue";
 import type { LiveText } from "../../lib/live";
-import type { Turn, Verification } from "../../lib/turns";
+import { questionTagOf, type Turn, type Verification } from "../../lib/turns";
 import { swarmStateFor } from "../../lib/swarm/states";
 
 const props = defineProps<{
@@ -66,8 +66,9 @@ const streamingId = computed(() => (streamingIndex.value >= 0 ? (props.turns[str
 const partials = ref(new Map<string, string>());
 watch(
   () => [props.live, streamingId.value] as const,
-  ([live, id]) => {
-    if (id !== null && live?.kind === "narrative") partials.value.set(id, live.text);
+  ([live, id], [before]) => {
+    // Unchanged text under a new turn is what the previous run said.
+    if (live !== before && id !== null && live?.kind === "narrative") partials.value.set(id, live.text);
   },
 );
 
@@ -82,7 +83,8 @@ watch(
     } else if (was) {
       // The turn by id; if its id changed on settling, the last turn is the one that ran.
       const t = props.turns.find((x) => x.id === was) ?? props.turns.at(-1);
-      announcement.value = t && t.answer && !t.interrupted ? "The answer is ready." : "The run stopped before it answered.";
+      if (t?.waiting) announcement.value = "The analyst is waiting for your answer.";
+      else announcement.value = t?.answer && !t.interrupted ? "The answer is ready." : "The run stopped before it answered.";
     }
   },
   { immediate: true },
@@ -181,13 +183,19 @@ watch(
     </p>
 
     <template v-for="(t, i) in turns" :key="t.id">
-      <QuestionBubble v-if="!t.taskId" :id="`turn-${i}`" :text="t.question" />
+      <QuestionBubble v-if="!t.taskId" :id="`turn-${i}`" :text="t.question" :tag="questionTagOf(t)" />
       <p v-else :id="`turn-${i}`" class="chat__task">
         <svg viewBox="0 0 10 10" width="10" height="10" aria-hidden="true">
           <path d="M5 1.5 9 8.5H1Z" fill="none" stroke="currentColor" stroke-width="1.25" />
         </svg>
         A background task finished; its result follows.
       </p>
+      <QuestionBubble
+        v-for="s in t.steers"
+        :key="s.id"
+        :text="s.text"
+        :tag="s.status === 'pending' ? 'steer pending' : 'steered'"
+      />
       <AnswerCard
         :turn="t"
         :dataset="dataset ?? ''"
@@ -204,7 +212,7 @@ watch(
       />
     </template>
 
-    <QuestionBubble v-for="(q, i) in queued" :key="`q${i}`" :text="q" queued />
+    <QuestionBubble v-for="(q, i) in queued" :key="`q${i}`" :text="q" tag="queued" />
 
     <p class="visually-hidden" role="status">{{ announcement }}</p>
 

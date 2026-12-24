@@ -18,7 +18,7 @@ import QueryDetails from "./QueryDetails.vue";
 import FeedbackBar from "./FeedbackBar.vue";
 import type { ChartPayload, FanData } from "../../lib/payload";
 import type { LiveText } from "../../lib/live";
-import type { Turn } from "../../lib/turns";
+import { isNothingToCheck, type Turn } from "../../lib/turns";
 import { swarmStateFor } from "../../lib/swarm/states";
 import { runningStep } from "../../lib/trace";
 
@@ -92,7 +92,8 @@ const interruptedText = computed(() => answer.value?.narrative || props.partial 
     <header class="answer__head">
       <Swarm :state="swarmState" size="small" />
       <SurveyMark v-if="mode === 'answered' && answer?.verification" :verification="answer.verification" />
-      <span v-else-if="mode === 'interrupted'" class="answer__label">interrupted</span>
+      <span v-else-if="mode === 'interrupted'" class="answer__label">{{ turn.stopped ? "stopped" : "interrupted" }}</span>
+      <span v-else-if="turn.waiting" class="answer__label">waiting for you</span>
       <!-- No live region here: ChatColumn announces the run's state, not each step. -->
       <span v-else-if="mode === 'streaming'" class="answer__label answer__label--working">
         {{ workingLabel }}
@@ -121,7 +122,7 @@ const interruptedText = computed(() => answer.value?.narrative || props.partial 
     </template>
 
     <template v-else-if="answer">
-      <p v-if="answer.verification" class="answer__reason">{{ answer.verification.reason }}</p>
+      <p v-if="answer.verification && !isNothingToCheck(answer.verification)" class="answer__reason">{{ answer.verification.reason }}</p>
       <Narrative :narrative="answer.narrative" :claims="answer.claims" />
 
       <figure v-for="id in answer.charts" :key="id" class="answer__figure">

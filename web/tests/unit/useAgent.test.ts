@@ -89,19 +89,31 @@ vi.mock("@langchain/vue", async () => {
 });
 
 import { customPayload, useAgent } from "../../app/composables/useAgent";
+import { STOP_POLL_MS } from "../../app/composables/useStopReclaim";
 
 function makeStream() {
+  const isLoading = ref(false);
   return {
     values: shallowRef({}),
-    isLoading: ref(false),
+    isLoading,
     isThreadLoading: ref(false),
     error: ref<unknown>(undefined),
     submit: vi.fn(async () => {}),
-    stop: vi.fn(async () => {}),
+    // The SDK stops loading as soon as it has sent the cancel.
+    stop: vi.fn(async () => {
+      isLoading.value = false;
+    }),
     client: {
-      threads: { getState: vi.fn(async () => ({ values: { messages: [], trace: [] } })) },
+      threads: {
+        getState: vi.fn(async () => ({ values: { messages: [], trace: [] } })),
+        search: vi.fn(async () => [{ status: "idle", interrupts: {} }]),
+      },
       runs: { list: vi.fn(async () => [{ run_id: "r-live" }]), cancel: vi.fn(async () => {}) },
-      store: { putItem: vi.fn(async () => {}) },
+      store: {
+        putItem: vi.fn(async () => {}),
+        searchItems: vi.fn(async () => ({ items: [] })),
+        deleteItem: vi.fn(async () => {}),
+      },
     },
   };
 }
@@ -128,6 +140,7 @@ function setup(initial: string | null = "t1") {
 
 describe("useAgent", () => {
   beforeEach(() => {
+    globalThis.sessionStorage?.clear();
     h.effects.length = 0;
     h.stream = makeStream();
   });
@@ -170,6 +183,19 @@ describe("useAgent", () => {
     h.stream.isLoading.value = true;
     await agent.submit("Next", "queue");
     expect(agent.customEvents.value).toEqual([{ n: 1 }]);
+  });
+
+  it("a new question starts without the last run's text and events", async () => {
+    const { agent } = setup();
+    emit("custom", lifecycle("running"));
+    emit("custom", custom({ n: 1 }));
+    const message = (data: unknown) => emit("messages", { method: "messages", params: { namespace: ["analyst:x"], data } });
+    message({ event: "message-start", role: "ai", id: "m1" });
+    message({ event: "content-block-delta", delta: { type: "text-delta", text: '{"narrative": "Answer a"}' } });
+    expect(agent.live.value).toEqual({ kind: "narrative", text: "Answer a" });
+    await agent.submit("Next question", "new");
+    expect(agent.live.value).toBeNull();
+    expect(agent.customEvents.value).toEqual([]);
   });
 
   it("customEvents clear on a thread change", async () => {
@@ -231,7 +257,7 @@ describe("useAgent", () => {
     let release!: () => void;
     h.stream.stop.mockImplementationOnce(() => new Promise<void>((r) => (release = r)));
     const stopping = agent.stop();
-    await nextTick();
+    await flushPromises();
     // The stream still reports loading; the turn already reads interrupted.
     expect(agent.isLoading.value).toBe(true);
     expect(agent.turns.value.at(-1)!.interrupted).toBe(true);
@@ -256,7 +282,8 @@ describe("useAgent", () => {
     expect(value.created_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
     const turns = agent.turns.value;
     expect(turns).toHaveLength(1);
-    expect(turns[0]!.question).toBe("Trips?\nBy region instead");
+    expect(turns[0]!.question).toBe("Trips?");
+    expect(turns[0]!.steers).toEqual([{ id: key, text: "By region instead", status: "pending" }]);
     expect(turns[0]!.interrupted).toBe(false);
     expect(turns[0]!.id).not.toBe(key);
   });
@@ -291,6 +318,7 @@ describe("useAgent", () => {
     h.stream.isLoading.value = false;
     await flushPromises();
     expect(agent.turns.value.map((t) => t.question)).toEqual(["Trips?"]);
+    expect(agent.turns.value[0]!.steers).toEqual([{ id: steerId, text: "By region instead", status: "delivered" }]);
     expect(agent.busy.value).toBe(false);
     expect(agent.turns.value.at(-1)!.interrupted).toBe(true);
   });
@@ -338,6 +366,7 @@ describe("useAgent", () => {
 
 describe("useAgent errors", () => {
   beforeEach(() => {
+    globalThis.sessionStorage?.clear();
     h.effects.length = 0;
     h.stream = makeStream();
   });
@@ -366,6 +395,7 @@ describe("useAgent errors", () => {
 
 describe("useAgent after a failed dispatch", () => {
   beforeEach(() => {
+    globalThis.sessionStorage?.clear();
     h.effects.length = 0;
     h.stream = makeStream();
   });
@@ -417,6 +447,7 @@ describe("pending questions across a compaction", () => {
 
 describe("useAgent turn ids and compaction", () => {
   beforeEach(() => {
+    globalThis.sessionStorage?.clear();
     h.effects.length = 0;
     h.stream = makeStream();
   });
@@ -464,6 +495,7 @@ describe("useAgent turn ids and compaction", () => {
 // still show, as a queued question, until the state holds it.
 describe("useAgent queue in the gap after a submit", () => {
   beforeEach(() => {
+    globalThis.sessionStorage?.clear();
     h.effects.length = 0;
     h.stream = makeStream();
   });
@@ -510,5 +542,369 @@ describe("useAgent queue in the gap after a submit", () => {
     });
     await agent.submit("Second?", "queue");
     expect(agent.queued.value).toEqual([]);
+  });
+});
+
+describe("useAgent W3a Task 2: steers, queue source, stopped vs interrupted", () => {
+  beforeEach(() => {
+    globalThis.sessionStorage?.clear();
+    h.effects.length = 0;
+    h.stream = makeStream();
+  });
+
+  it("a question sent with Queue carries additional_kwargs.source = queue and settles with origin queued", async () => {
+    const { agent } = setup();
+    await flushPromises();
+    h.stream.isLoading.value = true;
+    await agent.submit("First?", "new");
+    await agent.submit("Then April?", "queue");
+    const sentMsg = h.stream.submit.mock.calls[1][0].messages[0];
+    expect(sentMsg.additional_kwargs).toEqual({ source: "queue" });
+
+    h.stream.client.threads.getState.mockResolvedValueOnce({
+      values: {
+        messages: [
+          { type: "human", content: "First?", id: "h1" },
+          { type: "ai", content: "A1", id: "a1" },
+          { type: "human", content: "Then April?", id: sentMsg.id, additional_kwargs: { source: "queue" } },
+        ],
+        trace: [],
+      },
+    });
+    agent.refresh();
+    await flushPromises();
+    expect(agent.turns.value[1]!.origin).toBe("queued");
+    expect(agent.turns.value[1]!.note).toBeUndefined();
+  });
+
+  it("a steer queued custom event moves the pending steer to its own turn tagged arrived after the answer", async () => {
+    const { agent } = setup();
+    await flushPromises();
+    h.stream.isLoading.value = true;
+    await agent.submit("Trips?", "new");
+    await agent.submit("only region B", "steer");
+    const steerId = h.stream.client.store.putItem.mock.calls[0][1];
+    expect(agent.turns.value).toHaveLength(1);
+    expect(agent.turns.value[0]!.steers).toEqual([{ id: steerId, text: "only region B", status: "pending" }]);
+
+    emit("custom", custom({ type: "steer", id: steerId, status: "queued" }));
+    await nextTick();
+    expect(agent.turns.value).toHaveLength(2);
+    expect(agent.turns.value[0]!.steers).toEqual([]);
+    expect(agent.turns.value[1]).toMatchObject({
+      id: steerId,
+      question: "only region B",
+      origin: "queued",
+      note: "arrived after the answer",
+    });
+  });
+
+  it("a steer delivered custom event flips status to delivered and deduplicates when state settles", async () => {
+    const { agent } = setup();
+    await flushPromises();
+    h.stream.isLoading.value = true;
+    await agent.submit("Trips?", "new");
+    await agent.submit("only region A", "steer");
+    const steerId = h.stream.client.store.putItem.mock.calls[0][1];
+    expect(agent.turns.value[0]!.steers).toEqual([{ id: steerId, text: "only region A", status: "pending" }]);
+
+    emit("custom", custom({ type: "steer", id: steerId, status: "delivered" }));
+    await nextTick();
+    expect(agent.turns.value[0]!.steers).toEqual([{ id: steerId, text: "only region A", status: "delivered" }]);
+
+    h.stream.client.threads.getState.mockResolvedValueOnce({
+      values: {
+        messages: [
+          { type: "human", content: "Trips?", id: "h1" },
+          { type: "human", content: "only region A", id: steerId, additional_kwargs: { source: "steer" } },
+        ],
+        trace: [],
+      },
+    });
+    agent.refresh();
+    await flushPromises();
+    expect(agent.turns.value[0]!.steers).toEqual([{ id: steerId, text: "only region A", status: "delivered" }]);
+  });
+
+  it("a source: queue message with a sent steer's id moves it to its own turn tagged arrived after the answer", async () => {
+    const { agent } = setup();
+    await flushPromises();
+    h.stream.isLoading.value = true;
+    await agent.submit("Trips?", "new");
+    await agent.submit("only region B", "steer");
+    const steerId = h.stream.client.store.putItem.mock.calls[0][1];
+    h.stream.client.threads.getState.mockResolvedValueOnce({
+      values: {
+        messages: [
+          { type: "human", content: "Trips?", id: "h1" },
+          { type: "ai", content: "A1", id: "a1" },
+          { type: "human", content: "only region B", id: steerId, additional_kwargs: { source: "queue" } },
+        ],
+        trace: [],
+      },
+    });
+    agent.refresh();
+    await flushPromises();
+    expect(agent.turns.value).toHaveLength(2);
+    expect(agent.turns.value[0]!.steers).toEqual([]);
+    expect(agent.turns.value[1]).toMatchObject({
+      id: steerId,
+      question: "only region B",
+      origin: "queued",
+      note: "arrived after the answer",
+    });
+  });
+
+  it("live stop marks the turn stopped (kept across a later turn); error or lost run stays interrupted", async () => {
+    const { agent } = setup();
+    await flushPromises();
+    h.stream.isLoading.value = true;
+    await agent.submit("Trips?", "new");
+    const firstId = agent.turns.value[0]!.id;
+    await agent.stop();
+    expect(agent.turns.value[0]!.interrupted).toBe(true);
+    expect(agent.turns.value[0]!.stopped).toBe(true);
+
+    // Asking a second question that fails leaves turn 1 stopped and turn 2 interrupted (not stopped).
+    h.stream.client.threads.getState.mockResolvedValue({
+      values: {
+        messages: [
+          { type: "human", content: "Trips?", id: firstId },
+          { type: "human", content: "Next?", id: "h2" },
+        ],
+        trace: [],
+      },
+    });
+    h.stream.client.runs.list.mockResolvedValue([{ run_id: "r2", status: "error" }]);
+    h.stream.isLoading.value = true;
+    await agent.submit("Next?", "new");
+    emit("custom", lifecycle("failed"));
+    h.stream.isLoading.value = false;
+    await flushPromises();
+    expect(agent.turns.value[0]!.stopped).toBe(true);
+    expect(agent.turns.value[1]!.interrupted).toBe(true);
+    expect(agent.turns.value[1]!.stopped).toBeFalsy();
+  });
+
+  it("after a reload, stopped comes from runs.list status interrupted; error or unknown stays interrupted", async () => {
+    h.stream.client.threads.getState.mockResolvedValue({
+      values: { messages: [{ type: "human", content: "Trips?", id: "h1" }], trace: [] },
+    });
+    h.stream.client.runs.list.mockResolvedValue([{ run_id: "r1", status: "interrupted" }]);
+    const { agent, threadId } = setup("t-stopped");
+    await flushPromises();
+    expect(agent.turns.value[0]!.interrupted).toBe(true);
+    expect(agent.turns.value[0]!.stopped).toBe(true);
+
+    h.stream.client.runs.list.mockResolvedValue([{ run_id: "r2", status: "error" }]);
+    threadId.value = "t-error";
+    await flushPromises();
+    expect(agent.turns.value[0]!.interrupted).toBe(true);
+    expect(agent.turns.value[0]!.stopped).toBeFalsy();
+
+    h.stream.client.runs.list.mockResolvedValue([]);
+    threadId.value = "t-unknown";
+    await flushPromises();
+    expect(agent.turns.value[0]!.interrupted).toBe(true);
+    expect(agent.turns.value[0]!.stopped).toBeFalsy();
+  });
+
+  it("threadStopped reflects interrupted thread status without open interrupts and clears when idle", async () => {
+    h.stream.client.threads.search.mockResolvedValue([{ status: "interrupted", interrupts: {} }]);
+    const { agent, threadId } = setup("t-stop");
+    await flushPromises();
+    expect(agent.threadStopped.value).toBe(true);
+
+    h.stream.client.threads.search.mockResolvedValue([{
+      status: "interrupted",
+      interrupts: { root: [{ id: "int-1", value: { questions: [] } }] },
+    }]);
+    // A run that pauses on a question ends as a success.
+    h.stream.client.runs.list.mockResolvedValue([{ run_id: "r-ask", status: "success" }]);
+    threadId.value = "t-ask";
+    await flushPromises();
+    expect(agent.threadStopped.value).toBe(false);
+
+    h.stream.client.threads.search.mockResolvedValue([{ status: "idle", interrupts: {} }]);
+    threadId.value = "t-idle";
+    await flushPromises();
+    expect(agent.threadStopped.value).toBe(false);
+  });
+});
+
+describe("useAgent W3a-R5: Stop returns undelivered steers to the composer", () => {
+  beforeEach(() => {
+    globalThis.sessionStorage?.clear();
+    h.effects.length = 0;
+    h.stream = makeStream();
+  });
+
+  it("waits until the stopped run leaves running, deletes undelivered steer from inbox, and restores it to composer", async () => {
+    vi.useFakeTimers();
+    try {
+      const { agent } = setup("t1");
+      await vi.advanceTimersByTimeAsync(0);
+      h.stream.isLoading.value = true;
+      await agent.submit("Monthly trips?", "new");
+      await agent.submit("only region C", "steer");
+      const steerId = h.stream.client.store.putItem.mock.calls[0][1];
+
+      // The server's run is still winding down at first, then interrupted after put_back.
+      let status = "running";
+      h.stream.client.runs.list.mockImplementation(async () => [{ run_id: "r1", status }]);
+      h.stream.client.threads.getState.mockResolvedValue({
+        values: { messages: [{ type: "human", content: "Monthly trips?", id: "h1" }], trace: [] },
+      });
+      h.stream.client.store.searchItems.mockResolvedValue({
+        items: [{ key: steerId, value: { id: steerId, text: "only region C", created_at: "2026-12-24T10:00:01Z", returned: {} } }],
+      });
+
+      const stopping = agent.stop();
+      await vi.advanceTimersByTimeAsync(0);
+      // Run has not ended yet: inbox untouched, composer still empty.
+      expect(h.stream.client.store.deleteItem).not.toHaveBeenCalled();
+      expect(agent.draft.value).toBe("");
+
+      status = "interrupted";
+      await vi.advanceTimersByTimeAsync(STOP_POLL_MS);
+      await stopping;
+
+      expect(h.stream.client.store.searchItems).toHaveBeenCalledWith(["inbox", "t1"], expect.any(Object));
+      expect(h.stream.client.store.deleteItem).toHaveBeenCalledWith(["inbox", "t1"], steerId);
+      expect(agent.draft.value).toBe("only region C");
+      expect(agent.turns.value[0]!.steers).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a steer whose id is already in the thread on its turn and does not restore or delete it", async () => {
+    const { agent } = setup("t1");
+    await flushPromises();
+    h.stream.isLoading.value = true;
+    await agent.submit("Monthly trips?", "new");
+    await agent.submit("only region C", "steer");
+    const steerId = h.stream.client.store.putItem.mock.calls[0][1];
+
+    h.stream.client.runs.list.mockResolvedValue([{ run_id: "r1", status: "interrupted" }]);
+    h.stream.client.threads.getState.mockResolvedValue({
+      values: {
+        messages: [
+          { type: "human", content: "Monthly trips?", id: "h1" },
+          { type: "human", content: "only region C", id: steerId, additional_kwargs: { source: "steer" } },
+        ],
+        trace: [],
+      },
+    });
+    h.stream.client.store.searchItems.mockResolvedValue({
+      items: [{ key: steerId, value: { id: steerId, text: "only region C", created_at: "2026-12-24T10:00:01Z" } }],
+    });
+
+    await agent.stop();
+    expect(h.stream.client.store.deleteItem).not.toHaveBeenCalled();
+    expect(agent.draft.value).toBe("");
+    expect(agent.turns.value[0]!.steers).toEqual([{ id: steerId, text: "only region C", status: "delivered" }]);
+  });
+
+  it("leaves the composer alone when Stop finds no steers in the inbox", async () => {
+    const { agent } = setup("t1");
+    await flushPromises();
+    agent.draft.value = "Draft already typed";
+    h.stream.client.runs.list.mockResolvedValue([{ run_id: "r1", status: "interrupted" }]);
+    h.stream.client.store.searchItems.mockResolvedValue({ items: [] });
+
+    await agent.stop();
+    expect(h.stream.client.store.deleteItem).not.toHaveBeenCalled();
+    expect(agent.draft.value).toBe("Draft already typed");
+  });
+
+  it("restores two steers in their original order before text already typed in the composer", async () => {
+    const { agent } = setup("t1");
+    await flushPromises();
+    agent.draft.value = "Next follow-up";
+    h.stream.client.runs.list.mockResolvedValue([{ run_id: "r1", status: "interrupted" }]);
+    h.stream.client.threads.getState.mockResolvedValue({
+      values: { messages: [{ type: "human", content: "Trips?", id: "h1" }], trace: [] },
+    });
+    // Out of order from store to verify sorting by created_at.
+    h.stream.client.store.searchItems.mockResolvedValue({
+      items: [
+        { key: "s2", value: { id: "s2", text: "second steer", created_at: "2026-12-24T10:00:02Z" } },
+        { key: "s1", value: { id: "s1", text: "first steer", created_at: "2026-12-24T10:00:01Z" } },
+      ],
+    });
+
+    await agent.stop();
+    expect(h.stream.client.store.deleteItem.mock.calls).toEqual([
+      [["inbox", "t1"], "s1"],
+      [["inbox", "t1"], "s2"],
+    ]);
+    expect(agent.draft.value).toBe("first steer\nsecond steer\nNext follow-up");
+  });
+
+  it("when the user switches thread before Stop settles, restores text to the first thread only", async () => {
+    vi.useFakeTimers();
+    try {
+      const { agent, threadId } = setup("t1");
+      await vi.advanceTimersByTimeAsync(0);
+      let status = "running";
+      h.stream.client.runs.list.mockImplementation(async (tid: string) =>
+        tid === "t1" ? [{ run_id: "r1", status }] : [],
+      );
+      h.stream.client.store.searchItems.mockImplementation(async (ns: string[]) => ({
+        items: ns[1] === "t1" ? [{ key: "s1", value: { id: "s1", text: "only region C", created_at: "2026-12-24T10:00:01Z" } }] : [],
+      }));
+
+      const stopping = agent.stop();
+      await vi.advanceTimersByTimeAsync(0);
+      // Switch to t2 before t1's stop settles, and type something on t2.
+      threadId.value = "t2";
+      await nextTick();
+      agent.draft.value = "Question on t2";
+      status = "interrupted";
+
+      await vi.advanceTimersByTimeAsync(STOP_POLL_MS);
+      await stopping;
+
+      expect(agent.draft.value).toBe("Question on t2");
+      // Switching back to t1 shows the restored steer where it belongs.
+      threadId.value = "t1";
+      await nextTick();
+      expect(agent.draft.value).toBe("only region C");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not restore a steer whose inbox delete failed", async () => {
+    const { agent } = setup("t1");
+    await flushPromises();
+    h.stream.client.runs.list.mockResolvedValue([{ run_id: "r1", status: "interrupted" }]);
+    h.stream.client.store.searchItems.mockResolvedValue({
+      items: [
+        { key: "s1", value: { id: "s1", text: "delete fails", created_at: "2026-12-24T10:00:01Z" } },
+        { key: "s2", value: { id: "s2", text: "delete works", created_at: "2026-12-24T10:00:02Z" } },
+      ],
+    });
+    h.stream.client.store.deleteItem.mockImplementation(async (_ns: string[], key: string) => {
+      if (key === "s1") throw new Error("store unavailable");
+    });
+
+    await agent.stop();
+    expect(agent.draft.value).toBe("delete works");
+  });
+
+  it("after a run error, reads the inbox and leaves the composer alone when nothing is left", async () => {
+    const { agent } = setup("t1");
+    await flushPromises();
+    h.stream.isLoading.value = true;
+    await agent.submit("Trips?", "new");
+    h.stream.client.store.searchItems.mockClear();
+    emit("custom", lifecycle("failed"));
+    h.stream.isLoading.value = false;
+    await flushPromises();
+    expect(h.stream.client.store.searchItems).toHaveBeenCalledTimes(1);
+    expect(h.stream.client.store.deleteItem).not.toHaveBeenCalled();
+    expect(agent.draft.value).toBe("");
   });
 });

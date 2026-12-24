@@ -63,7 +63,12 @@ export type TaskView = {
   progress: string | null;
   /** Index of the turn that holds its result, once the thread has it. */
   resultTurn: number | null;
+  /** True when the task succeeded on a stopped thread and the analyst has not seen it (W3a-R6). */
+  resultReady?: boolean;
 };
+
+/** Question sent when the user clicks "Show it" on a ready background result (W3a-R6). */
+export const SHOW_BACKGROUND_RESULT = "Show me the background result.";
 
 const LABELS: Record<TaskStatus, string> = {
   pending: "queued",
@@ -134,7 +139,14 @@ type Live = { run: RunRow | null; status: TaskStatus | null; failures: number; p
 
 export function useBackgroundTasks(
   threadState: () => { async_tasks?: Record<string, AsyncTask> | null } | null | undefined,
-  opts: { client: TasksClient; turns?: () => Turn[]; refresh?: () => void; pollMs?: number },
+  opts: {
+    client: TasksClient;
+    turns?: () => Turn[];
+    refresh?: () => void;
+    pollMs?: number;
+    /** Whether the thread is currently stopped (status "interrupted"), so results wait for a message. */
+    threadStopped?: () => boolean;
+  },
 ) {
   const pollMs = opts.pollMs ?? POLL_MS;
   const live = shallowRef<Record<string, Live>>({});
@@ -243,6 +255,7 @@ export function useBackgroundTasks(
 
   const tasks = computed<TaskView[]>(() => {
     const t0 = now.value;
+    const stoppedThread = !!opts.threadStopped?.();
     return records.value
       .map((r): TaskView => {
         const l = live.value[r.task_id];
@@ -251,17 +264,23 @@ export function useBackgroundTasks(
         const running = ACTIVE.has(status);
         const started = ms(l?.run?.created_at) ?? ms(r.created_at);
         const ended = ms(l?.run?.updated_at) ?? ms(r.last_updated_at);
+        const resultTurn = resultTurnOf(r.task_id);
+        // The analyst refreshes a record when it checks the task, so a record still
+        // active after the run succeeded is a result it has not seen.
+        const unseen = status === "success" && ACTIVE.has(statusOf(r.status));
+        const resultReady = unseen && resultTurn === null && stoppedThread;
         return {
           id: r.task_id,
           agent: r.agent_name,
           title: taskTitleOf(l?.run ?? null),
           status,
-          label: LABELS[status],
+          label: resultReady ? "Result ready" : LABELS[status],
           running,
           elapsedS: running && started !== null ? Math.max(0, Math.round((t0 - started) / 1000)) : null,
           durationS: !running && status !== "unknown" && started !== null && ended !== null ? Math.max(0, (ended - started) / 1000) : null,
           progress: running ? (l?.progress ?? null) : null,
-          resultTurn: resultTurnOf(r.task_id),
+          resultTurn,
+          resultReady,
         };
       })
       .sort((a, b) => b.id.localeCompare(a.id));

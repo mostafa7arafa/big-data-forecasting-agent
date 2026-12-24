@@ -13,12 +13,21 @@ const props = withDefaults(
     /** A run is streaming, so Stop has something to cancel. */
     canStop?: boolean;
     disabledReason?: string | null;
+    /** Optional controlled draft (per-thread, so Stop can restore steers into the right thread). */
+    modelValue?: string;
   }>(),
-  { canStop: true, disabledReason: null },
+  { canStop: true, disabledReason: null, modelValue: undefined },
 );
-const emit = defineEmits<{ submit: [text: string, mode: SubmitMode]; stop: [] }>();
+const emit = defineEmits<{ submit: [text: string, mode: SubmitMode]; stop: []; "update:modelValue": [value: string] }>();
 
-const draft = ref("");
+const localDraft = ref("");
+const draft = computed({
+  get: () => (props.modelValue !== undefined ? props.modelValue : localDraft.value),
+  set: (v: string) => {
+    if (props.modelValue !== undefined) emit("update:modelValue", v);
+    else localDraft.value = v;
+  },
+});
 const empty = computed(() => draft.value.trim() === "");
 const blocked = computed(() => !!props.disabledReason);
 

@@ -1,4 +1,8 @@
-"""Steer inbox: a steer joins the running analyst; leftovers become one queued run."""
+"""Steer inbox: a steer joins the turn it was sent to, or stays in the inbox.
+
+A steer that arrives after the last model call of its own turn becomes one queued
+run. Any other steer waits in the inbox for the client (Ruling W3a-R7).
+"""
 
 from __future__ import annotations
 
@@ -372,7 +376,7 @@ def test_queue_failure_puts_the_item_back(monkeypatch, caplog):
 
     def leave_it(messages):
         del messages
-        _put(store, thread_id, "s-back", "try again", "2026-11-25T00:00:05+00:00")
+        _put(store, thread_id, "s-back", "try again", "2026-11-25T00:00:05+00:00", "q-back")
         return answer_turn("Hello.", [])
 
     model = ScriptedModel(script=[leave_it])
@@ -380,7 +384,7 @@ def test_queue_failure_puts_the_item_back(monkeypatch, caplog):
     with caplog.at_level(logging.ERROR, logger="analyst.steer"):
         asyncio.run(
             graph.ainvoke(
-                {"messages": [HumanMessage("how many events?")]},
+                {"messages": [HumanMessage("how many events?", id="q-back")]},
                 {"configurable": {"thread_id": thread_id, "dataset": "events"}},
                 context=CTX,
             )
@@ -392,7 +396,7 @@ def test_queue_failure_puts_the_item_back(monkeypatch, caplog):
     assert any("sdk down" in rec.message or "sdk down" in rec.exc_text for rec in caplog.records)
 
 
-def test_stranded_steer_is_queued_not_drained(monkeypatch):
+def test_stranded_steer_stays_in_the_inbox(monkeypatch):
     calls = _patch_client(monkeypatch)
     store = InMemoryStore()
     model = ScriptedModel(script=[answer_turn("A1.", []), answer_turn("A2.", [])])
@@ -421,15 +425,13 @@ def test_stranded_steer_is_queued_not_drained(monkeypatch):
         isinstance(m, HumanMessage) and m.additional_kwargs.get("source") == "steer"
         for m in model.seen[1]
     )
-    assert len(calls) == 1
-    message = calls[0]["input"]["messages"][0]
-    assert message["id"] == "late"
-    assert message["content"] == "steer for q1"
-    assert message["additional_kwargs"]["source"] == "queue"
-    assert store.search(inbox_namespace("tx")) == []
+    assert calls == []
+    (left,) = store.search(inbox_namespace("tx"))
+    assert left.key == "late"
+    assert left.value["text"] == "steer for q1"
 
 
-def test_steer_after_stop_is_queued(monkeypatch):
+def test_steer_after_stop_stays_in_the_inbox(monkeypatch):
     calls = _patch_client(monkeypatch)
     store = InMemoryStore()
     _put(store, "t-stop", "left", "steer for the cancelled turn", "2026-11-25T00:00:08+00:00", "turn-a")
@@ -446,13 +448,11 @@ def test_steer_after_stop_is_queued(monkeypatch):
         isinstance(m, HumanMessage) and m.additional_kwargs.get("source") == "steer"
         for m in model.seen[0]
     )
-    assert len(calls) == 1
-    assert calls[0]["input"]["messages"][0]["id"] == "left"
-    assert calls[0]["input"]["messages"][0]["additional_kwargs"]["source"] == "queue"
-    assert store.search(inbox_namespace("t-stop")) == []
+    assert calls == []
+    assert [i.key for i in store.search(inbox_namespace("t-stop"))] == ["left"]
 
 
-def test_untagged_item_is_queued(monkeypatch):
+def test_untagged_item_stays_in_the_inbox(monkeypatch):
     calls = _patch_client(monkeypatch)
     store = InMemoryStore()
     _put(store, "t-bare", "bare", "no turn", "2026-11-25T00:00:07+00:00")
@@ -469,9 +469,33 @@ def test_untagged_item_is_queued(monkeypatch):
         isinstance(m, HumanMessage) and m.additional_kwargs.get("source") == "steer"
         for m in model.seen[0]
     )
-    assert len(calls) == 1
-    assert calls[0]["input"]["messages"][0]["id"] == "bare"
-    assert calls[0]["input"]["messages"][0]["additional_kwargs"]["source"] == "queue"
+    assert calls == []
+    assert [i.key for i in store.search(inbox_namespace("t-bare"))] == ["bare"]
+
+
+def test_only_the_runs_own_late_steer_is_queued(monkeypatch):
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+
+    def leave_three(messages):
+        del messages
+        stamp = "2026-11-25T00:00:02+00:00"
+        _put(store, "t-mix", "own", "add a chart", stamp, "q-own")
+        _put(store, "t-mix", "other", "for another turn", stamp, "q-other")
+        _put(store, "t-mix", "bare", "no turn", stamp)
+        return answer_turn("Hello.", [])
+
+    graph = _graph(ScriptedModel(script=[leave_three]), store)
+    asyncio.run(
+        graph.ainvoke(
+            {"messages": [HumanMessage("how many events?", id="q-own")]},
+            {"configurable": {"thread_id": "t-mix", "dataset": "events"}},
+            context=CTX,
+        )
+    )
+    assert _queued_ids(calls) == ["own"]
+    left = store.search(inbox_namespace("t-mix"))
+    assert sorted(i.key for i in left) == ["bare", "other"]
 
 
 def test_queued_run_gets_the_runs_context(monkeypatch):
@@ -576,11 +600,12 @@ def test_drained_steer_returns_when_the_model_fails(monkeypatch):
     assert _inbox(store) == {"key-1": RETURNED}
     assert calls == []
 
-    # the next question queues it as its own run, once
+    # the next question neither reads nor queues it
     model.script = [answer_turn("Second.", [])]
-    asyncio.run(_start(graph, "next", "q2"))
-    assert [c["input"]["messages"][0]["id"] for c in calls] == ["s1"]
-    assert _inbox(store) == {}
+    out = asyncio.run(_start(graph, "next", "q2"))
+    assert _steers(model.seen[-1]) == _steers(out["messages"]) == []
+    assert _inbox(store) == {"key-1": RETURNED}
+    assert calls == []
 
 
 def test_drained_steer_returns_on_stop(monkeypatch):
@@ -653,7 +678,7 @@ def test_steer_drained_before_an_ask_returns_when_the_resumed_run_fails(monkeypa
     assert _inbox(store) == {"key-1": RETURNED}
 
 
-def test_steer_drained_before_an_unanswered_ask_is_queued(monkeypatch):
+def test_steer_drained_before_an_unanswered_ask_returns_to_the_inbox(monkeypatch):
     """A new question abandons the ask, and with it the paused run's messages."""
     calls = _patch_client(monkeypatch)
     store = InMemoryStore()
@@ -668,9 +693,9 @@ def test_steer_drained_before_an_unanswered_ask_is_queued(monkeypatch):
     graph = _graph(model, store, checkpointer=InMemorySaver())
     asyncio.run(_start(graph))
     out = asyncio.run(_start(graph, "never mind", "q2"))
-    assert _steers(out["messages"]) == []
-    assert [c["input"]["messages"][0]["id"] for c in calls] == ["s1"]
-    assert _inbox(store) == {}
+    assert _steers(model.seen[-1]) == _steers(out["messages"]) == []
+    assert calls == []
+    assert _inbox(store) == {"key-1": RETURNED}
 
 
 def test_drained_steer_is_delivered_once_on_a_normal_finish(monkeypatch):
@@ -740,7 +765,7 @@ def test_stop_while_queueing_neither_loses_nor_doubles_the_steer(monkeypatch):
 
     async def go():
         task = asyncio.create_task(
-            queue_remaining(store, "t-drain", configurable={}, context=CTX)
+            queue_remaining(store, "t-drain", "q", configurable={}, context=CTX)
         )
         await sending.wait()
         task.cancel()
@@ -785,7 +810,7 @@ def _queued_ids(calls) -> list[str]:
 def test_stop_after_the_analyst_leaves_the_steer_in_one_place(
     monkeypatch, durability, where
 ):
-    """The thread or the next queued run gets it, depending on what was saved."""
+    """The thread or the inbox has it, depending on what was saved."""
     import analyst.graph as graph_mod
 
     calls = _patch_client(monkeypatch)
@@ -827,8 +852,9 @@ def test_stop_after_the_analyst_leaves_the_steer_in_one_place(
     asyncio.run(stopped())
     model.script = [answer_turn("Second.", [])]
     out = asyncio.run(_start(graph, "next", "q2"))
-    assert sorted([*_steers(out["messages"]), *_queued_ids(calls)]) == ["s1"]
-    assert _inbox(store) == {}
+    left = [value["id"] for value in _inbox(store).values()]
+    assert sorted([*_steers(out["messages"]), *left]) == ["s1"]
+    assert calls == []
 
 
 def test_another_run_of_the_same_turn_cannot_release_a_held_steer(monkeypatch):
@@ -886,7 +912,7 @@ def test_steer_that_cannot_be_returned_stays_in_the_thread(monkeypatch):
     assert _inbox(store) == {}
 
 
-def test_returned_steer_runs_under_the_context_it_was_sent_under(monkeypatch):
+def test_returned_steer_keeps_the_context_it_was_sent_under(monkeypatch):
     calls = _patch_client(monkeypatch)
     store = InMemoryStore()
     _steer_during_query(monkeypatch, store)
@@ -909,15 +935,14 @@ def test_returned_steer_runs_under_the_context_it_was_sent_under(monkeypatch):
     with pytest.raises(ProviderDown):
         start("q", sent)
     start("q2", AnalystContext(dataset="events", model="m:two"))
-    assert [c["context"] for c in calls] == [
-        {
-            "dataset": "events",
-            "cutoff": "2024-01-31",
-            "model": "m:one",
-            "background": False,
-            "question_id": None,
-        }
-    ]
+    assert calls == []
+    assert _inbox(store)["key-1"]["returned"] == {
+        "dataset": "events",
+        "cutoff": "2024-01-31",
+        "model": "m:one",
+        "background": False,
+        "question_id": None,
+    }
 
 
 def test_item_that_failed_to_queue_keeps_its_context(monkeypatch):
@@ -926,7 +951,7 @@ def test_item_that_failed_to_queue_keeps_its_context(monkeypatch):
     narrow = AnalystContext(dataset="events", cutoff=date(2024, 1, 31), background=False)
 
     def queue(context):
-        asyncio.run(queue_remaining(store, "t-drain", configurable={}, context=context))
+        asyncio.run(queue_remaining(store, "t-drain", "q", configurable={}, context=context))
 
     _patch_client(monkeypatch, fail=True)
     queue(narrow)

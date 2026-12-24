@@ -1,9 +1,12 @@
-"""Steer inbox: the running analyst drains it; leftovers become the next run.
+"""Steer inbox: a steer belongs to the turn it was sent to (Ruling W3a-R7).
 
 The dashboard writes one item per steer into the Agent Server Store at
-``("inbox", thread_id)``. :class:`SteerInbox` claims those items before each
-analyst model call and appends them to the thread. :func:`queue_remaining`
-turns anything still there at the end of the run into one queued run each.
+``("inbox", thread_id)``. :class:`SteerInbox` claims the running turn's items
+before each analyst model call and appends them to the thread.
+:func:`queue_remaining` turns the turn's items that arrived after the last model
+call into one queued run each. Any other item, left by a turn that ended without
+using it, stays in the inbox until the client takes it back: no later run reads
+or queues it (:func:`left_by_earlier_runs`).
 
 Claiming is an atomic delete-if-present so a drain and a leftover conversion
 cannot both take the same item.
@@ -42,10 +45,10 @@ __all__ = [
     "SteerInbox",
     "claim",
     "inbox_namespace",
+    "left_by_earlier_runs",
     "open_turn_id",
     "put_back",
     "queue_client",
-    "queue_foreign",
     "queue_remaining",
     "settle",
 ]
@@ -62,8 +65,8 @@ _LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictio
 #: :func:`put_back` writes it, for drained steers the thread may not have yet.
 _HELD: dict[tuple[str, str | None], dict[str, dict]] = {}
 
-#: Item key marking a steer an earlier run gave back; its value is the context
-#: to run it under.
+#: Item key marking a steer a run gave back; its value is the context the steer
+#: was sent under.
 _RETURNED = "returned"
 
 _PAGE = 100
@@ -128,8 +131,8 @@ async def claim(
 async def put_back(store: BaseStore, thread_id: str, run: str | None) -> set[str]:
     """Return the run's held steers to the inbox; the message ids it wrote.
 
-    A returned item carries the context it was sent under, and only ever
-    becomes a run of its own (:func:`_belongs_to_turn`). An item that can't be
+    A returned item carries the context it was sent under and is never drained
+    again (:func:`_belongs_to_turn`). An item that can't be
     written stays held. Shielded: a cancelled caller doesn't stop the write.
     """
     items = _HELD.pop((thread_id, run), {})
@@ -253,14 +256,16 @@ def _steer_message(value: Mapping[str, Any], steer_id: str) -> HumanMessage:
 class SteerState(AgentState):
     #: id of the message that started this run.
     run_start_id: NotRequired[str | None]
+    #: inbox keys an earlier run left behind (:func:`left_by_earlier_runs`).
+    steers_left: NotRequired[list[str]]
 
 
 class SteerInbox(AgentMiddleware):
     """Drain this turn's inbox items onto the thread before each model call.
 
-    Only an item whose ``turn_id`` is the current turn's question id is claimed.
-    Anything else stays for :func:`queue_foreign` or :func:`queue_remaining`, so
-    a steer for a finished turn is never applied to the next question. Claimed
+    Only an item whose ``turn_id`` is the current turn's question id is claimed,
+    and not one an earlier run of that turn left (``steers_left``), so a steer
+    for a finished turn is never applied to the next question. Claimed
     items are appended to persisted ``messages`` as ``HumanMessage`` with
     ``source: "steer"``, oldest first, and each emits
     ``{"type": "steer", "id", "status": "delivered"}``.
@@ -276,6 +281,7 @@ class SteerInbox(AgentMiddleware):
         messages_in = state.get("messages") if isinstance(state, Mapping) else None
         turn_id = open_turn_id(list(messages_in or ()))
         run = state.get("run_start_id")
+        left = state.get("steers_left") or ()
         context = _run_context(runtime.context)
 
         def hold(key: str, value: dict) -> None:
@@ -283,7 +289,7 @@ class SteerInbox(AgentMiddleware):
 
         messages: list[HumanMessage] = []
         for item in await _pending(store, thread_id):
-            if not _belongs_to_turn(item.value, turn_id):
+            if item.key in left or not _belongs_to_turn(item.value, turn_id):
                 continue
             value = await claim(
                 store, thread_id, item.key, before_delete=partial(hold, item.key)
@@ -396,51 +402,49 @@ async def _enqueue(
         )
 
 
-async def queue_foreign(
-    store: BaseStore,
-    thread_id: str,
-    turn_id: str | None,
-    *,
-    configurable: Mapping[str, Any],
-    context: AnalystContext,
-    writer: Callable[[Any], None] | None = None,
-) -> None:
-    """Queue inbox items that do not belong to ``turn_id``.
+async def left_by_earlier_runs(
+    store: BaseStore, thread_id: str, turn_id: str | None
+) -> list[str]:
+    """Inbox keys the starting run must leave alone.
 
-    A missing ``turn_id`` does not match. Called at the start of a run so a
-    steer left behind by the previous turn is queued before this turn's model
-    sees it. ``deliver_leftovers`` queues whatever is still in the inbox,
-    including a same-turn item that arrived after the last model call.
+    Call it after :func:`settle`. ``turn_id`` is the run's own turn; None (a
+    woken run) leaves everything that is already there, even a steer for the
+    question that is still the latest one. Includes held steers of earlier runs
+    that could not be written back yet.
     """
     pending = await _pending(store, thread_id)
-    foreign = [item for item in pending if not _belongs_to_turn(item.value, turn_id)]
-    await _enqueue(
-        store,
-        thread_id,
-        foreign,
-        configurable=configurable,
-        context=context,
-        writer=writer,
-    )
+    left = [i.key for i in pending if not _belongs_to_turn(i.value, turn_id)]
+    held = [key for (thread, _), items in _HELD.items() if thread == thread_id for key in items]
+    return [*left, *held]
 
 
 async def queue_remaining(
     store: BaseStore,
     thread_id: str,
+    turn_id: str | None,
     *,
+    left: Sequence[str] = (),
     configurable: Mapping[str, Any],
     context: AnalystContext,
     writer: Callable[[Any], None] | None = None,
 ) -> None:
-    """Claim every leftover steer and start one enqueued run per item.
+    """Start one enqueued run per steer the ending turn ``turn_id`` did not use.
 
-    A failed SDK call is logged and the item is put back, so a steer is never
-    dropped. Callers that only want other turns' items use :func:`queue_foreign`.
+    Items of other turns, untagged items and the keys in ``left`` stay in the
+    inbox for the client. A failed SDK call is logged and the item is put back,
+    so a steer is never dropped.
     """
+    if turn_id is None:
+        return
+    items = [
+        item
+        for item in await _pending(store, thread_id)
+        if item.key not in left and _item_turn_id(item.value) == turn_id
+    ]
     await _enqueue(
         store,
         thread_id,
-        await _pending(store, thread_id),
+        items,
         configurable=configurable,
         context=context,
         writer=writer,

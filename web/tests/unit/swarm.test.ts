@@ -60,7 +60,7 @@ const answer = (over: Partial<Answer> = {}): Answer => ({
 });
 const turn = (over: Partial<Turn> = {}): Turn => ({
   id: "turn-1",
-  question: "q", answer: null, trace: null, interrupted: false, runId: null, ...over,
+  question: "q", origin: "asked", steers: [], answer: null, trace: null, interrupted: false, runId: null, ...over,
 });
 
 describe("swarmStateFor", () => {
@@ -116,6 +116,21 @@ describe("swarmStateFor", () => {
       swarmStateFor(
         [],
         turn({ answer: answer({ verification: { label: "verified_off_model", reason: "", off_model_tools: ["run_sql"], problems: [] } }) }),
+      ),
+    ).toBe("done");
+    expect(
+      swarmStateFor(
+        [],
+        turn({
+          answer: answer({
+            verification: {
+              label: "not_verified",
+              reason: "no claims (decline or acknowledgement)",
+              off_model_tools: [],
+              problems: ["no claims (decline or acknowledgement)"],
+            },
+          }),
+        }),
       ),
     ).toBe("done");
   });

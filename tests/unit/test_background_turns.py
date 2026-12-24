@@ -514,12 +514,54 @@ def test_steer_of_a_failed_question_never_joins_a_woken_run(server, inbox, drain
     with pytest.raises(ProviderDown):
         ask(graph, ("q2", "how many?"))
     assert inbox.left() == ["key-1"]
+    before = len(model.seen)
     out = ask(graph, note("task-1"))
     assert out["answer"].verification.label == "not_verified"
     assert out["answer"].verification.problems == ["untraced number 7"]
+    assert inbox.queued() == []
+    assert inbox.left() == ["key-1"]
+    assert "s1" not in [m.id for view in (*model.seen[before:], out["messages"]) for m in view]
+
+
+def test_steer_left_before_a_woken_run_stays_left_when_that_run_asks(server, inbox):
+    """The resumed run's own turn starts after the steer that was already there."""
+    model = ScriptedModel(
+        script=[
+            start("s1"),
+            answer_turn("Started.", []),
+            lambda messages: (inbox.steer("q2"), provider_down(messages))[1],
+            tool_turn(call("ask_user", {"questions": [ASK]}, "ask1")),
+            answer_turn("Done.", []),
+        ]
+    )
+    graph = build_graph(model=model, store=inbox.store, checkpointer=InMemorySaver())
+    ask(graph, ("q1", "forecast the events"))
+    with pytest.raises(ProviderDown):
+        ask(graph, ("q2", "how many?"))
+    assert ask(graph, note("task-1")).get("__interrupt__")
+    out = asyncio.run(
+        graph.ainvoke(
+            Command(resume={"answers": {"q1": "event_count"}}), CFG, context=BG
+        )
+    )
+    assert "s1" not in [m.id for m in out["messages"]]
+    assert inbox.queued() == []
+    assert inbox.left() == ["key-1"]
+
+
+def test_steer_sent_to_a_woken_run_after_its_last_model_call_is_queued(server, inbox):
+    def steer_late(messages):
+        inbox.steer("q1")
+        return answer_turn("The forecast is ready.", [])
+
+    model = ScriptedModel(
+        script=[start("s1"), answer_turn("Started.", []), steer_late]
+    )
+    graph = build_graph(model=model, store=inbox.store, checkpointer=InMemorySaver())
+    ask(graph, ("q1", "forecast the events"))
+    ask(graph, note("task-1"))
     assert inbox.queued() == ["s1"]
     assert inbox.left() == []
-    assert "s1" not in [m.id for m in out["messages"]]
 
 
 def test_woken_run_resumed_after_an_ask_gets_its_own_steer(server, inbox):

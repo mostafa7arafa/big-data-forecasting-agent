@@ -1,12 +1,14 @@
 <script setup lang="ts">
-// The visitor's question, set right in a water-tint bubble.
-defineProps<{ text: string; queued?: boolean }>();
+// The visitor's question, steer, or queued follow-up, set right in a water-tint bubble.
+import type { QuestionTag } from "../../lib/turns";
+
+defineProps<{ text: string; tag?: QuestionTag }>();
 </script>
 
 <template>
-  <div class="question" :data-queued="queued || undefined">
+  <div class="question" :data-tag="tag || undefined">
     <p class="question__text">{{ text }}</p>
-    <span v-if="queued" class="question__note">queued · answers after the running one</span>
+    <span v-if="tag" class="question__note">{{ tag }}</span>
   </div>
 </template>
 
@@ -21,6 +23,19 @@ defineProps<{ text: string; queued?: boolean }>();
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.question[data-queued] .question__text { background: transparent; border: var(--hair) dashed var(--water); }
+.question[data-tag="steer pending"] .question__text,
+.question[data-tag="queued"] .question__text,
+.question[data-tag="queued · arrived after the answer"] .question__text {
+  background: transparent;
+  border: var(--hair) dashed var(--water);
+}
+.question[data-tag="steered"] .question__text {
+  background: var(--water-tint);
+  border: var(--hair) solid var(--water);
+}
+.question[data-tag="continue"] .question__text {
+  background: transparent;
+  border: var(--hair) solid var(--rule);
+}
 .question__note { color: var(--ink-2); font-size: 12px; }
 </style>

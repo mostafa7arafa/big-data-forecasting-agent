@@ -94,4 +94,13 @@ describe("Composer", () => {
     expect(strategyOf("queue")).toBe("enqueue");
     expect(strategyOf("new")).toBeUndefined();
   });
+
+  it("supports controlled modelValue so restored steer text appears in the input and clears on send", async () => {
+    const w = mount(Composer, { props: { busy: false, modelValue: "only region C" } });
+    const input = w.find("textarea");
+    expect((input.element as HTMLTextAreaElement).value).toBe("only region C");
+    await input.trigger("keydown", { key: "Enter" });
+    expect(w.emitted("submit")).toEqual([["only region C", "new"]]);
+    expect(w.emitted("update:modelValue")).toEqual([[""]]);
+  });
 });

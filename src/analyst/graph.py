@@ -397,9 +397,10 @@ def build_graph(
         )
         return factory(resolve_model(spec), ctx, list(extra))
 
-    # Runs paused by ask_user, by thread: the run's first message id and its
-    # summary calls so far, which the paused node can't put in the state.
-    paused_runs: dict[str, tuple[str | None, list[AIMessage]]] = {}
+    # Runs paused by ask_user, by thread: the run's first message id, its summary
+    # calls so far and the steers it must leave alone, which the paused node can't
+    # put in the state.
+    paused_runs: dict[str, tuple[str | None, list[AIMessage], list[str]]] = {}
 
     async def analyst(
         state: AnalystState, runtime: Runtime[AnalystContext], config: RunnableConfig
@@ -492,26 +493,23 @@ def build_graph(
         # structured-output failure; that failure must never escape the graph
         # (it becomes the answer node's "no structured answer" path).
         skill_files = await asyncio.to_thread(load_skill_files)
-        # Steers for a finished or untagged turn are queued before the model
-        # runs, so they cannot be drained into this question. The inner agent
-        # reads the same store from the run config.
-        configurable = dict((config or {}).get("configurable") or {})
-        thread_id = str(configurable.get("thread_id") or "")
-        paused_id, paused_steps = paused_runs.pop(thread_id, (None, []))
+        thread_id = str((config.get("configurable") or {}).get("thread_id") or "")
+        paused_id, paused_steps, paused_left = paused_runs.pop(thread_id, (None, [], []))
         resumed = run_start_id is not None and paused_id == run_start_id
         turn_id = steer_mod.open_turn_id(raw_messages)
-        if runtime.store is not None and thread_id:
-            # What waits when a woken run starts was sent to an earlier run,
-            # even if that run's question is still the latest one.
-            own_turn = is_question or is_retry or resumed
-            await steer_mod.queue_foreign(
-                runtime.store,
-                thread_id,
-                turn_id if own_turn else None,
-                configurable=configurable,
-                context=ctx,
-                writer=runtime.stream_writer,
+        # Steers that earlier runs left stay in the inbox for the client. A woken
+        # run leaves all that waits when it starts: it was sent to an earlier run,
+        # even if that run's question is still the latest one.
+        if resumed:
+            steers_left = paused_left
+        elif is_retry:
+            steers_left = state.get("steers_left") or []
+        elif runtime.store is not None and thread_id:
+            steers_left = await steer_mod.left_by_earlier_runs(
+                runtime.store, thread_id, turn_id if is_question else None
             )
+        else:
+            steers_left = []
         inner_input: dict[str, Any] = {
             "messages": messages,
             **carried,
@@ -521,6 +519,7 @@ def build_graph(
             "budget_state": seed_budget,
             "run_question_id": answering[0] if answering else turn_id,
             "run_start_id": run_start_id,
+            "steers_left": steers_left,
         }
         last: dict[str, Any] = {"messages": messages}
         with collect_summary_steps() as summary_steps:
@@ -544,7 +543,11 @@ def build_graph(
                 last = {**last, "structured_response": None}
             except GraphBubbleUp:
                 if thread_id:
-                    paused_runs[thread_id] = (run_start_id, list(summary_steps))
+                    paused_runs[thread_id] = (
+                        run_start_id,
+                        list(summary_steps),
+                        steers_left,
+                    )
                 raise
             except NodeCancelledError:
                 raise
@@ -647,6 +650,7 @@ def build_graph(
             "run_model_calls": run_model_calls,
             "budget_state": budget_state,
             "run_start_id": run_start_id,
+            "steers_left": steers_left,
         }
         if not keeps_first:
             update["verification"] = None
@@ -806,7 +810,7 @@ def build_graph(
     async def deliver_leftovers(
         state: AnalystState, runtime: Runtime[AnalystContext], config: RunnableConfig
     ) -> dict:
-        """Queue inbox items that arrived after the last model call."""
+        """Queue this turn's steers that arrived after the last model call."""
         store = runtime.store
         configurable = dict((config or {}).get("configurable") or {})
         thread_id = configurable.get("thread_id")
@@ -817,6 +821,8 @@ def build_graph(
         await steer_mod.queue_remaining(
             store,
             thread_id,
+            steer_mod.open_turn_id(state["messages"]),
+            left=state.get("steers_left") or (),
             configurable=configurable,
             context=await asyncio.to_thread(_context, runtime, state.get("wake_context")),
             writer=runtime.stream_writer,

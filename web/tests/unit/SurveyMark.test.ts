@@ -57,4 +57,16 @@ describe("SurveyMark", () => {
     );
     expect(new Set(labels).size).toBe(3);
   });
+
+  it("no claims (decline or acknowledgement): neutral label, not Not verified and no warning mark", () => {
+    const w = mount(SurveyMark, {
+      // As verify/claims.py sends it: the reason is also the one problem.
+      props: { verification: { ...v("not_verified", "no claims (decline or acknowledgement)"), problems: ["no claims (decline or acknowledgement)"] } },
+    });
+    expect(w.text()).toContain("Nothing to check");
+    expect(w.text()).not.toContain("Not verified");
+    expect(triangle(w).exists()).toBe(false);
+    expect(w.attributes("data-label")).not.toBe("not_verified");
+    noPills(w);
+  });
 });

@@ -21,8 +21,22 @@
 import { computed, nextTick, onScopeDispose, shallowRef, watch, type Ref } from "vue";
 import { useChannelEffect, useStream, useSubmissionQueue } from "@langchain/vue";
 import type { RunTrace } from "../lib/trace";
-import { compactedIn, isInternalHuman, notificationTaskId, textOf, turnsFrom, type Message, type Turn } from "../lib/turns";
+import {
+  ARRIVED_AFTER_NOTE,
+  compactedIn,
+  isInternalHuman,
+  notificationTaskId,
+  openTurnId,
+  startsQuestion,
+  textOf,
+  turnsFrom,
+  type Message,
+  type SteerStatus,
+  type Turn,
+} from "../lib/turns";
 import { emptyLive, foldLive, liveText, type LiveState, type LiveText } from "../lib/live";
+import { NEW_THREAD, useDrafts } from "./useDrafts";
+import { latestRunStatus, readRuns, readThread, useStopReclaim, waitingOn, type OpenInterrupt } from "./useStopReclaim";
 import type { RunContext } from "./useThreads";
 import type { AsyncTask } from "./useBackgroundTasks";
 
@@ -30,6 +44,10 @@ export type SubmitMode = "new" | "steer" | "queue";
 
 /** How long a sent question may wait for its run to start before it stops reading as in progress. */
 export const AWAIT_RUN_MS = 30_000;
+/** Stop waits this long to learn which runs are running before it cancels regardless. */
+const STOP_LIST_MS = 2_000;
+/** Waits before the thread's status is read again while the server still settles a run. */
+const STATUS_RETRY_MS = [100, 200, 400, 800, 1_600];
 export type Strategy = "interrupt" | "enqueue" | undefined;
 
 export function strategyOf(mode: SubmitMode): Strategy {
@@ -40,7 +58,16 @@ export function strategyOf(mode: SubmitMode): Strategy {
  * sent with (and its turn's id, so the card keeps its state when it settles); `seen`
  * holds the ids of the questions the state held when it was sent. A steer while a
  * run is active uses `source: "steer"` and the same id the inbox item was stored under. */
-export type Pending = { id: string; text: string; seen: string[]; source?: "steer" };
+export type Pending = {
+  id: string;
+  text: string;
+  seen: string[];
+  source?: "steer" | "queue";
+  note?: string;
+  steerStatus?: SteerStatus;
+  /** A steer's question: the turn it was sent to, wherever later ones start. */
+  turnId?: string;
+};
 
 const questionsIn = (messages: Message[]) =>
   messages.filter((m) => m.type === "human" && !isInternalHuman(m) && notificationTaskId(m) === null);
@@ -70,18 +97,25 @@ export function settlePending(pending: Pending[], messages: Message[]): Pending[
   );
 }
 
-/** The state's messages with the pending questions after them. */
+/** The state's messages with the pending questions after them. A pending steer goes at
+ * the end of the turn it was sent to, or last when that turn is not in sight. */
 export function withPending(messages: Message[], pending: Pending[]): Message[] {
   if (!pending.length) return messages;
-  return [
-    ...messages,
-    ...pending.map((p) => ({
-      type: "human",
-      content: p.text,
-      id: p.id,
-      ...(p.source ? { additional_kwargs: { source: p.source } } : {}),
-    })),
-  ];
+  const messageOf = (p: Pending): Message => {
+    const kw: Record<string, unknown> = {};
+    if (p.source) kw.source = p.source;
+    if (p.source === "steer") kw.steer_status = p.steerStatus ?? "pending";
+    if (p.note) kw.note = p.note;
+    return { type: "human", content: p.text, id: p.id, ...(Object.keys(kw).length ? { additional_kwargs: kw } : {}) };
+  };
+  const out = [...messages, ...pending.filter((p) => p.source !== "steer").map(messageOf)];
+  for (const p of pending) {
+    if (p.source !== "steer") continue;
+    const start = p.turnId ? out.findIndex((m) => m.id === p.turnId) : -1;
+    const next = start < 0 ? -1 : out.findIndex((_, i) => i > start && startsQuestion(out, i));
+    out.splice(next < 0 ? out.length : next, 0, messageOf(p));
+  }
+  return out;
 }
 
 /** A custom event's chunk. langgraph-api 0.18 sends the writer's chunk itself as
@@ -167,7 +201,25 @@ export function useAgent(opts: UseAgentOptions) {
         return;
       }
       if (e.method === "custom") {
-        customEvents.value = [...customEvents.value, customPayload(e.params?.data)];
+        const payload = customPayload(e.params?.data);
+        customEvents.value = [...customEvents.value, payload];
+        if (payload && typeof payload === "object" && (payload as { type?: unknown }).type === "steer") {
+          const id = (payload as { id?: unknown }).id;
+          const status = (payload as { status?: unknown }).status;
+          if (typeof id === "string") {
+            if (status === "delivered") {
+              const next = new Set(deliveredSteerIds.value);
+              next.add(id);
+              deliveredSteerIds.value = next;
+            } else if (status === "queued") {
+              const next = new Set(queuedSteerIds.value);
+              next.add(id);
+              queuedSteerIds.value = next;
+              setAwaiting(true);
+              pullSoon();
+            }
+          }
+        }
       }
     },
   });
@@ -195,8 +247,86 @@ export function useAgent(opts: UseAgentOptions) {
   const busy = computed(
     () => isLoading.value || isThreadLoading.value || settling.value || (awaitingRun.value && failure.value === null),
   );
-  /** Stop was pressed: the run's turn reads interrupted at once, not when the cancel lands. */
+  /** Stop was pressed: the run's turn reads stopped at once, not when the cancel lands. */
   const stopped = shallowRef(false);
+  /** Turn ids stopped in this session, until the thread changes. */
+  const stoppedTurnIds = shallowRef(new Set<string>());
+  /** Status of the thread's latest run from runs.list (used on reload for "stopped" vs "interrupted"). */
+  const lastRunStatus = shallowRef<string | null>(null);
+  /** Thread status (W3a-R6) and the question it waits on; null until known. */
+  const threadStatus = shallowRef<string | null>(null);
+  const openInterrupt = shallowRef<OpenInterrupt | null>(null);
+  let statusGen = 0;
+  let statusTimer: ReturnType<typeof setTimeout> | undefined;
+  /** What was read of the runs and the thread no longer holds; drops a read in flight. */
+  function forgetStatus() {
+    statusGen += 1;
+    clearTimeout(statusTimer);
+    lastRunStatus.value = null;
+    threadStatus.value = null;
+    openInterrupt.value = null;
+  }
+  /** Read the last run's and the thread's status. Only on opening, when a run ends and
+   * when a Stop has settled; the turns never wait for it. The server writes both a
+   * moment after the stream ends, so a status that is not final is read again. */
+  async function readStatus() {
+    const id = opts.threadId.value;
+    if (!id) return;
+    clearTimeout(statusTimer);
+    const gen = ++statusGen;
+    for (const wait of [...STATUS_RETRY_MS, null]) {
+      const [runs, thread] = await Promise.all([
+        readRuns(stream.client.runs, id).catch(() => null),
+        readThread(stream.client.threads, id).catch(() => null),
+      ]);
+      if (gen !== statusGen) return;
+      lastRunStatus.value = latestRunStatus(runs);
+      threadStatus.value = thread?.status ?? null;
+      openInterrupt.value = waitingOn(thread, runs);
+      const final = threadStatus.value !== "busy" && lastRunStatus.value !== "running";
+      if (final || wait === null || stream.isLoading.value) return;
+      await new Promise<void>((resolve) => (statusTimer = setTimeout(resolve, wait)));
+      if (gen !== statusGen) return;
+    }
+  }
+  /** Steer ids sent or reported by custom events on the current thread. */
+  const sentSteerIds = shallowRef(new Set<string>());
+  const deliveredSteerIds = shallowRef(new Set<string>());
+  const queuedSteerIds = shallowRef(new Set<string>());
+  /** Per-thread composer text, so a restored steer lands in the thread it belongs to. */
+  const drafts = useDrafts();
+  const draft = computed<string>({
+    get: () => drafts.text(opts.threadId.value ?? NEW_THREAD),
+    set: (v) => drafts.setText(opts.threadId.value ?? NEW_THREAD, v),
+  });
+  /** Why steers could not be taken back. Not a failure of the run on screen. */
+  const steerProblem = shallowRef<string | null>(null);
+  /** By thread, the steers sent since Stop was last pressed there. */
+  const sentSinceStop = new Map<string, Set<string>>();
+  const reclaim = useStopReclaim({
+    client: stream.client,
+    drafts,
+    // A question just sent may have no run on the server yet: its steers are not left over.
+    liveTurns: (threadId) =>
+      threadId === opts.threadId.value && (awaitingRun.value || stream.isLoading.value)
+        ? pending.value.filter((p) => p.source !== "steer" && !stoppedTurnIds.value.has(p.id)).map((p) => p.id)
+        : [],
+    sentSinceStop: (threadId, id) => !!sentSinceStop.get(threadId)?.has(id),
+    following: (threadId) => threadId === opts.threadId.value && (awaitingRun.value || stream.isLoading.value),
+    onReclaimed(threadId, ids) {
+      if (threadId === opts.threadId.value) pending.value = pending.value.filter((p) => !ids.includes(p.id));
+    },
+    onProblem(threadId, message) {
+      if (threadId === opts.threadId.value) steerProblem.value = message;
+    },
+  });
+  /** A run ended or a thread was opened: read its status and take back unused steers. */
+  function afterRun() {
+    const id = opts.threadId.value;
+    if (!id) return;
+    void readStatus();
+    void reclaim.whenIdle(id);
+  }
   /** A question was sent and its run has not started streaming yet. Capped, so it
    * never spins forever. */
   const awaitingRun = shallowRef(false);
@@ -208,12 +338,20 @@ export function useAgent(opts: UseAgentOptions) {
   };
   onScopeDispose(() => {
     if (awaitTimer) clearTimeout(awaitTimer);
+    statusGen += 1;
+    clearTimeout(statusTimer);
+    reclaim.dispose();
   });
   watch(isLoading, (now, was) => {
     if (now && !was) {
       stopped.value = false;
+      forgetStatus();
       setAwaiting(false);
     }
+  });
+  // A sent question whose run was never seen to start: the wait is over all the same.
+  watch(awaitingRun, (now, was) => {
+    if (was && !now && !stream.isLoading.value) afterRun();
   });
 
   // Turns come from the thread's state as GET /threads/{id}/state returns it, not
@@ -275,6 +413,7 @@ export function useAgent(opts: UseAgentOptions) {
     void pull().finally(() => {
       settling.value = false;
     });
+    afterRun();
     // A run ended. If a sent question is still waiting for its run, ask the server
     // whether any run is still pending or running on the thread: none means the wait
     // is over (its run came and went without the stream showing a fresh start); one
@@ -285,7 +424,7 @@ export function useAgent(opts: UseAgentOptions) {
     const id = opts.threadId.value;
     if (!id) return setAwaiting(false);
     try {
-      const runs = await stream.client.runs.list(id, { limit: 10 });
+      const runs = await stream.client.runs.list(id, { limit: 10, select: ["run_id", "status"] });
       if (opts.threadId.value !== id || !awaitingRun.value) return;
       if (!runs.some((r: { status?: string }) => r.status === "pending" || r.status === "running")) setAwaiting(false);
     } catch {
@@ -305,6 +444,12 @@ export function useAgent(opts: UseAgentOptions) {
       localError.value = null;
       staleError.value = stream.error.value;
       stopped.value = false;
+      steerProblem.value = null;
+      stoppedTurnIds.value = new Set();
+      forgetStatus();
+      sentSteerIds.value = new Set();
+      deliveredSteerIds.value = new Set();
+      queuedSteerIds.value = new Set();
       setAwaiting(false);
       if (old !== undefined) {
         pending.value = [];
@@ -312,6 +457,7 @@ export function useAgent(opts: UseAgentOptions) {
       }
       serverState.value = null;
       void pull();
+      afterRun();
     },
     { immediate: true },
   );
@@ -330,15 +476,55 @@ export function useAgent(opts: UseAgentOptions) {
 
   const turns = computed<Turn[]>(() => {
     const v = serverState.value ?? {};
-    const messages = withPending(Array.isArray(v.messages) ? v.messages : [], pending.value);
+    const mappedPending = pending.value.map((p): Pending => {
+      if (p.source === "steer" && queuedSteerIds.value.has(p.id)) {
+        return { ...p, source: "queue", note: ARRIVED_AFTER_NOTE };
+      }
+      if (p.source === "steer" && deliveredSteerIds.value.has(p.id)) {
+        return { ...p, steerStatus: "delivered" };
+      }
+      return p;
+    });
+    const messages = withPending(Array.isArray(v.messages) ? v.messages : [], mappedPending);
     const out = turnsFrom(messages, Array.isArray(v.trace) ? v.trace : []);
-    // A steer joins the open turn. Show its text until the thread stores that message id.
-    const notes = pending.value.filter((p) => p.source === "steer").map((p) => p.text);
+    for (const t of out) {
+      if (t.origin === "queued" && !t.note && (sentSteerIds.value.has(t.id) || queuedSteerIds.value.has(t.id))) {
+        t.note = ARRIVED_AFTER_NOTE;
+      }
+      if (t.interrupted && stoppedTurnIds.value.has(t.id)) {
+        t.stopped = true;
+      }
+    }
     const last = out.at(-1);
-    if (last && notes.length) last.question = [last.question, ...notes].filter(Boolean).join("\n");
-    // The last question of a run still streaming is not interrupted: it is in progress.
-    if (last && last.answer === null && busy.value && !stopped.value) last.interrupted = false;
+    if (last && last.answer === null) {
+      if (openInterrupt.value && !busy.value && !last.stopped) {
+        // It waits for the user's answer: neither stopped nor interrupted.
+        last.waiting = true;
+        last.interrupted = false;
+      } else if (busy.value && !stopped.value && !last.stopped) {
+        // The last question of a run still streaming is in progress.
+        last.interrupted = false;
+      }
+    }
+    if (last?.interrupted && !last.stopped) {
+      last.stopped = stopped.value || (lastRunStatus.value === "interrupted" && !runError.value && !failure.value);
+    }
     return out;
+  });
+
+  /** The question the thread waits on (ask_user), as the server lists it; else null. */
+  const waiting = computed<OpenInterrupt | null>(() => (busy.value ? null : openInterrupt.value));
+
+  /** True when the thread is stopped (Agent Server keeps it "interrupted" with no open
+   * ask_user interrupt, so deepagents will not auto-wake it for a background result).
+   * The server's word when known; until then, and while the stopped run still winds
+   * down ("busy"), what was done on this page. */
+  const threadStopped = computed(() => {
+    if (busy.value) return false;
+    if (threadStatus.value !== null && threadStatus.value !== "busy") {
+      return threadStatus.value === "interrupted" && !openInterrupt.value;
+    }
+    return stopped.value || !!turns.value.at(-1)?.stopped;
   });
 
   /** The thread's earlier turns were summarised (compaction): the chat says so. */
@@ -349,15 +535,38 @@ export function useAgent(opts: UseAgentOptions) {
 
   const liveNow = computed<LiveText | null>(() => liveText(live.value));
 
-  const error = computed<string | null>(() => failure.value ?? (runError.value && !isLoading.value ? runError.value : null));
+  const error = computed<string | null>(
+    () => failure.value ?? (runError.value && !isLoading.value ? runError.value : null) ?? steerProblem.value,
+  );
+
+  /** The turn the running run reads steers for, and so the one a Stop ends. */
+  function steeredTurnId(): string | undefined {
+    const messages = Array.isArray(serverState.value?.messages) ? serverState.value.messages : [];
+    const held = new Set(messages.map((m) => m.id));
+    return openTurnId(withPending(messages, pending.value.filter((p) => p.source !== "steer" && !held.has(p.id))));
+  }
+
+  /** Counts the runs that ended or were sent, so a slow Stop can tell that the run it
+   * was pressed on is no longer the one on the stream. */
+  let runChanges = 0;
+  watch(stream.isLoading, (now, was) => void (was && !now && (runChanges += 1)), { flush: "sync" });
 
   async function submit(text: string, mode: SubmitMode) {
     const question = text.trim();
     if (!question) return;
+    // Preserve any already-stopped last turn's id before starting a fresh run.
+    const prevLast = turns.value.at(-1);
+    if (prevLast?.interrupted && prevLast.stopped && !stoppedTurnIds.value.has(prevLast.id)) {
+      const next = new Set(stoppedTurnIds.value);
+      next.add(prevLast.id);
+      stoppedTurnIds.value = next;
+    }
     localError.value = null;
     runError.value = null;
     staleError.value = stream.error.value;
     stopped.value = false;
+    steerProblem.value = null;
+    const isNew = opts.threadId.value === null;
     let threadId: string;
     try {
       threadId = await opts.ensureThread(question);
@@ -365,6 +574,8 @@ export function useAgent(opts: UseAgentOptions) {
       localError.value = `Could not start a thread: ${messageOf(e)}`;
       return;
     }
+    // What was typed while the thread was being created belongs to it.
+    if (isNew) drafts.move(NEW_THREAD, threadId);
     if (opts.threadId.value !== threadId) {
       opts.threadId.value = threadId;
       await nextTick();
@@ -376,25 +587,36 @@ export function useAgent(opts: UseAgentOptions) {
     }
     const runActive = (stream.isLoading.value && failure.value === null) || awaitingRun.value;
     if (mode === "steer" && runActive) {
-      const entry: Pending = { ...pendingOf(question, serverState.value), source: "steer" };
-      const messages = Array.isArray(serverState.value?.messages) ? serverState.value.messages : [];
-      const pendingQuestion = [...pending.value].reverse().find((p) => p.source !== "steer");
-      const alreadyInState = questionsIn(messages).some((m) => m.id === pendingQuestion?.id);
-      const lastQuestion = [...questionsIn(messages)].reverse().find((m) => m.id);
-      const turnId = (pendingQuestion && !alreadyInState ? pendingQuestion.id : lastQuestion?.id) ?? pendingQuestion?.id;
-      try {
+      const turnId = steeredTurnId();
+      const entry: Pending = { ...pendingOf(question, serverState.value), source: "steer", ...(turnId ? { turnId } : {}) };
+      const since = sentSinceStop.get(threadId) ?? new Set();
+      sentSinceStop.set(threadId, since.add(entry.id));
+      const write = async () => {
         await stream.client.store.putItem(["inbox", threadId], entry.id, {
           id: entry.id,
           text: question,
           created_at: new Date().toISOString(),
           ...(turnId ? { turn_id: turnId } : {}),
         });
+        if (opts.threadId.value !== threadId) return;
+        sentSteerIds.value = new Set(sentSteerIds.value).add(entry.id);
+        pending.value = [...pending.value, entry];
+      };
+      try {
+        await reclaim.track(threadId, write());
       } catch (e) {
         localError.value = messageOf(e);
         return;
       }
-      pending.value = [...pending.value, entry];
+      // The run ended while the steer was on its way: nothing will read it any more.
+      if (!stream.isLoading.value && !awaitingRun.value) void reclaim.whenIdle(threadId);
       return;
+    }
+    if (mode !== "queue") {
+      // What the last run streamed is not this question's.
+      if (!stream.isLoading.value) resetRun();
+      forgetStatus();
+      runChanges += 1;
     }
     const multitaskStrategy = strategyOf(mode);
     const entry = pendingOf(question, serverState.value);
@@ -412,10 +634,16 @@ export function useAgent(opts: UseAgentOptions) {
     const dropQueued = () => {
       if (queuedHere.value.includes(entry)) queuedHere.value = queuedHere.value.filter((p) => p !== entry);
     };
+    const msg = {
+      type: "human",
+      content: question,
+      id: entry.id,
+      ...(mode === "queue" ? { additional_kwargs: { source: "queue" } } : {}),
+    };
     // Otherwise the SDK's queue lists it until its run starts.
     try {
       await stream.submit(
-        { messages: [{ type: "human", content: question, id: entry.id }] },
+        { messages: [msg] },
         {
           threadId,
           config: { configurable: { dataset: ctx.dataset, cutoff: ctx.cutoff, model: ctx.model } },
@@ -433,20 +661,47 @@ export function useAgent(opts: UseAgentOptions) {
     }
   }
 
-  /** Cancel the running run. After a reload the controller may not know its id, so
-   * any run still active on the thread is cancelled through the runs API as well. */
+  /** The ids of the runs running now, or null when the server does not say in time. */
+  async function runningRuns(threadId: string): Promise<string[] | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const runs = await Promise.race([
+        stream.client.runs.list(threadId, { status: "running", limit: 10, select: ["run_id", "status"] }),
+        new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), STOP_LIST_MS))),
+      ]);
+      return runs?.map((r) => r.run_id) ?? null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Cancel the runs that are running now, and only those: a question queued behind
+   * them goes on. They are listed before the first cancel, which lets the next run
+   * start; after a reload the SDK may not know the running run's id either. */
   async function stop() {
     const threadId = opts.threadId.value;
+    const last = turns.value.at(-1);
+    if (last && last.answer === null) stoppedTurnIds.value = new Set(stoppedTurnIds.value).add(last.id);
+    const turnId = steeredTurnId();
+    if (threadId) sentSinceStop.delete(threadId);
+    const pressedAt = runChanges;
     stopped.value = true;
+    forgetStatus();
     setAwaiting(false);
-    await stream.stop().catch(() => undefined);
-    if (!threadId) return;
-    try {
-      const runs = await stream.client.runs.list(threadId, { status: "running", limit: 10 });
-      await Promise.all(runs.map((r) => stream.client.runs.cancel(threadId, r.run_id).catch(() => undefined)));
-    } catch {
-      /* the stream's own cancel already ran; nothing more to do */
+    const running = threadId ? await runningRuns(threadId) : null;
+    // The user may be on another thread by now, or the stream on a later run.
+    if (opts.threadId.value === threadId) {
+      if (runChanges === pressedAt) await stream.stop().catch(() => undefined);
+      else if (stream.isLoading.value) stopped.value = false;
     }
+    if (!threadId) return;
+    await Promise.all((running ?? []).map((id) => stream.client.runs.cancel(threadId, id).catch(() => undefined)));
+    await reclaim.afterStop(threadId, running, turnId ? [turnId] : []);
+    if (opts.threadId.value !== threadId) return;
+    await pull();
+    if (!stream.isLoading.value && !awaitingRun.value) await readStatus();
   }
 
   return {
@@ -474,6 +729,10 @@ export function useAgent(opts: UseAgentOptions) {
       return queuedHere.value.filter((p) => !inSdk.has(p.id)).map((p) => p.text);
     }),
     compacted,
+    draft,
+    /** The open ask_user question the thread waits on (Task 3 parses its value). */
+    waiting,
+    threadStopped,
     submit,
     stop,
   };

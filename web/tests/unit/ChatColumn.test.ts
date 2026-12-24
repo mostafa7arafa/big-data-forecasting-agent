@@ -22,7 +22,7 @@ const answer = (narrative: string): Answer => ({
   narrative, claims: [], charts: [], sql: [], verification: null, background_tasks: [],
 });
 const turn = (id: string, over: Partial<Turn> = {}): Turn => ({
-  id, question: `question ${id}`, answer: answer(`answer ${id}`), trace: null, interrupted: false, runId: `run-${id}`, ...over,
+  id, question: `question ${id}`, origin: "asked", steers: [], answer: answer(`answer ${id}`), trace: null, interrupted: false, runId: `run-${id}`, ...over,
 });
 
 function mountColumn(props: Partial<InstanceType<typeof ChatColumn>["$props"]> = {}) {
@@ -61,6 +61,18 @@ describe("ChatColumn", () => {
     expect(w.find(".answer__partial").text()).toBe("Partial b");
   });
 
+  it("a new question never takes over the text the previous run streamed", async () => {
+    const live = { kind: "narrative" as const, text: "Answer a" };
+    const running = turn("b", { answer: null, runId: null });
+    const w = mountColumn({ turns: [turn("a", { answer: null })], busy: true });
+    await w.setProps({ live });
+    await w.setProps({ busy: false, turns: [turn("a")] });
+    await w.setProps({ busy: true, turns: [turn("a"), running] });
+    await w.setProps({ busy: false, turns: [turn("a"), { ...running, interrupted: true, stopped: true }] });
+    expect(w.find(".answer__partial").exists()).toBe(false);
+    expect(w.find(".answer__quiet").text()).toBe("The run stopped before it answered.");
+  });
+
   it("a compacted thread shows a quiet marker before its turns, never a question or INTERRUPTED", () => {
     const w = mountColumn({ turns: [turn("b")], compacted: true });
     const marker = w.find(".chat__summary");
@@ -90,5 +102,52 @@ describe("ChatColumn", () => {
   it("says nothing for answers that were already there", () => {
     const w = mountColumn({ turns: [turn("a")] });
     expect(w.find('[role="status"]').text()).toBe("");
+  });
+
+  it("renders steers between the question and its answer card in order sent, tagged pending or steered", () => {
+    const t = turn("a", {
+      question: "Monthly totals?",
+      steers: [
+        { id: "s1", text: "only region A", status: "delivered" },
+        { id: "s2", text: "and Q1 only", status: "pending" },
+      ],
+    });
+    const w = mountColumn({ turns: [t] });
+    const children = [...w.find(".chat").element.children].filter((el) => el.matches(".question, .answer"));
+    expect(children.map((el) => el.className)).toEqual(["question", "question", "question", "answer"]);
+    const bubbles = w.findAll(".question");
+    expect(bubbles.map((b) => b.find(".question__text").text())).toEqual([
+      "Monthly totals?",
+      "only region A",
+      "and Q1 only",
+    ]);
+    expect(bubbles[0]!.find(".question__note").exists()).toBe(false);
+    expect(bubbles[1]!.find(".question__note").text()).toBe("steered");
+    expect(bubbles[2]!.find(".question__note").text()).toBe("steer pending");
+  });
+
+  it("tags queued, late-arrived steer, continue, and waiting queued questions", () => {
+    const w = mountColumn({
+      turns: [
+        turn("q1", { origin: "asked" }),
+        turn("q2", { origin: "queued" }),
+        turn("q3", { origin: "queued", note: "arrived after the answer" }),
+        turn("q4", { origin: "continue" }),
+      ],
+      queued: ["waiting next"],
+    });
+    const notes = w.findAll(".question").map((b) => (b.find(".question__note").exists() ? b.find(".question__note").text() : null));
+    expect(notes).toEqual([null, "queued", "queued · arrived after the answer", "continue", "queued"]);
+  });
+
+  it("distinguishes stopped from interrupted on the turn's answer card", () => {
+    const w = mountColumn({
+      turns: [
+        turn("s", { answer: null, interrupted: true, stopped: true, runId: null }),
+        turn("e", { answer: null, interrupted: true, stopped: false, runId: null }),
+      ],
+    });
+    const labels = w.findAll(".answer__label").map((l) => l.text());
+    expect(labels).toEqual(["stopped", "interrupted"]);
   });
 });

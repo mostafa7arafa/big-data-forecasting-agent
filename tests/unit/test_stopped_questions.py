@@ -13,7 +13,6 @@ from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command
 from pydantic import Field
 
-from analyst import steer
 from analyst.config import get_settings
 from analyst.graph import build_graph
 from analyst.middleware.budget import HARD_MODEL_LIMIT
@@ -317,11 +316,10 @@ class SteerThenStop(AgentMiddleware):
             await self.store.aput(inbox_namespace("t-stopped"), "s1", item)
 
 
-def test_steer_returned_by_a_stopped_run_keeps_its_question(monkeypatch):
-    """The payload steer.py queues, run as the server would."""
+def test_steer_of_a_stopped_question_is_not_run_by_the_next_one(monkeypatch):
     calls = _patch_client(monkeypatch)
     store = InMemoryStore()
-    model = ScriptedModel(script=[provider_down, answer_turn("Queens.", [])])
+    model = ScriptedModel(script=[provider_down, answer_turn("Hello.", [])])
     graph = build_graph(
         model=model,
         extra_middleware=[SteerThenStop(store)],
@@ -329,17 +327,12 @@ def test_steer_returned_by_a_stopped_run_keeps_its_question(monkeypatch):
         store=store,
     )
     stop(graph, STOPPED, "q1")
-    # what the server's next run of the thread does first
-    asyncio.run(
-        steer.queue_remaining(
-            store, "t-stopped", configurable=CFG["configurable"], context=CTX
-        )
-    )
-    (sent,) = calls
-    out = asyncio.run(graph.ainvoke(sent["input"], CFG, context=CTX))
-    assert content_of(model.seen[-1], "q1") == f"{STOPPED}\n\n{REFINED_NOTE}"
-    assert content_of(model.seen[-1], "s1") == "only for Queens"
+    out = ask(graph, "hello", "q2")
+    assert content_of(model.seen[-1], "q1") == f"{STOPPED}\n\n{STOPPED_NOTE}"
     assert content_of(out["messages"], "q1") == STOPPED
+    assert "s1" not in [m.id for view in (model.seen[-1], out["messages"]) for m in view]
+    assert calls == []
+    assert [i.key for i in store.search(inbox_namespace("t-stopped"))] == ["s1"]
 
 
 def test_woken_run_sees_the_stopped_question_marked(server):  # noqa: F811

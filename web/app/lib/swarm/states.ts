@@ -5,7 +5,7 @@
 // it ended. Precedence, loudest first: a declined claim or an unverified answer
 // (unsure), then the shape of the answer's first chart (comparing, heatmap), then
 // the settled creature (done).
-import type { Turn } from "../turns";
+import { isNothingToCheck, type Turn } from "../turns";
 
 export type SwarmState =
   | "idle"
@@ -64,7 +64,9 @@ function asChunk(raw: unknown): StreamChunk | null {
 function endedState(turn: Turn, chartKind: string | null): SwarmState {
   const v = turn.answer?.verification ?? null;
   // `problems` carries a declined causal claim as well as an untraceable figure.
-  if (v && (v.label === "not_verified" || (Array.isArray(v.problems) && v.problems.length > 0))) return "unsure";
+  // An answer with nothing to check settles calmly, as its mark does.
+  const hasProblems = Array.isArray(v?.problems) && v.problems.length > 0;
+  if (v && !isNothingToCheck(v) && (v.label === "not_verified" || hasProblems)) return "unsure";
   if (chartKind === "bar") return "comparing";
   if (chartKind === "heatmap") return "heatmap";
   return "done";

@@ -17,7 +17,7 @@ import Composer from "../components/chat/Composer.vue";
 import { useMeta } from "../composables/useMeta";
 import { useThreads } from "../composables/useThreads";
 import { useAgent, type SubmitMode } from "../composables/useAgent";
-import { useBackgroundTasks } from "../composables/useBackgroundTasks";
+import { SHOW_BACKGROUND_RESULT, useBackgroundTasks } from "../composables/useBackgroundTasks";
 import { segmentOf } from "../lib/api";
 import { textOf } from "../lib/turns";
 
@@ -151,6 +151,7 @@ function selectTurn(i: number) {
 const bg = useBackgroundTasks(() => agent.values.value, {
   client,
   turns: () => agent.turns.value,
+  threadStopped: () => agent.threadStopped.value,
   refresh: () => {
     if (!agent.busy.value) agent.refresh();
   },
@@ -160,6 +161,12 @@ async function openTaskTurn(i: number) {
   await nextTick();
   document.getElementById(`turn-${i}`)?.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
 }
+function showBackgroundResult() {
+  if (composerBlocked.value) return;
+  onSubmit(SHOW_BACKGROUND_RESULT, "new");
+}
+
+const composerDraft = agent.draft;
 
 function onSubmit(text: string, mode: SubmitMode) {
   selectedId.value = null;
@@ -194,7 +201,13 @@ function onNew() {
     </template>
 
     <template #rail-foot>
-      <BackgroundTray :running="bg.running.value" :recent="bg.recent.value" @select="openTaskTurn" />
+      <BackgroundTray
+        :running="bg.running.value"
+        :recent="bg.recent.value"
+        :busy="agent.busy.value || !!composerBlocked"
+        @select="openTaskTurn"
+        @show="showBackgroundResult"
+      />
     </template>
 
     <template #main>
@@ -222,6 +235,7 @@ function onNew() {
       <!-- The mode follows busy (a run pending, streaming or settling), so Enter queues
            in the gap after a submit or steer; Stop needs a run the stream is on. -->
       <Composer
+        v-model="composerDraft"
         :busy="agent.busy.value"
         :can-stop="agent.isLoading.value"
         :disabled-reason="composerBlocked"

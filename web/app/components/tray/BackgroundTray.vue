@@ -10,8 +10,8 @@ import PanelHeading from "../survey/PanelHeading.vue";
 import { formatDuration } from "../../lib/format";
 import type { TaskView } from "../../composables/useBackgroundTasks";
 
-defineProps<{ running: TaskView[]; recent: TaskView[]; error?: string | null }>();
-const emit = defineEmits<{ select: [turn: number] }>();
+defineProps<{ running: TaskView[]; recent: TaskView[]; error?: string | null; busy?: boolean }>();
+const emit = defineEmits<{ select: [turn: number]; show: [taskId: string] }>();
 
 const name = (t: TaskView) => t.title ?? `${t.agent} task`;
 </script>
@@ -41,7 +41,26 @@ const name = (t: TaskView) => t.title ?? `${t.agent} task`;
       <p class="tray__sub">Recent</p>
       <ul class="tray__recent" aria-label="Recent tasks">
         <li v-for="t in recent" :key="t.id" :data-task="t.id" :data-status="t.status">
+          <div v-if="t.resultReady" class="recent recent--ready">
+            <span class="recent__title">{{ name(t) }}</span>
+            <span class="recent__foot">
+              <span class="recent__meta">
+                <span class="recent__status">Result ready</span>
+                <span v-if="t.durationS !== null">{{ formatDuration(t.durationS) }}</span>
+              </span>
+              <button
+                type="button"
+                class="recent__show"
+                :disabled="busy"
+                :title="`Show result for ${name(t)}`"
+                @click="emit('show', t.id)"
+              >
+                Show it
+              </button>
+            </span>
+          </div>
           <button
+            v-else
             type="button"
             class="recent"
             :disabled="t.resultTurn === null"
@@ -115,7 +134,21 @@ const name = (t: TaskView) => t.title ?? `${t.agent} task`;
 .recent:not(:disabled):hover { background: var(--water-tint); }
 .recent:disabled { cursor: default; }
 .recent__title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .recent__meta { display: flex; gap: 8px; color: var(--ink-2); font-size: 11.5px; }
+.recent--ready .recent__status { color: var(--ink); font-weight: 600; }
+.recent__show {
+  flex: none;
+  padding: 2px 8px;
+  border: var(--hair) solid var(--ink);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 11.5px;
+  line-height: 16px;
+}
+.recent__show:hover:not(:disabled) { background: var(--water-tint); }
+.recent__show:disabled { border-color: var(--rule); color: var(--ink-2); cursor: default; }
 [data-status="error"] .recent__status,
 [data-status="timeout"] .recent__status,
 [data-status="unknown"] .recent__status { color: var(--ink); font-weight: 600; }

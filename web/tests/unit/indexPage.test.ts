@@ -32,6 +32,7 @@ vi.mock("@langchain/langgraph-sdk", () => ({
 
 import Index from "../../app/pages/index.vue";
 import Composer from "../../app/components/chat/Composer.vue";
+import BackgroundTray from "../../app/components/tray/BackgroundTray.vue";
 import { resetMeta } from "../../app/composables/useMeta";
 
 function makeStream() {
@@ -43,7 +44,11 @@ function makeStream() {
     submit: vi.fn(async () => {}),
     stop: vi.fn(async () => {}),
     client: {
-      threads: { getState: vi.fn(async () => ({ values: { messages: [], trace: [] } })) },
+      threads: {
+        getState: vi.fn(async () => ({ values: { messages: [], trace: [] } })),
+        search: vi.fn(async () => [{ status: "idle", interrupts: {} }]),
+      },
+      store: { searchItems: vi.fn(async () => ({ items: [] })) },
       runs: { list: vi.fn(async () => [{ run_id: "r-x", status: "pending" }]), cancel: vi.fn(async () => {}) },
     },
   };
@@ -109,5 +114,18 @@ describe("index page", () => {
     h.stream.isLoading.value = true;
     await flushPromises();
     expect(composer().props("canStop")).toBe(true);
+  });
+
+  it("W3a-R6: clicking Show it in the background tray sends 'Show me the background result.' as a normal question", async () => {
+    const w = mountPage();
+    await flushPromises();
+    const tray = w.findComponent(BackgroundTray);
+    tray.vm.$emit("show", "task-1");
+    await flushPromises();
+    expect(h.stream.submit).toHaveBeenCalledTimes(1);
+    const [input, options] = h.stream.submit.mock.calls[0];
+    expect(input.messages[0]).toMatchObject({ type: "human", content: "Show me the background result." });
+    expect(input.messages[0].additional_kwargs).toBeUndefined();
+    expect("multitaskStrategy" in options).toBe(false);
   });
 });

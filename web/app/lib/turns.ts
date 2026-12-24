@@ -32,14 +32,49 @@ export type Message = {
   tool_calls?: unknown[];
 };
 
+export type TurnOrigin = "asked" | "queued" | "continue";
+export type SteerStatus = "pending" | "delivered";
+export type Steer = { id: string; text: string; status: SteerStatus };
+export type QuestionTag = "steer pending" | "steered" | "queued" | "queued · arrived after the answer" | "continue";
+
+export const ARRIVED_AFTER_NOTE = "arrived after the answer";
+/** NO_CLAIMS in src/analyst/verify/claims.py: sent as the reason and as the one problem. */
+export const NO_CLAIMS_REASON = "no claims (decline or acknowledgement)";
+
+export function isNothingToCheck(v: Verification | null | undefined): boolean {
+  return (
+    !!v &&
+    v.label === "not_verified" &&
+    v.reason === NO_CLAIMS_REASON &&
+    (v.problems ?? []).every((p) => p === NO_CLAIMS_REASON)
+  );
+}
+
+export function questionTagOf(turn: Pick<Turn, "origin" | "note">): QuestionTag | undefined {
+  if (turn.origin === "queued") {
+    return turn.note === ARRIVED_AFTER_NOTE ? "queued · arrived after the answer" : "queued";
+  }
+  if (turn.origin === "continue") return "continue";
+  return undefined;
+}
+
 export type Turn = {
   /** Stable within the thread: the question's (or notification's) message id, so
    * per-turn UI state survives a compaction or a pending question settling. */
   id: string;
   question: string;
+  origin: TurnOrigin;
+  /** Optional server note on the originating question (e.g. "arrived after the answer"). */
+  note?: string;
+  /** Steers attached to this turn, in the order sent. */
+  steers: Steer[];
   answer: Answer | null;
   trace: RunTrace | null;
   interrupted: boolean;
+  /** True when the turn was stopped by the user rather than interrupted by error or loss. */
+  stopped?: boolean;
+  /** The run paused on a question to the user: neither stopped nor interrupted. */
+  waiting?: boolean;
   runId: string | null;
   /** Set when the turn answers a background task's notification, not a question. */
   taskId?: string;
@@ -82,6 +117,31 @@ export function isInternalHuman(m: Message): boolean {
   const kw = m.additional_kwargs ?? {};
   if (typeof kw.source === "string" && !QUESTION_SOURCES.has(kw.source)) return true;
   return typeof kw.lc_source === "string" && kw.lc_source !== "async_subagent";
+}
+
+/** Whether the last answer before `index`, within its turn, was partial. */
+function followsPartialAnswer(messages: Message[], index: number): boolean {
+  for (let i = index - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    const record = m.additional_kwargs?.analyst_answer as { partial?: unknown } | undefined;
+    if (record && typeof record === "object") return record.partial === true;
+    if (startsQuestion(messages, i) && m.additional_kwargs?.source !== "continue") return false;
+  }
+  return false;
+}
+
+/** Whether this message starts a question, as the server sees it (analyst.turns
+ * `is_turn_start`): not a task's notification, nor a Continue of a partial answer. */
+export function startsQuestion(messages: Message[], index: number): boolean {
+  const m = messages[index]!;
+  if (m.type !== "human" || isInternalHuman(m) || notificationTaskId(m) !== null) return false;
+  return m.additional_kwargs?.source !== "continue" || !followsPartialAnswer(messages, index);
+}
+
+/** The id of the turn a steer sent now belongs to: the latest question's message id. */
+export function openTurnId(messages: Message[]): string | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) if (startsQuestion(messages, i)) return messages[i]!.id;
+  return undefined;
 }
 
 /** Interrupted records (interrupted, no run id) that belong to the turns in `messages`.
@@ -152,14 +212,41 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
             continue;
           }
         }
-        cur = { id: idFor(m), question: "", answer: null, trace: null, interrupted: false, runId: null, taskId };
+        cur = { id: idFor(m), question: "", origin: "asked", steers: [], answer: null, trace: null, interrupted: false, runId: null, taskId };
         turns.push(cur);
+        continue;
+      }
+      // A steer joins the open turn without changing its question or interrupting it.
+      const source = typeof m.additional_kwargs?.source === "string" ? m.additional_kwargs.source : null;
+      if (source === "steer") {
+        if (cur) {
+          const sid = m.id ?? `steer-${cur.steers.length}`;
+          const status: SteerStatus = m.additional_kwargs?.steer_status === "pending" ? "pending" : "delivered";
+          const existing = cur.steers.find((s) => s.id === sid);
+          if (!existing) {
+            cur.steers.push({ id: sid, text: textOf(m.content), status });
+          } else if (existing.status === "pending" && status === "delivered") {
+            existing.status = "delivered";
+          }
+        }
         continue;
       }
       // Internal prompts the graph injects (plan, verification retry) are not questions.
       if (isInternalHuman(m)) continue;
       if (cur && cur.answer === null) boundaries += 1;
-      cur = { id: idFor(m), question: textOf(m.content), answer: null, trace: null, interrupted: false, runId: null };
+      const origin: TurnOrigin = source === "queue" ? "queued" : source === "continue" ? "continue" : "asked";
+      const note = typeof m.additional_kwargs?.note === "string" ? m.additional_kwargs.note : undefined;
+      cur = {
+        id: idFor(m),
+        question: textOf(m.content),
+        origin,
+        ...(note ? { note } : {}),
+        steers: [],
+        answer: null,
+        trace: null,
+        interrupted: false,
+        runId: null,
+      };
       turns.push(cur);
       continue;
     }

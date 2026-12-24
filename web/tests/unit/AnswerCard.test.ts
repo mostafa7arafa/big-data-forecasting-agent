@@ -62,6 +62,8 @@ const answer = (over: Partial<Answer> = {}): Answer => ({
 const turn = (over: Partial<Turn> = {}): Turn => ({
   id: "turn-1",
   question: "How many trips should we expect next month?",
+  origin: "asked",
+  steers: [],
   answer: answer(),
   trace: null,
   interrupted: false,
@@ -270,5 +272,42 @@ describe("AnswerCard", () => {
     await flushPromises();
     expect(cut.get(".answer__partial strong").text()).toBe("more");
     expect(cut.get(".answer__partial li").text()).toBe("a slow **sta");
+  });
+
+  it("a stopped turn reads stopped rather than interrupted", async () => {
+    const w = mountCard(turn({ answer: null, interrupted: true, stopped: true, runId: null }));
+    await flushPromises();
+    expect(w.find(".answer__label").text()).toBe("stopped");
+    expect(w.find(".answer__label").text()).not.toBe("interrupted");
+  });
+
+  it("an answer with nothing to check shows the neutral label, not Not verified", async () => {
+    const w = mountCard(
+      turn({
+        answer: answer({
+          narrative: "You're welcome.",
+          claims: [],
+          charts: [],
+          verification: {
+            label: "not_verified",
+            reason: "no claims (decline or acknowledgement)",
+            off_model_tools: [],
+            problems: ["no claims (decline or acknowledgement)"],
+          },
+        }),
+      }),
+    );
+    await flushPromises();
+    expect(w.find(".survey-mark").text()).toContain("Nothing to check");
+    expect(w.find(".answer__reason").exists()).toBe(false);
+    expect(w.text()).not.toContain("Not verified");
+    expect(w.find("[data-part=triangle]").exists()).toBe(false);
+  });
+
+  it("a turn waiting for the user's answer says so, not interrupted", async () => {
+    const w = mountCard(turn({ answer: null, waiting: true, runId: null }));
+    await flushPromises();
+    expect(w.find(".answer__label").text()).toBe("waiting for you");
+    expect(w.text()).not.toContain("interrupted");
   });
 });

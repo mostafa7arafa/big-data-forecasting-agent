@@ -852,6 +852,8 @@ Task 8. A steer is claimed by delete-if-present: a module-level `asyncio.Lock` p
 
 ## Ruling H1-R5: each inbox item targets a turn
 
+> Changed by W3a-R7: items of other turns are no longer swept into runs of their own at the start of a run. They stay in the inbox for the client.
+
 Task 8 fix round 1. An inbox item is `{id, text, created_at, turn_id}`. `turn_id` is the message id of the question that starts the turn being steered. `SteerInbox` drains only items whose `turn_id` equals that id (`analyst.turns.turn_start_index`). A missing or different `turn_id` is never drained. The analyst node sweeps those items at the start of the run, before the inner agent, and `deliver_leftovers` queues anything still in the inbox. Both paths claim the item and start one `source: "queue"` run. A converted item is never applied as a steer message. An item for a finished turn waits until the thread's next run, then is queued: never dropped, never applied to the wrong turn.
 
 A `runs.create` that succeeded but whose client call timed out, followed by the put-back, can enqueue the same text twice (at-least-once). The claim still lets only one owner delete the item; the duplicate is the timeout, not a second claim.
@@ -863,7 +865,7 @@ A settled steer's text is not shown on the turn yet. While the steer is pending,
 Final fixes, wave A.
 
 - **Late steers** are queued with `context` only (dataset, cutoff, model, background). The Agent Server rejects a run that sets both `context` and `configurable`.
-- **A drained steer** goes back to the inbox when its run fails or is stopped. It then runs as its own question, under the context it was sent under, and never joins another run. A run paused by `ask_user` keeps its steers.
+- **A drained steer** goes back to the inbox when its run fails or is stopped. It never joins another run. It used to run later as its own question; since W3a-R7 (W3a plan) it waits in the inbox until the dashboard puts it back in the composer. A run paused by `ask_user` keeps its steers.
 - **A failed verify retry** keeps the first answer with its own verification.
 - **A woken run** is scoped to the question that started the task: its charts, evidence and exempt numbers. A result whose own wake-up run failed is answered by the next run. An answer that explicitly cites another question's handle may still verify, and an `update_async_task` follow-up stays with the starting question.
 - **A question stopped before its answer** carries a note in what the model is sent: it is only context unless the user asks for it again. The note comes when the next question, or a background result for another question, starts a run. When the next message is a returned steer, the note says instead that the steer refines the question. The saved `messages` never hold a note.

@@ -39,7 +39,7 @@ function streamOf(chunks: unknown[]) {
   return { fn, signals };
 }
 
-const turn = (over: Partial<Turn>): Turn => ({ id: "turn", question: "q", answer: null, trace: null, interrupted: false, runId: null, ...over });
+const turn = (over: Partial<Turn>): Turn => ({ id: "turn", question: "q", origin: "asked", steers: [], answer: null, trace: null, interrupted: false, runId: null, ...over });
 
 let scope: ReturnType<typeof effectScope>;
 beforeEach(() => {
@@ -204,6 +204,33 @@ describe("useBackgroundTasks", () => {
     await vi.advanceTimersByTimeAsync(10_000);
     expect(get).toHaveBeenCalledTimes(1);
   });
+
+  it("W3a-R6: a done task on a stopped thread marks resultReady until its result turn lands", async () => {
+    const client = { runs: { get: vi.fn(async () => run("success", 30)), joinStream: streamOf([]).fn } } as unknown as TasksClient;
+    const state = shallowRef<{ async_tasks?: Record<string, AsyncTask> } | null>({
+      // The analyst has not checked the task: its record still says running.
+      async_tasks: { "task-1": task({ status: "running" }) },
+    });
+    const turnsRef = shallowRef<Turn[]>([turn({ question: "start it" })]);
+    const stoppedRef = shallowRef(true);
+    const bg = scope.run(() =>
+      useBackgroundTasks(() => state.value, {
+        client,
+        turns: () => turnsRef.value,
+        threadStopped: () => stoppedRef.value,
+      }),
+    )!;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bg.recent.value[0]!.resultReady).toBe(true);
+    expect(bg.recent.value[0]!.label).toBe("Result ready");
+
+    // Once the result turn arrives, the row returns to normal.
+    turnsRef.value = [turn({ question: "start it" }), turn({ question: "", taskId: "task-1" })];
+    await nextTick();
+    expect(bg.recent.value[0]!.resultReady).toBe(false);
+    expect(bg.recent.value[0]!.label).toBe("done");
+    expect(bg.recent.value[0]!.resultTurn).toBe(1);
+  });
 });
 
 describe("BackgroundTray", () => {
@@ -244,8 +271,74 @@ describe("BackgroundTray", () => {
     expect(w.find('[data-task="b"]').text()).not.toContain("running");
   });
 
+  it.each([
+    ["success", "success", "done"],
+    ["error", "running", "failed"],
+    ["timeout", "running", "timed out"],
+    ["interrupted", "running", "cancelled"],
+  ])("a run that ended %s with its record %s reads its own outcome on a stopped thread", async (live, record, label) => {
+    const client = { runs: { get: vi.fn(async () => run(live, 30)), joinStream: streamOf([]).fn } } as unknown as TasksClient;
+    const records = { "task-1": task({ status: record, last_checked_at: iso(31), last_updated_at: iso(31) }) };
+    const bg = scope.run(() =>
+      useBackgroundTasks(() => ({ async_tasks: records }), { client, turns: () => [turn({})], threadStopped: () => true }),
+    )!;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bg.recent.value[0]).toMatchObject({ label, resultReady: false });
+  });
+
   it("with no tasks it says so", () => {
     const w = mount(BackgroundTray, { props: { running: [], recent: [] } });
     expect(w.text()).toContain("No tasks running.");
+  });
+
+  it("W3a-R6: shows Result ready and a Show it button when resultReady is true, then returns to normal", async () => {
+    const w = mount(BackgroundTray, {
+      props: {
+        running: [],
+        recent: [
+          {
+            id: "b",
+            agent: "worker",
+            title: "Daily backtest",
+            status: "success",
+            label: "Result ready",
+            running: false,
+            elapsedS: null,
+            durationS: 64,
+            progress: null,
+            resultTurn: null,
+            resultReady: true,
+          },
+        ],
+      },
+    });
+    const row = w.find('[data-task="b"]');
+    expect(row.text()).toContain("Result ready");
+    const showBtn = row.findAll("button").find((b) => b.text() === "Show it");
+    expect(showBtn).toBeDefined();
+    await showBtn!.trigger("click");
+    expect(w.emitted("show")).toEqual([["b"]]);
+
+    await w.setProps({
+      recent: [
+        {
+          id: "b",
+          agent: "worker",
+          title: "Daily backtest",
+          status: "success",
+          label: "done",
+          running: false,
+          elapsedS: null,
+          durationS: 64,
+          progress: null,
+          resultTurn: 2,
+          resultReady: false,
+        },
+      ],
+    });
+    expect(w.find('[data-task="b"]').text()).not.toContain("Show it");
+    expect(w.find('[data-task="b"]').text()).toContain("done");
+    await w.find('[data-task="b"] button').trigger("click");
+    expect(w.emitted("select")).toEqual([[2]]);
   });
 });

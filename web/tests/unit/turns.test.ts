@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { RunTrace } from "../../app/lib/trace";
-import { compactedIn, type Message, turnsFrom } from "../../app/lib/turns";
+import { compactedIn, isNothingToCheck, questionTagOf, type Message, turnsFrom } from "../../app/lib/turns";
 
 const human = (content: string, id = "h"): Message => ({ type: "human", content, id });
 const tool = (id = "t"): Message => ({ type: "tool", content: "{}", id });
@@ -220,5 +220,115 @@ describe("turnsFrom after compaction", () => {
     expect(turns.map((t) => t.id)).toEqual(["h8", "h9"]);
     const dup = turnsFrom([human("a", "x"), human("b", "x")], []);
     expect(new Set(dup.map((t) => t.id)).size).toBe(2);
+  });
+});
+
+describe("turnsFrom steers, origins and tags (W3a Task 2)", () => {
+  it("a source: steer message joins the open turn's steers as delivered without changing question or interrupting", () => {
+    const turns = turnsFrom(
+      [
+        human("How many trips?", "h1"),
+        ai("", { tool_calls: [{ name: "query_metrics", args: {}, id: "c1" }] }),
+        tool("t1"),
+        { type: "human", content: "only one region", id: "s1", additional_kwargs: { source: "steer" } },
+        { type: "human", content: "for March", id: "s2", additional_kwargs: { source: "steer" } },
+        ai("Done.", { additional_kwargs: { analyst_answer: answer, analyst_run_id: "r1" } }),
+      ],
+      [],
+    );
+    expect(turns).toHaveLength(1);
+    expect(turns[0]!.question).toBe("How many trips?");
+    expect(turns[0]!.origin).toBe("asked");
+    expect(turns[0]!.interrupted).toBe(false);
+    expect(turns[0]!.steers).toEqual([
+      { id: "s1", text: "only one region", status: "delivered" },
+      { id: "s2", text: "for March", status: "delivered" },
+    ]);
+  });
+
+  it("pending steer attaches as pending and deduplicates once delivered with the same id", () => {
+    const pendingSteer: Message = {
+      type: "human",
+      content: "only one region",
+      id: "s1",
+      additional_kwargs: { source: "steer", steer_status: "pending" },
+    };
+    const deliveredSteer: Message = {
+      type: "human",
+      content: "only one region",
+      id: "s1",
+      additional_kwargs: { source: "steer" },
+    };
+    const pendingTurns = turnsFrom([human("How many trips?", "h1"), pendingSteer], []);
+    expect(pendingTurns[0]!.steers).toEqual([{ id: "s1", text: "only one region", status: "pending" }]);
+
+    const settledTurns = turnsFrom([human("How many trips?", "h1"), deliveredSteer, pendingSteer], []);
+    expect(settledTurns[0]!.steers).toEqual([{ id: "s1", text: "only one region", status: "delivered" }]);
+  });
+
+  it("sets origin and tags for asked, queued, late-arrived steer and continue turns", () => {
+    const turns = turnsFrom(
+      [
+        human("q1", "h1"),
+        ai("A1", { additional_kwargs: { analyst_answer: { ...answer, narrative: "A1" } } }),
+        { type: "human", content: "q2", id: "h2", additional_kwargs: { source: "queue" } },
+        ai("A2", { additional_kwargs: { analyst_answer: { ...answer, narrative: "A2" } } }),
+        {
+          type: "human",
+          content: "late steer",
+          id: "s1",
+          additional_kwargs: { source: "queue", note: "arrived after the answer" },
+        },
+        ai("A3", { additional_kwargs: { analyst_answer: { ...answer, narrative: "A3" } } }),
+        { type: "human", content: "Continue", id: "c1", additional_kwargs: { source: "continue" } },
+        ai("A4", { additional_kwargs: { analyst_answer: { ...answer, narrative: "A4" } } }),
+      ],
+      [],
+    );
+    expect(turns.map((t) => t.origin)).toEqual(["asked", "queued", "queued", "continue"]);
+    expect(turns.map((t) => questionTagOf(t))).toEqual([
+      undefined,
+      "queued",
+      "queued · arrived after the answer",
+      "continue",
+    ]);
+    expect(turns.every((t) => Array.isArray(t.steers) && t.steers.length === 0)).toBe(true);
+  });
+
+  it("detects answers with nothing to check by exact verification reason", () => {
+    expect(
+      isNothingToCheck({
+        label: "not_verified",
+        reason: "no claims (decline or acknowledgement)",
+        off_model_tools: [],
+        problems: ["no claims (decline or acknowledgement)"],
+      }),
+    ).toBe(true);
+    // Another problem beside it is something to check.
+    expect(
+      isNothingToCheck({
+        label: "not_verified",
+        reason: "no claims (decline or acknowledgement)",
+        off_model_tools: [],
+        problems: ["no claims (decline or acknowledgement)", "untraced number 12"],
+      }),
+    ).toBe(false);
+    expect(
+      isNothingToCheck({
+        label: "verified",
+        reason: "no claims (decline or acknowledgement)",
+        off_model_tools: [],
+        problems: [],
+      }),
+    ).toBe(false);
+    expect(
+      isNothingToCheck({
+        label: "not_verified",
+        reason: "a figure has no source",
+        off_model_tools: [],
+        problems: ["untraced"],
+      }),
+    ).toBe(false);
+    expect(isNothingToCheck(null)).toBe(false);
   });
 });
