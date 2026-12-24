@@ -4,16 +4,30 @@
 // model are fixed for its life (spec §6b): choosing other values in the top bar starts
 // a new thread, created lazily at its first question, and never patches the current one.
 import { computed, ref, shallowRef } from "vue";
+import { listsQuestion, readRuns, waitingOn } from "./useStopReclaim";
 
 export type RunContext = { dataset: string; cutoff: string | null; model: string };
-export type ThreadSummary = RunContext & { id: string; title: string; createdAt: string };
+export type ThreadSummary = RunContext & { id: string; title: string; createdAt: string; waiting?: boolean };
 
-type ThreadRow = { thread_id: string; created_at: string; metadata?: Record<string, unknown> | null };
+type ThreadRow = {
+  thread_id: string;
+  created_at: string;
+  metadata?: Record<string, unknown> | null;
+  status?: string;
+  interrupts?: Record<string, unknown[]> | null;
+};
 
 /** The slice of the LangGraph SDK client this composable uses. */
 export type ThreadsClient = {
+  runs: Parameters<typeof readRuns>[0];
   threads: {
-    search(query: { metadata: Record<string, unknown>; limit?: number; sortBy?: "created_at"; sortOrder?: "desc" }): Promise<ThreadRow[]>;
+    search(query: {
+      metadata: Record<string, unknown>;
+      limit?: number;
+      sortBy?: "created_at";
+      sortOrder?: "desc";
+      select?: ("thread_id" | "created_at" | "metadata" | "status" | "interrupts")[];
+    }): Promise<ThreadRow[]>;
     create(payload: { metadata: Record<string, unknown> }): Promise<ThreadRow>;
   };
 };
@@ -35,6 +49,7 @@ function summaryOf(row: ThreadRow): ThreadSummary | null {
     cutoff: str(m.cutoff),
     model,
     createdAt: row.created_at,
+    waiting: false,
   };
 }
 
@@ -63,16 +78,46 @@ export function useThreads(client: ThreadsClient) {
 
   const sorted = (list: ThreadSummary[]) => [...list].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
+  /** The listed threads that wait for an answer. A run stopped or failed after its answer
+   * leaves the question on its thread, so the last run decides; unknown is not waiting. */
+  async function waitingThreads(rows: ThreadRow[]): Promise<Set<string>> {
+    const asking = rows.filter((r) => r.status === "interrupted" && listsQuestion(r));
+    const waits = await Promise.all(
+      asking.map(async (r) => waitingOn(r, await readRuns(client.runs, r.thread_id).catch(() => null)) !== null),
+    );
+    return new Set(asking.filter((_, i) => waits[i]).map((r) => r.thread_id));
+  }
+
+  let refreshes = 0;
   async function refresh() {
+    const mine = ++refreshes;
+    const known = new Set(threads.value.map((t) => t.id));
     loading.value = true;
     try {
-      const rows = await client.threads.search({ metadata: { source: SOURCE }, limit: 100, sortBy: "created_at", sortOrder: "desc" });
-      threads.value = sorted(rows.map(summaryOf).filter((t): t is ThreadSummary => t !== null));
+      const rows = await client.threads.search({
+        metadata: { source: SOURCE },
+        limit: 100,
+        sortBy: "created_at",
+        sortOrder: "desc",
+        // Without it every row carries its thread's whole state.
+        select: ["thread_id", "created_at", "metadata", "status", "interrupts"],
+      });
+      if (mine !== refreshes) return;
+      const listed = rows.map(summaryOf).filter((t): t is ThreadSummary => t !== null);
+      const was = new Map(threads.value.map((t) => [t.id, t.waiting]));
+      // A thread created here since the request went out is not in its answer. The open
+      // one stays in any case: its context is what the next question runs with.
+      const kept = threads.value.filter(
+        (t) => (!known.has(t.id) || t.id === activeId.value) && !listed.some((l) => l.id === t.id),
+      );
+      threads.value = sorted([...kept, ...listed.map((t) => ({ ...t, waiting: !!was.get(t.id) }))]);
       error.value = null;
+      const waiting = await waitingThreads(rows);
+      if (mine === refreshes) threads.value = threads.value.map((t) => ({ ...t, waiting: waiting.has(t.id) }));
     } catch (e) {
-      error.value = `Could not list threads: ${e instanceof Error ? e.message : String(e)}`;
+      if (mine === refreshes) error.value = `Could not list threads: ${e instanceof Error ? e.message : String(e)}`;
     } finally {
-      loading.value = false;
+      if (mine === refreshes) loading.value = false;
     }
   }
 

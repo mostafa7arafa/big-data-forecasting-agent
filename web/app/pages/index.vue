@@ -65,12 +65,23 @@ const agent = useAgent({
   ensureThread: (question) => threads.ensure(question),
 });
 
+// Which threads wait for an answer changes when a run ends; the thread just left may too.
+watch([threadId, () => agent.isLoading.value], ([id, going], [oldId, was]) => {
+  if (id !== oldId || (was && !going)) void threads.refresh();
+});
+
 const ctx = computed(() => threads.context.value);
 const segment = computed(() => segmentOf(ctx.value?.cutoff ?? null));
 const modelLabel = (spec: string | null | undefined) => models.value.find((m) => m.spec === spec)?.label ?? spec ?? null;
 
 const railThreads = computed(() =>
-  threads.threads.value.map((t) => ({ id: t.id, title: t.title, cutoff: t.cutoff, model: modelLabel(t.model) })),
+  threads.threads.value.map((t) => ({
+    id: t.id,
+    title: t.title,
+    cutoff: t.cutoff,
+    model: modelLabel(t.model),
+    waiting: t.id === threadId.value ? !!agent.waiting.value : !!t.waiting,
+  })),
 );
 
 const queued = computed(() => [
@@ -116,7 +127,13 @@ const selected = computed(() => {
 const shown = computed(() => turns.value[shownIndex.value] ?? null);
 const shownIsLast = computed(() => shownIndex.value === turns.value.length - 1);
 const traceRunning = computed(
-  () => agent.isLoading.value && shownIsLast.value && !!shown.value && shown.value.answer === null && !shown.value.interrupted,
+  () =>
+    agent.isLoading.value &&
+    shownIsLast.value &&
+    !!shown.value &&
+    shown.value.answer === null &&
+    !shown.value.interrupted &&
+    !shown.value.waiting,
 );
 // Each streamed run's custom events, kept per turn in page memory: a run that is
 // steered or stopped saves a trace without its run id (and often without steps), so
@@ -227,17 +244,22 @@ function onNew() {
         :selected="selected"
         :events="agent.customEvents.value"
         :compacted="agent.compacted.value"
+        :waiting="agent.waiting.value"
+        :answering="agent.answering.value"
         @select="selectTurn"
+        @respond="agent.respond"
+        @skip="agent.skipQuestion"
       />
     </template>
 
     <template #composer>
       <!-- The mode follows busy (a run pending, streaming or settling), so Enter queues
-           in the gap after a submit or steer; Stop needs a run the stream is on. -->
+           in the gap after a submit or steer; Stop works while streaming or waiting. -->
       <Composer
         v-model="composerDraft"
         :busy="agent.busy.value"
-        :can-stop="agent.isLoading.value"
+        :waiting="!!agent.waiting.value"
+        :can-stop="agent.isLoading.value || !!agent.waiting.value"
         :disabled-reason="composerBlocked"
         @submit="onSubmit"
         @stop="agent.stop"
@@ -252,6 +274,7 @@ function onNew() {
         :context-window="contextWindow"
         :compaction-trigger="compactionTrigger"
         :interrupted="!!shown?.interrupted"
+        :waiting="!!shown?.waiting"
         :task-result="!!shown?.taskId"
       />
     </template>

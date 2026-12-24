@@ -244,4 +244,20 @@ describe("TracePanel, events as survey ticks", () => {
     expect(counter(w, "tokens_in")).toBe("18,000");
     expect(w.find('[data-event="interrupted"]').exists()).toBe(true);
   });
+
+  it("while waiting for the user, shows waiting for you and stops the live clock", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(T0 + 5_000);
+      const w = mountPanel({ running: true, waiting: false, events: [started(model1)] });
+      expect(w.find(".trace-panel__status").text()).toBe("live");
+      await w.setProps({ running: false, waiting: true });
+      expect(w.find(".trace-panel__status").text()).toBe("waiting for you");
+      const before = counter(w, "total");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(counter(w, "total")).toBe(before);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

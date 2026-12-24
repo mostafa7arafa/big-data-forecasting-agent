@@ -2,7 +2,7 @@
 // each answer's record and the graph's internal prompts (marked by a `source`); a
 // question just sent shows as pending until the state holds it.
 import { describe, expect, it } from "vitest";
-import { pendingOf, settlePending, strategyOf, withPending } from "../../app/composables/useAgent";
+import { pendingOf, settlePending, withPending } from "../../app/composables/useAgent";
 import { turnsFrom, type Message } from "../../app/lib/turns";
 
 const q1: Message = { type: "human", content: "Trips last month?", id: "h1" };
@@ -45,14 +45,6 @@ describe("pending questions", () => {
   });
 });
 
-describe("strategyOf", () => {
-  it("queue enqueues; steer and new use the default (steer joins via the inbox)", () => {
-    expect(strategyOf("steer")).toBeUndefined();
-    expect(strategyOf("queue")).toBe("enqueue");
-    expect(strategyOf("new")).toBeUndefined();
-  });
-});
-
 describe("steer pending", () => {
   it("settles when the thread holds the steer message id, even though that message is not a question", () => {
     const p = { ...pendingOf("only Manhattan", { messages: [q1] }), source: "steer" as const };
@@ -91,8 +83,15 @@ vi.mock("@langchain/vue", async () => {
 import { customPayload, useAgent } from "../../app/composables/useAgent";
 import { STOP_POLL_MS } from "../../app/composables/useStopReclaim";
 
+const routes = vi.fn();
+beforeEach(() => {
+  routes.mockReset().mockImplementation(async () => Response.json({ status: "clear" }));
+  vi.stubGlobal("fetch", routes);
+});
+
 function makeStream() {
   const isLoading = ref(false);
+  let live = [{ run_id: "r-live", status: "running" }];
   return {
     values: shallowRef({}),
     isLoading,
@@ -108,7 +107,10 @@ function makeStream() {
         getState: vi.fn(async () => ({ values: { messages: [], trace: [] } })),
         search: vi.fn(async () => [{ status: "idle", interrupts: {} }]),
       },
-      runs: { list: vi.fn(async () => [{ run_id: "r-live" }]), cancel: vi.fn(async () => {}) },
+      runs: {
+        list: vi.fn(async () => live),
+        cancel: vi.fn(async (_thread: string, id: string) => void (live = live.filter((r) => r.run_id !== id))),
+      },
       store: {
         putItem: vi.fn(async () => {}),
         searchItems: vi.fn(async () => ({ items: [] })),
@@ -152,14 +154,22 @@ describe("useAgent", () => {
     // The message carries the id of its pending turn (final review I1/M3: stable turn keys).
     expect(input).toEqual({ messages: [{ type: "human", content: "Trips next month?", id: expect.any(String) }] });
     expect(options.config).toEqual({ configurable: { dataset: "demo", cutoff: "2025-06-30", model: "p:m1" } });
-    expect(options.multitaskStrategy).toBeUndefined();
-    expect("multitaskStrategy" in options).toBe(false);
+    // Never beside or behind a run that got in first.
+    expect(options.multitaskStrategy).toBe("reject");
     expect(options.threadId).toBe("t1");
 
     await agent.submit("Then April?", "queue");
-    expect(h.stream.submit.mock.calls[1][1].multitaskStrategy).toBe("enqueue");
+    expect(h.stream.client.store.putItem).toHaveBeenCalledWith(
+      ["inbox", "t1"],
+      expect.any(String),
+      expect.objectContaining({
+        text: "Then April?",
+        mode: "queue",
+        context: { dataset: "demo", cutoff: "2025-06-30", model: "p:m1" },
+      }),
+    );
     await agent.submit("New one", "new");
-    expect("multitaskStrategy" in h.stream.submit.mock.calls[2][1]).toBe(false);
+    expect(h.stream.submit.mock.calls.at(-1)![1].multitaskStrategy).toBe("reject");
   });
 
   it("customEvents appends root custom payloads in order and resets only on a root run start", () => {
@@ -225,8 +235,8 @@ describe("useAgent", () => {
     await flushPromises();
     let release!: (v: unknown) => void;
     h.stream.client.threads.getState.mockImplementationOnce(() => new Promise((r) => (release = r)));
-    h.stream.isLoading.value = true;
     await agent.submit("Trips?", "new");
+    h.stream.isLoading.value = true;
     await nextTick();
     expect(agent.turns.value.at(-1)!.interrupted).toBe(false);
     h.stream.isLoading.value = false;
@@ -250,8 +260,8 @@ describe("useAgent", () => {
   it("stop marks the running turn interrupted at once, before the cancel lands (Task 8)", async () => {
     const { agent } = setup();
     await flushPromises();
-    h.stream.isLoading.value = true;
     await agent.submit("Trips?", "new");
+    h.stream.isLoading.value = true;
     await nextTick();
     expect(agent.turns.value.at(-1)!.interrupted).toBe(false);
     let release!: () => void;
@@ -268,8 +278,8 @@ describe("useAgent", () => {
   it("a steer while a run is active writes the inbox and keeps the open turn", async () => {
     const { agent } = setup();
     await flushPromises();
-    h.stream.isLoading.value = true;
     await agent.submit("Trips?", "new");
+    h.stream.isLoading.value = true;
     const submits = h.stream.submit.mock.calls.length;
     await agent.submit("By region instead", "steer");
     await nextTick();
@@ -302,8 +312,8 @@ describe("useAgent", () => {
   it("a steer settles when the thread stores that message id, and the turn is not a new question", async () => {
     const { agent } = setup();
     await flushPromises();
-    h.stream.isLoading.value = true;
     await agent.submit("Trips?", "new");
+    h.stream.isLoading.value = true;
     await agent.submit("By region instead", "steer");
     const steerId = h.stream.client.store.putItem.mock.calls[0][1];
     h.stream.client.threads.getState.mockResolvedValue({
@@ -406,7 +416,8 @@ describe("useAgent after a failed dispatch", () => {
       h.stream.isLoading.value = true;
       o.onError(new Error("Unable to connect to LangGraph server."));
     });
-    await agent.submit("Hello?", "new");
+    void agent.submit("Hello?", "new");
+    await flushPromises();
     expect(agent.error.value).toBe("Unable to connect to LangGraph server.");
     expect(agent.isLoading.value).toBe(false);
   });
@@ -455,8 +466,8 @@ describe("useAgent turn ids and compaction", () => {
   it("a pending question keeps its turn id once the state holds it (no remount of the live card)", async () => {
     const { agent } = setup();
     await flushPromises();
-    h.stream.isLoading.value = true;
     await agent.submit("Trips?", "new");
+    h.stream.isLoading.value = true;
     await nextTick();
     const id = agent.turns.value.at(-1)!.id;
     expect(typeof id).toBe("string");
@@ -477,8 +488,8 @@ describe("useAgent turn ids and compaction", () => {
     h.stream.client.threads.getState.mockResolvedValueOnce({ values: { messages: [q(1), a(1), q(2), a(2), q(3), a(3)], trace: [] } });
     agent.refresh();
     await flushPromises();
-    h.stream.isLoading.value = true;
     await agent.submit("q4", "new");
+    h.stream.isLoading.value = true;
     // The server may not keep the client's message id: the copy in the state has its own.
     h.stream.client.threads.getState.mockResolvedValueOnce({ values: { messages: [digest, q(3), a(3), { type: "human", content: "q4", id: "server-4" }], trace: [] } });
     agent.refresh();
@@ -500,18 +511,30 @@ describe("useAgent queue in the gap after a submit", () => {
     h.stream = makeStream();
   });
 
-  it("busy while the first run has not started; a queued question shows as queued, then settles", async () => {
+  it("busy while the first run has not started; a queued question writes to the inbox, shows as queued, then settles", async () => {
     const { agent } = setup();
     await flushPromises();
     await agent.submit("First?", "new");
     expect(agent.isLoading.value).toBe(false);
     expect(agent.busy.value).toBe(true);
     await agent.submit("Second?", "queue");
-    expect(h.stream.submit.mock.calls[1][1].multitaskStrategy).toBe("enqueue");
+    const queuedId = h.stream.client.store.putItem.mock.calls[0][1];
+    expect(h.stream.client.store.putItem.mock.calls[0][2]).toMatchObject({
+      id: queuedId,
+      text: "Second?",
+      mode: "queue",
+    });
     expect(agent.turns.value.map((t) => t.question)).toEqual(["First?"]);
     expect(agent.queued.value).toEqual(["Second?"]);
     h.stream.client.threads.getState.mockResolvedValueOnce({
-      values: { messages: [{ type: "human", content: "First?", id: "1" }, { type: "ai", content: "A", id: "a" }, { type: "human", content: "Second?", id: "2" }], trace: [] },
+      values: {
+        messages: [
+          { type: "human", content: "First?", id: "1" },
+          { type: "ai", content: "A", id: "a" },
+          { type: "human", content: "Second?", id: queuedId, additional_kwargs: { source: "queue" } },
+        ],
+        trace: [],
+      },
     });
     agent.refresh();
     await flushPromises();
@@ -519,29 +542,14 @@ describe("useAgent queue in the gap after a submit", () => {
     expect(agent.turns.value.map((t) => t.question)).toEqual(["First?", "Second?"]);
   });
 
-  it("a gap-queued question the SDK's queue lists after all is shown once", async () => {
-    h.entries.value = [];
+  it("a queued question whose inbox write fails stops reading as queued", async () => {
     const { agent } = setup();
     await flushPromises();
     await agent.submit("First?", "new");
-    await agent.submit("Second?", "queue");
-    const sent = h.stream.submit.mock.calls[1][0];
-    // The steer's or first submit's run was still live in the SDK: it queued it itself.
-    h.entries.value = [{ id: "e1", values: sent }];
-    await nextTick();
-    expect(agent.queued.value).toEqual([]);
-    h.entries.value = [];
-  });
-
-  it("a gap-queued question whose submit fails stops reading as queued", async () => {
-    const { agent } = setup();
-    await flushPromises();
-    await agent.submit("First?", "new");
-    h.stream.submit.mockImplementationOnce(async (_i: unknown, o: { onError: (e: unknown) => void }) => {
-      o.onError(new Error("rejected"));
-    });
+    h.stream.client.store.putItem.mockRejectedValueOnce(new Error("rejected"));
     await agent.submit("Second?", "queue");
     expect(agent.queued.value).toEqual([]);
+    expect(agent.error.value).toBe("rejected");
   });
 });
 
@@ -552,21 +560,25 @@ describe("useAgent W3a Task 2: steers, queue source, stopped vs interrupted", ()
     h.stream = makeStream();
   });
 
-  it("a question sent with Queue carries additional_kwargs.source = queue and settles with origin queued", async () => {
+  it("a question sent with Queue writes mode=queue to the inbox and settles with origin queued", async () => {
     const { agent } = setup();
     await flushPromises();
-    h.stream.isLoading.value = true;
     await agent.submit("First?", "new");
+    h.stream.isLoading.value = true;
     await agent.submit("Then April?", "queue");
-    const sentMsg = h.stream.submit.mock.calls[1][0].messages[0];
-    expect(sentMsg.additional_kwargs).toEqual({ source: "queue" });
+    const queuedId = h.stream.client.store.putItem.mock.calls[0][1];
+    expect(h.stream.client.store.putItem.mock.calls[0][2]).toMatchObject({
+      id: queuedId,
+      text: "Then April?",
+      mode: "queue",
+    });
 
     h.stream.client.threads.getState.mockResolvedValueOnce({
       values: {
         messages: [
           { type: "human", content: "First?", id: "h1" },
           { type: "ai", content: "A1", id: "a1" },
-          { type: "human", content: "Then April?", id: sentMsg.id, additional_kwargs: { source: "queue" } },
+          { type: "human", content: "Then April?", id: queuedId, additional_kwargs: { source: "queue" } },
         ],
         trace: [],
       },
@@ -580,8 +592,8 @@ describe("useAgent W3a Task 2: steers, queue source, stopped vs interrupted", ()
   it("a steer queued custom event moves the pending steer to its own turn tagged arrived after the answer", async () => {
     const { agent } = setup();
     await flushPromises();
-    h.stream.isLoading.value = true;
     await agent.submit("Trips?", "new");
+    h.stream.isLoading.value = true;
     await agent.submit("only region B", "steer");
     const steerId = h.stream.client.store.putItem.mock.calls[0][1];
     expect(agent.turns.value).toHaveLength(1);
@@ -602,8 +614,8 @@ describe("useAgent W3a Task 2: steers, queue source, stopped vs interrupted", ()
   it("a steer delivered custom event flips status to delivered and deduplicates when state settles", async () => {
     const { agent } = setup();
     await flushPromises();
-    h.stream.isLoading.value = true;
     await agent.submit("Trips?", "new");
+    h.stream.isLoading.value = true;
     await agent.submit("only region A", "steer");
     const steerId = h.stream.client.store.putItem.mock.calls[0][1];
     expect(agent.turns.value[0]!.steers).toEqual([{ id: steerId, text: "only region A", status: "pending" }]);
@@ -629,8 +641,8 @@ describe("useAgent W3a Task 2: steers, queue source, stopped vs interrupted", ()
   it("a source: queue message with a sent steer's id moves it to its own turn tagged arrived after the answer", async () => {
     const { agent } = setup();
     await flushPromises();
-    h.stream.isLoading.value = true;
     await agent.submit("Trips?", "new");
+    h.stream.isLoading.value = true;
     await agent.submit("only region B", "steer");
     const steerId = h.stream.client.store.putItem.mock.calls[0][1];
     h.stream.client.threads.getState.mockResolvedValueOnce({
@@ -658,8 +670,8 @@ describe("useAgent W3a Task 2: steers, queue source, stopped vs interrupted", ()
   it("live stop marks the turn stopped (kept across a later turn); error or lost run stays interrupted", async () => {
     const { agent } = setup();
     await flushPromises();
-    h.stream.isLoading.value = true;
     await agent.submit("Trips?", "new");
+    h.stream.isLoading.value = true;
     const firstId = agent.turns.value[0]!.id;
     await agent.stop();
     expect(agent.turns.value[0]!.interrupted).toBe(true);
@@ -676,8 +688,9 @@ describe("useAgent W3a Task 2: steers, queue source, stopped vs interrupted", ()
       },
     });
     h.stream.client.runs.list.mockResolvedValue([{ run_id: "r2", status: "error" }]);
-    h.stream.isLoading.value = true;
     await agent.submit("Next?", "new");
+    h.stream.isLoading.value = true;
+    await nextTick();
     emit("custom", lifecycle("failed"));
     h.stream.isLoading.value = false;
     await flushPromises();
@@ -744,8 +757,8 @@ describe("useAgent W3a-R5: Stop returns undelivered steers to the composer", () 
     try {
       const { agent } = setup("t1");
       await vi.advanceTimersByTimeAsync(0);
-      h.stream.isLoading.value = true;
       await agent.submit("Monthly trips?", "new");
+      h.stream.isLoading.value = true;
       await agent.submit("only region C", "steer");
       const steerId = h.stream.client.store.putItem.mock.calls[0][1];
 
@@ -781,8 +794,8 @@ describe("useAgent W3a-R5: Stop returns undelivered steers to the composer", () 
   it("keeps a steer whose id is already in the thread on its turn and does not restore or delete it", async () => {
     const { agent } = setup("t1");
     await flushPromises();
-    h.stream.isLoading.value = true;
     await agent.submit("Monthly trips?", "new");
+    h.stream.isLoading.value = true;
     await agent.submit("only region C", "steer");
     const steerId = h.stream.client.store.putItem.mock.calls[0][1];
 
@@ -897,13 +910,14 @@ describe("useAgent W3a-R5: Stop returns undelivered steers to the composer", () 
   it("after a run error, reads the inbox and leaves the composer alone when nothing is left", async () => {
     const { agent } = setup("t1");
     await flushPromises();
-    h.stream.isLoading.value = true;
     await agent.submit("Trips?", "new");
+    h.stream.isLoading.value = true;
+    await nextTick();
     h.stream.client.store.searchItems.mockClear();
     emit("custom", lifecycle("failed"));
     h.stream.isLoading.value = false;
     await flushPromises();
-    expect(h.stream.client.store.searchItems).toHaveBeenCalledTimes(1);
+    expect(h.stream.client.store.searchItems).toHaveBeenCalled();
     expect(h.stream.client.store.deleteItem).not.toHaveBeenCalled();
     expect(agent.draft.value).toBe("");
   });

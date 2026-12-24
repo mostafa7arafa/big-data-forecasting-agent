@@ -55,6 +55,8 @@ export async function readThread(threads: ThreadLookup, threadId: string): Promi
 export const readRuns = (runs: RunsLookup, threadId: string) =>
   runs.list(threadId, { limit: RUNS_LIMIT, select: ["run_id", "status", "created_at"] });
 
+export const isActiveRun = (r: { status?: string }) => r.status === "pending" || r.status === "running";
+
 /** Status of the latest run that is not still waiting to start. */
 export function latestRunStatus(runs: RunRow[] | null): string | null {
   const started = (runs ?? []).filter((r) => r.status !== "pending");
@@ -62,6 +64,12 @@ export function latestRunStatus(runs: RunRow[] | null): string | null {
     ? started.sort((a, b) => b.created_at!.localeCompare(a.created_at!))
     : started;
   return latest?.status ?? null;
+}
+
+/** Whether the thread's row lists any question, open or left behind. */
+export function listsQuestion(thread: ThreadRow | null): boolean {
+  const byTask = thread?.interrupts;
+  return !!byTask && typeof byTask === "object" && Object.values(byTask).some((l) => Array.isArray(l) && l.length > 0);
 }
 
 /** The question a thread waits on: an open interrupt (listed by task) after a run that
@@ -77,7 +85,6 @@ export function waitingOn(thread: ThreadRow | null, runs: RunRow[] | null): Open
   return null;
 }
 
-const isActive = (r: RunRow) => r.status === "pending" || r.status === "running";
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 
 /** "failed": steers may be left in the inbox. "unconfirmed": they are back in the
@@ -88,8 +95,6 @@ type Operation = {
   /** Stopped runs to wait for, and the turns they were on. */
   runIds: Set<string>;
   turnIds: Set<string>;
-  /** Stop could not learn which runs were running: wait until none is. */
-  waitForAny: boolean;
   /** A Stop is part of it, so a failure is reported even with no steer in sight. */
   stop: boolean;
   deadline: number;
@@ -177,10 +182,10 @@ export function useStopReclaim(opts: {
     const joined = op.joined;
     const overtaken = () => op.joined !== joined;
     // The server puts a stopped run's drained steers back before that run ends.
-    while (op.runIds.size || op.waitForAny) {
+    while (op.runIds.size) {
       const runs = await retry(op, () => readRuns(client.runs, threadId));
       if (!runs) return "failed";
-      const waiting = runs.filter(isActive).some((r) => (op.waitForAny ? r.status === "running" : op.runIds.has(r.run_id ?? "")));
+      const waiting = runs.filter(isActiveRun).some((r) => op.runIds.has(r.run_id ?? ""));
       if (!waiting) break;
       await sleep(STOP_POLL_MS);
     }
@@ -200,7 +205,7 @@ export function useStopReclaim(opts: {
       if (overtaken()) return "done";
       steers = found;
       runs = listed;
-      active = listed.filter(isActive);
+      active = listed.filter(isActiveRun);
       if (!active.length || op.turnIds.size) break;
       // A run just reported as over can still be listed for a moment.
       if (opts.following(threadId) || expired(op)) return "done";
@@ -295,7 +300,7 @@ export function useStopReclaim(opts: {
       return op.promise;
     }
     op = {
-      runIds: new Set(), turnIds: new Set(), waitForAny: false, stop: false,
+      runIds: new Set(), turnIds: new Set(), stop: false,
       deadline, joined: 0, promise: Promise.resolve(),
     };
     change(op);
@@ -305,12 +310,11 @@ export function useStopReclaim(opts: {
   }
 
   return {
-    /** Stop was pressed on these runs (null: they could not be listed). */
-    afterStop: (threadId: string, runIds: string[] | null, turnIds: string[]) =>
+    /** Stop was pressed on these runs. */
+    afterStop: (threadId: string, runIds: string[], turnIds: string[]) =>
       trigger(threadId, (op) => {
         op.stop = true;
-        if (runIds === null) op.waitForAny = true;
-        else runIds.forEach((id) => op.runIds.add(id));
+        runIds.forEach((id) => op.runIds.add(id));
         turnIds.forEach((id) => op.turnIds.add(id));
       }),
     /** The thread was opened, or a run on it ended. */

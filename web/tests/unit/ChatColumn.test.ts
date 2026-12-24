@@ -150,4 +150,15 @@ describe("ChatColumn", () => {
     const labels = w.findAll(".answer__label").map((l) => l.text());
     expect(labels).toEqual(["stopped", "interrupted"]);
   });
+
+  it("passes the open waiting question only to the last turn and forwards respond and skip", async () => {
+    const questions = [{ id: "q1", text: "Which measure?", type: "choice" as const, options: ["Trips", "Other"], required: true }];
+    const w = mountColumn({
+      turns: [turn("a"), turn("b", { answer: null, interrupted: false, waiting: true, runId: null })],
+      waiting: { interruptId: "i1", questions },
+    });
+    expect(w.findAll(".question-card")).toHaveLength(1);
+    await w.findAll("button").find((b) => b.text() === "Trips")!.trigger("click");
+    expect(w.emitted("respond")).toEqual([[{ q1: "Trips" }]]);
+  });
 });

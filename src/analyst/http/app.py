@@ -5,6 +5,8 @@ reads uncut data. Every parameter is checked against a strict pattern before
 any filesystem access; files are only opened through the result/chart stores
 (which re-validate their ids) or :meth:`DatasetConfig.geometry_path`.
 GET routes never create state: a segment must already exist on disk.
+The two ``/threads`` routes change a thread through the Agent Server's own API,
+after checking that the thread id is a UUID.
 
 Errors are JSON ``{"error", "hint"}`` from these routes only. This app becomes
 the whole server's app, so no app-level exception handlers or lifespan hooks
@@ -20,11 +22,14 @@ import re
 from collections.abc import Callable, Coroutine
 from datetime import date, datetime
 from typing import Annotated, Any
+from uuid import UUID
 
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
+from langgraph.config import get_store
+from langgraph_sdk.errors import LangGraphError, NotFoundError
 
 from analyst.charts.payload import DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH, build_payload
 from analyst.charts.reveal import reveal_actuals, uncut_engine
@@ -37,6 +42,8 @@ from analyst.data.service import DataService, segment_root
 from analyst.errors import AnalystError, InvalidRequestError, UnknownNameError
 from analyst.feedback import Feedback, append_feedback
 from analyst.providers.catalog import load_catalog
+from analyst.steer import queue_client
+from analyst.thread_queue import close_question, require_shared_loop, start_next
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +105,8 @@ class _GuardedRoute(APIRoute):
 
         return guarded
 
+
+require_shared_loop()
 
 app = FastAPI(
     title="analyst dashboard routes",
@@ -292,3 +301,39 @@ async def geometry(dataset: str, name: str) -> Response:
 async def feedback(item: Feedback) -> Response:
     await asyncio.to_thread(append_feedback, item)
     return Response(status_code=204)
+
+
+# ------------------------------------------------------------ threads
+
+
+async def _on_thread(thread_id: str, action: Callable[..., Coroutine[Any, Any, Any]], **options) -> Any:
+    try:
+        known = str(UUID(thread_id))
+    except ValueError:
+        known = None
+    if known != thread_id:
+        raise HttpError(404, "unknown thread", "use a thread id created by the Agent Server")
+    try:
+        return await action(queue_client(), get_store(), thread_id, **options)
+    except NotFoundError:
+        raise HttpError(404, "unknown thread", "use a thread id created by the Agent Server") from None
+    except LangGraphError:
+        logger.exception("the agent server refused a change to thread %s", thread_id)
+        raise HttpError(502, "the agent server did not accept the change", "try again") from None
+
+
+@app.post("/threads/{thread_id}/queue/next")
+async def queue_next(thread_id: str) -> JSONResponse:
+    """Start the oldest queued question: started (with its id), busy, waiting, empty or failed."""
+    status, item_id = await _on_thread(thread_id, start_next)
+    return JSONResponse({"status": status, "id": item_id})
+
+
+@app.post("/threads/{thread_id}/question/close")
+async def question_close(thread_id: str, leftover: bool = False) -> JSONResponse:
+    """Drop the question the thread waits on: closed, clear, busy or waiting.
+
+    With ``leftover`` only one that nobody waits on any more.
+    """
+    status = await _on_thread(thread_id, close_question, leftover_only=leftover)
+    return JSONResponse({"status": status})

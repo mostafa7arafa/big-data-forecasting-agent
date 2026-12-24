@@ -1,7 +1,7 @@
 // Steers a turn ended without using come back to the composer (Rulings W3a-R5 and
 // W3a-R7), run through useAgent against a stateful fake server.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { effectScope, nextTick, ref } from "vue";
+import { effectScope, nextTick, onScopeDispose, ref } from "vue";
 import { fakeAgentServer, fakeSessionStorage } from "./fakeAgentServer";
 
 const h = vi.hoisted(() => ({ stream: null as any, effects: [] as { channels: string[]; onEvent: (e: unknown) => void }[] }));
@@ -20,8 +20,10 @@ import { useAgent } from "../../app/composables/useAgent";
 
 let scopes: ReturnType<typeof effectScope>[] = [];
 function open(fake: ReturnType<typeof fakeAgentServer>, initial: string | null = "t1") {
-  h.stream = fake.stream;
+  const page = fake.connect();
+  h.stream = page.stream;
   h.effects.length = 0;
+  vi.stubGlobal("fetch", fake.fetch);
   const threadId = ref<string | null>(initial);
   const ensureThread = vi.fn(async () => threadId.value ?? "t1");
   const scope = effectScope();
@@ -34,6 +36,8 @@ function open(fake: ReturnType<typeof fakeAgentServer>, initial: string | null =
       ensureThread,
     }),
   )!;
+  page.listen(h.effects);
+  scope.run(() => onScopeDispose(page.close));
   return { agent, threadId, ensureThread, scope };
 }
 const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
@@ -56,8 +60,10 @@ afterEach(() => {
 async function steered(fake: ReturnType<typeof fakeAgentServer>) {
   const page = open(fake);
   await tick();
-  await page.agent.submit("A", "new");
-  await page.agent.submit("only x", "steer");
+  void page.agent.submit("A", "new");
+  await tick();
+  void page.agent.submit("only x", "steer");
+  await tick();
   fake.drain();
   await tick();
   return page;
@@ -110,10 +116,11 @@ describe("one reclaim per thread", () => {
     const { agent } = await steered(fake);
     void agent.stop();
     await tick(50);
-    await agent.submit("Next question", mode);
+    void agent.submit("Next question", mode);
+    await tick();
     agent.draft.value = "typing more";
     await tick(3_000);
-    expect(fake.stream.submit).toHaveBeenCalledTimes(2);
+    expect(fake.runs.map((run) => run.text)).toEqual(["A", "Next question"]);
     expect(agent.draft.value).toBe("only x\ntyping more");
     expect(texts(fake)).toEqual([]);
     expect(fake.runs.at(-1)!.status).toBe("running");
@@ -124,9 +131,11 @@ describe("one reclaim per thread", () => {
     const { agent } = await steered(fake);
     void agent.stop();
     await tick(50);
-    await agent.submit("B", "new");
-    await tick(350); // A has ended and B runs
-    await agent.submit("only y", "steer");
+    void agent.submit("B", "new");
+    await tick();
+    await tick(500); // A has ended and B runs
+    void agent.submit("only y", "steer");
+    await tick();
     fake.drain();
     void agent.stop();
     await tick(3_000);
@@ -139,9 +148,9 @@ describe("one reclaim per thread", () => {
     const { agent } = await steered(fake);
     void agent.stop();
     await tick(20);
-    fake.failures.set("runs.list", 2);
-    fake.failures.set("store.search", 1);
-    await tick(3_000);
+    fake.failures.set("runs.list", 3);
+    fake.failures.set("store.search", 2);
+    await tick(5_000);
     expect(agent.draft.value).toBe("only x");
     expect(agent.error.value).toBeNull();
   });
@@ -150,7 +159,8 @@ describe("one reclaim per thread", () => {
     const fake = fakeAgentServer();
     const { agent } = open(fake);
     await tick();
-    await agent.submit("A", "new");
+    void agent.submit("A", "new");
+    await tick();
     const put = fake.stream.client.store.putItem.getMockImplementation()!;
     fake.stream.client.store.putItem.mockImplementation(async (ns, key, value) => {
       await new Promise((r) => setTimeout(r, 900));
@@ -184,7 +194,7 @@ describe("one reclaim per thread", () => {
   it("a delete that fails leaves the steer in the inbox, says so, and the next visit restores it once", async () => {
     const fake = fakeAgentServer();
     const page = await steered(fake);
-    fake.failures.set("store.delete", 1);
+    fake.failures.set("store.delete", 2);
     void page.agent.stop();
     await tick(2_000);
     expect(page.agent.draft.value).toBe("");
@@ -213,10 +223,13 @@ describe("one reclaim per thread", () => {
     const fake = fakeAgentServer();
     const { agent } = await steered(fake);
     fake.leave("q1", "a queued question", { mode: "queue" });
+    fake.leave("q2", "a second queued question", { mode: "queue" });
     void agent.stop();
     await tick(2_000);
+    // Only the steer returns to the composer; under W3a-R4 the page starts q1 once stopped and q2 waits in the inbox.
     expect(agent.draft.value).toBe("only x");
-    expect(texts(fake)).toEqual(["a queued question"]);
+    expect(fake.runs.at(-1)!.question).toBe("q1");
+    expect(texts(fake)).toEqual(["a second queued question"]);
   });
 });
 
@@ -246,7 +259,8 @@ describe("a woken run on the stopped question", () => {
       fake.drain();
       return state;
     });
-    await agent.submit("for the result", "steer");
+    void agent.submit("for the result", "steer");
+    await tick();
     await tick(2_000);
     fake.end(run, "success");
     await tick(2_000);
@@ -264,7 +278,8 @@ describe("a woken run on the stopped question", () => {
       await new Promise((r) => setTimeout(r, 400));
       return found;
     });
-    await agent.submit("late", "steer");
+    void agent.submit("late", "steer");
+    await tick();
     await tick(100);
     fake.end(run, "success");
     await tick(8_000);
@@ -282,7 +297,8 @@ describe("a woken run on the stopped question", () => {
     });
     const { agent } = open(fake);
     await tick(100);
-    await agent.submit("mine", "steer");
+    void agent.submit("mine", "steer");
+    await tick();
     const behind = fake.addRun("run-b", "b");
     void agent.stop();
     await tick(9_000);
@@ -301,7 +317,8 @@ describe("a woken run on the stopped question", () => {
     fake.addRun("woken", "q1");
     const { agent } = open(fake);
     await tick(500);
-    await agent.submit("for the result", "steer");
+    void agent.submit("for the result", "steer");
+    await tick();
     expect([...fake.inbox.values()][0]!.turn_id).toBe("q1");
     // It shows under the result's turn, which is the one running.
     expect(agent.turns.value.map((t) => t.steers.length)).toEqual([0, 1]);
@@ -334,7 +351,8 @@ describe("a steer during a Continue", () => {
     fake.addRun("run-c", "c1");
     const { agent } = open(fake);
     await tick(500);
-    await agent.submit("only x", "steer");
+    void agent.submit("only x", "steer");
+    await tick();
     expect([...fake.inbox.values()][0]!.turn_id).toBe(expected);
     expect(agent.turns.value.at(-1)!.steers).toHaveLength(1);
   });
@@ -353,8 +371,10 @@ describe("when the server misbehaves", () => {
     expect(agent.error.value).toMatch(/steer/i);
 
     agent.draft.value = "";
-    await agent.submit("B", "new");
-    await agent.submit("only y", "steer");
+    void agent.submit("B", "new");
+    await tick();
+    void agent.submit("only y", "steer");
+    await tick();
     void agent.stop();
     await tick(3_000);
     expect(agent.draft.value).toBe("only y");
@@ -388,8 +408,10 @@ describe("when the server misbehaves", () => {
     fake.server.windDownMs = 3_000;
     const { agent } = open(fake);
     await tick();
-    await agent.submit("A", "new");
-    await agent.submit("only x", "steer");
+    void agent.submit("A", "new");
+    await tick();
+    void agent.submit("only x", "steer");
+    await tick();
     void agent.stop();
     await tick(1_500);
     expect(fake.runs[0]!.status).toBe("running");
@@ -403,7 +425,8 @@ describe("when the server misbehaves", () => {
     const fake = fakeAgentServer();
     const { agent } = open(fake);
     await tick();
-    await agent.submit("A", "new");
+    void agent.submit("A", "new");
+    await tick();
     const put = fake.stream.client.store.putItem.getMockImplementation()!;
     fake.stream.client.store.putItem.mockImplementationOnce(async (ns, key, value) => {
       await new Promise((r) => setTimeout(r, 900));
@@ -431,7 +454,8 @@ describe("when the server misbehaves", () => {
     if (kind === "queued") fake.addRun("run-b", "b");
     void agent.stop();
     await tick(300);
-    if (kind === "new") await agent.submit("B", "new");
+    if (kind === "new") void agent.submit("B", "new");
+ await tick();
     fake.end(fake.runs[0]!, "success");
     await tick(5_000);
     expect(fake.runs.map((r) => r.status)).toEqual(["success", "running"]);
@@ -443,9 +467,9 @@ describe("when the server misbehaves", () => {
   it("Stop still cancels and restores when the runs cannot be listed first", async () => {
     const fake = fakeAgentServer();
     const { agent } = await steered(fake);
-    fake.failures.set("runs.list", 1);
+    fake.failures.set("runs.list", 3);
     void agent.stop();
-    await tick(3_000);
+    await tick(5_000);
     expect(fake.runs[0]!.status).toBe("interrupted");
     expect(agent.draft.value).toBe("only x");
   });
@@ -457,7 +481,8 @@ describe("when the server misbehaves", () => {
     await tick(2_000);
     const id = fake.log.find((l) => l.startsWith("store.delete"))!.split(" ")[1]!;
     fake.leave(id, "only x");
-    await agent.submit("B", "new");
+    void agent.submit("B", "new");
+    await tick();
     fake.end(fake.runs.at(-1)!, "success");
     await tick(2_000);
     expect(agent.draft.value).toBe("only x");
@@ -603,7 +628,7 @@ describe("restored steers survive a reload", () => {
     const sent = agent.submit("First", "new");
     agent.draft.value = "typed meanwhile";
     await tick(200);
-    await sent;
+    void sent;
     expect(agent.draft.value).toBe("typed meanwhile");
     threadId.value = null;
     await nextTick();
@@ -617,7 +642,8 @@ describe("labels and requests", () => {
     const { agent } = await steered(fake);
     void agent.stop();
     await tick(2_000);
-    await agent.submit("B", "new");
+    void agent.submit("B", "new");
+    await tick();
     await tick(1_000);
     expect(agent.isLoading.value).toBe(true);
     expect(agent.turns.value.map((t) => [!!t.stopped, t.interrupted])).toEqual([[true, true], [false, false]]);
@@ -637,7 +663,8 @@ describe("labels and requests", () => {
     const fake = fakeAgentServer();
     const { agent } = open(fake);
     await tick(1_000);
-    await agent.submit("A", "new");
+    void agent.submit("A", "new");
+    await tick();
     await tick(1_000);
     fake.log.length = 0;
     for (const e of h.effects.filter((x) => x.channels.includes("values"))) e.onEvent({ method: "values", params: { namespace: [] } });
@@ -660,7 +687,8 @@ describe("labels and requests", () => {
     fake.server.rowMs = 400;
     const page = open(fake);
     await tick();
-    await page.agent.submit("A", "new");
+    void page.agent.submit("A", "new");
+    await tick();
     await tick(500);
     fake.pause(fake.runs[0]!);
     await tick(4_000);
@@ -668,7 +696,7 @@ describe("labels and requests", () => {
     const again = open(fake);
     await tick(500);
     for (const { agent } of [page, again]) {
-      expect(agent.waiting.value).toEqual({ interruptId: "i1", value: { questions: [] } });
+      expect(agent.waiting.value).toEqual({ interruptId: "i1", questions: null });
       expect(agent.turns.value[0]).toMatchObject({ interrupted: false, waiting: true });
       expect(agent.turns.value[0]!.stopped).toBeFalsy();
       expect(agent.threadStopped.value).toBe(false);
@@ -713,8 +741,10 @@ describe("labels and requests", () => {
     const fake = fakeAgentServer();
     const { agent } = open(fake);
     await tick();
-    await agent.submit("A", "new");
-    await agent.submit("only x", "steer");
+    void agent.submit("A", "new");
+    await tick();
+    void agent.submit("only x", "steer");
+    await tick();
     const a = fake.runs[0]!.question;
     fake.thread.messages = [
       { type: "human", content: "A", id: a },

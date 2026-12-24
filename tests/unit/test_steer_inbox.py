@@ -26,6 +26,7 @@ from analyst.config import get_settings
 from analyst.context import AnalystContext
 from analyst.data.service import DataService
 from analyst.graph import build_graph
+from analyst.run_options import EVENT_STREAMING_KEY
 from analyst.steer import claim, inbox_namespace, queue_remaining
 from tests.unit.test_graph import (  # noqa: F401 - autouse events service
     COUNT,
@@ -90,6 +91,13 @@ def _patch_client(monkeypatch, *, fail: bool = False) -> list[dict]:
     )
     monkeypatch.setattr("analyst.steer.queue_client", lambda: client)
     return calls
+
+
+def _context(run: dict) -> dict:
+    """The analyst context a created run carries."""
+    configurable = dict(run["config"]["configurable"])
+    assert configurable.pop(EVENT_STREAMING_KEY) is True
+    return configurable
 
 
 def _graph(model: ScriptedModel, store: InMemoryStore, *, checkpointer=None):
@@ -198,14 +206,14 @@ def test_steer_after_last_model_call_queues_once(monkeypatch):
         "source": "queue",
         "note": "arrived after the answer",
     }
-    assert run["context"] == {
+    assert _context(run) == {
         "dataset": "events",
         "cutoff": None,
         "model": None,
         "background": False,
         "question_id": None,
     }
-    assert "config" not in run
+    assert "context" not in run  # the server rejects a run that sets both
     assert store.search(inbox_namespace(thread_id)) == []
     assert not any(isinstance(m, HumanMessage) and m.additional_kwargs.get("source") == "steer" for seen in model.seen for m in seen)
     assert {"type": "steer", "id": "s-late", "status": "queued"} in custom
@@ -262,7 +270,7 @@ def test_claim_race_without_the_lock_duplicates(monkeypatch):
         async def __aexit__(self, *args):
             return False
 
-    monkeypatch.setattr("analyst.steer._thread_lock", lambda thread_id: _NoLock())
+    monkeypatch.setattr("analyst.steer.thread_lock", lambda thread_id: _NoLock())
     inner = InMemoryStore()
     store = _YieldingStore(inner)
     ns = inbox_namespace("t-race")
@@ -524,8 +532,8 @@ def test_queued_run_gets_the_runs_context(monkeypatch):
     )
     assert len(calls) == 1
     assert calls[0]["multitask_strategy"] == "enqueue"
-    assert "config" not in calls[0]
-    assert calls[0]["context"] == {
+    assert "context" not in calls[0]
+    assert _context(calls[0]) == {
         "dataset": "events",
         "cutoff": "2024-01-31",
         "model": "openai:gpt-6-luna",
@@ -957,7 +965,7 @@ def test_item_that_failed_to_queue_keeps_its_context(monkeypatch):
     queue(narrow)
     calls = _patch_client(monkeypatch)
     queue(CTX)
-    assert [c["context"]["cutoff"] for c in calls] == ["2024-01-31"]
+    assert [_context(c)["cutoff"] for c in calls] == ["2024-01-31"]
 
 
 def test_dropping_a_returned_steer_keeps_the_summary_cutoff_on_its_message(monkeypatch):
@@ -997,3 +1005,357 @@ def test_dropping_a_returned_steer_keeps_the_summary_cutoff_on_its_message(monke
     event = out["_summarization_event"]
     first_kept = out["messages"][event["cutoff_index"]]
     assert isinstance(first_kept, AIMessage) and first_kept.tool_calls
+
+
+# --- W3a-R4: inbox-backed queued questions ------------------------------------
+
+
+def _queue_item(
+    item_id: str,
+    text: str,
+    created_at: str,
+    context: dict | None = None,
+) -> dict:
+    return {
+        "id": item_id,
+        "text": text,
+        "created_at": created_at,
+        "mode": "queue",
+        "context": context
+        or {
+            "dataset": "events",
+            "cutoff": "2024-01-31",
+            "model": "p:m1",
+            "background": False,
+        },
+    }
+
+
+def _put_queued(
+    store: InMemoryStore,
+    thread_id: str,
+    item_id: str,
+    text: str,
+    created_at: str,
+    context: dict | None = None,
+) -> None:
+    store.put(
+        inbox_namespace(thread_id),
+        item_id,
+        _queue_item(item_id, text, created_at, context),
+    )
+
+
+def test_queued_question_not_drained_and_ignored_by_left_by_earlier_runs(monkeypatch):
+    """SteerInbox never drains mode='queue' and left_by_earlier_runs ignores it."""
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+    thread_id = "t-q-nodrain"
+    _put_queued(store, thread_id, "qq1", "Follow-up question", "2026-11-25T00:00:01+00:00")
+
+    left = asyncio.run(steer.left_by_earlier_runs(store, thread_id, "q-open"))
+    assert "qq1" not in left
+
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("query_metrics", COUNT, "c1")),
+            answer_turn("Answered first.", []),
+        ]
+    )
+    graph = _graph(model, store)
+    asyncio.run(
+        graph.ainvoke(
+            {"messages": [HumanMessage("first question", id="q-open")]},
+            {"configurable": {"thread_id": thread_id, "dataset": "events"}},
+            context=CTX,
+        )
+    )
+    # Never injected into the running turn as a steer.
+    assert not any(
+        isinstance(m, HumanMessage) and m.id == "qq1"
+        for seen in model.seen
+        for m in seen
+    )
+    # Started as its own run at the end of the turn, under its own context, with source=queue and no late-steer note.
+    assert len(calls) == 1
+    started = calls[0]
+    msg = started["input"]["messages"][0]
+    assert msg["id"] == "qq1"
+    assert msg["content"] == "Follow-up question"
+    assert msg["additional_kwargs"] == {"source": "queue"}
+    assert _context(started) == {
+        "dataset": "events",
+        "cutoff": "2024-01-31",
+        "model": "p:m1",
+        "background": False,
+        "question_id": None,
+    }
+    assert store.search(inbox_namespace(thread_id)) == []
+
+
+def test_queued_question_does_not_start_while_ask_user_is_open(monkeypatch):
+    """A queued question waits in the inbox while the turn pauses on ask_user."""
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+    thread_id = "t-q-ask"
+    _put_queued(store, thread_id, "qq1", "Next question", "2026-11-25T00:00:01+00:00")
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("ask_user", {"questions": [CHOICE_QUESTION]}, "ask1")),
+            answer_turn("Answered with revenue.", []),
+        ]
+    )
+    graph = _graph(model, store, checkpointer=InMemorySaver())
+    cfg = {"configurable": {"thread_id": thread_id, "dataset": "events"}}
+
+    paused = asyncio.run(
+        graph.ainvoke({"messages": [HumanMessage("how is it?", id="q1")]}, cfg, context=CTX)
+    )
+    assert paused.get("__interrupt__")
+    assert calls == []
+    assert [i.key for i in store.search(inbox_namespace(thread_id))] == ["qq1"]
+
+    # After the user answers and the turn finishes, deliver_leftovers starts qq1.
+    resumed = asyncio.run(
+        graph.ainvoke(Command(resume={"answers": {"q1": "revenue"}}), cfg, context=CTX)
+    )
+    assert "__interrupt__" not in resumed
+    assert _queued_ids(calls) == ["qq1"]
+    assert store.search(inbox_namespace(thread_id)) == []
+
+
+def test_deliver_leftovers_starts_only_one_run_late_steers_before_queued_oldest_first(monkeypatch):
+    """Starts one run per turn end: late steers first, then queued questions, oldest first."""
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+    thread_id = "t-q-one"
+    _put_queued(store, thread_id, "qq1", "First queued", "2026-11-25T00:00:01+00:00")
+    _put_queued(store, thread_id, "qq2", "Second queued", "2026-11-25T00:00:02+00:00")
+
+    def leave_two_steers(messages):
+        del messages
+        _put(store, thread_id, "s1", "First late steer", "2026-11-25T00:00:03+00:00", "q1")
+        _put(store, thread_id, "s2", "Second late steer", "2026-11-25T00:00:04+00:00", "q1")
+        return answer_turn("A1.", [])
+
+    model = ScriptedModel(
+        script=[leave_two_steers, answer_turn("A2.", []), answer_turn("A3.", []), answer_turn("A4.", [])]
+    )
+    graph = _graph(model, store, checkpointer=InMemorySaver())
+    cfg = {"configurable": {"thread_id": thread_id, "dataset": "events"}}
+
+    # Turn 1 ends -> starts ONLY s1; s2 is preserved as queued with late-steer note; qq1, qq2 stay.
+    asyncio.run(graph.ainvoke({"messages": [HumanMessage("q1", id="q1")]}, cfg, context=CTX))
+    assert _queued_ids(calls) == ["s1"]
+    assert calls[0]["input"]["messages"][0]["additional_kwargs"] == {
+        "source": "queue",
+        "note": "arrived after the answer",
+    }
+    remaining = {i.key: i.value for i in store.search(inbox_namespace(thread_id))}
+    assert set(remaining) == {"s2", "qq1", "qq2"}
+    assert remaining["s2"]["mode"] == "queue"
+    assert remaining["s2"]["note"] == "arrived after the answer"
+
+    # Turn 2 (s1) ends -> starts ONLY s2 (late steer before qq1 even though qq1 is older!).
+    asyncio.run(
+        graph.ainvoke(
+            {"messages": [HumanMessage("First late steer", id="s1", additional_kwargs={"source": "queue", "note": "arrived after the answer"})]},
+            cfg,
+            context=CTX,
+        )
+    )
+    assert _queued_ids(calls) == ["s1", "s2"]
+    assert calls[1]["input"]["messages"][0]["additional_kwargs"] == {
+        "source": "queue",
+        "note": "arrived after the answer",
+    }
+
+    # Turn 3 (s2) ends -> starts ONLY qq1.
+    asyncio.run(
+        graph.ainvoke(
+            {"messages": [HumanMessage("Second late steer", id="s2", additional_kwargs={"source": "queue", "note": "arrived after the answer"})]},
+            cfg,
+            context=CTX,
+        )
+    )
+    assert _queued_ids(calls) == ["s1", "s2", "qq1"]
+    assert calls[2]["input"]["messages"][0]["additional_kwargs"] == {"source": "queue"}
+
+    # Turn 4 (qq1) ends -> starts ONLY qq2.
+    asyncio.run(
+        graph.ainvoke(
+            {"messages": [HumanMessage("First queued", id="qq1", additional_kwargs={"source": "queue"})]},
+            cfg,
+            context=CTX,
+        )
+    )
+    assert _queued_ids(calls) == ["s1", "s2", "qq1", "qq2"]
+    assert store.search(inbox_namespace(thread_id)) == []
+
+
+def test_queued_question_put_back_with_mode_and_context_on_create_failure(monkeypatch):
+    """A failed runs.create restores the queued question intact with mode='queue' and its context."""
+    store = InMemoryStore()
+    thread_id = "t-q-fail"
+    ctx = {"dataset": "events", "cutoff": "2024-02-29", "model": "p:m2", "background": True}
+    _put_queued(store, thread_id, "qq1", "Queued one", "2026-11-25T00:00:01+00:00", ctx)
+    _put_queued(store, thread_id, "qq2", "Queued two", "2026-11-25T00:00:02+00:00", ctx)
+
+    _patch_client(monkeypatch, fail=True)
+    asyncio.run(queue_remaining(store, thread_id, "q1", configurable={}, context=CTX))
+    saved = {i.key: i.value for i in store.search(inbox_namespace(thread_id))}
+    assert set(saved) == {"qq1", "qq2"}
+    assert saved["qq1"]["mode"] == "queue"
+    assert saved["qq1"]["context"] == ctx
+
+    # Next attempt succeeds and starts qq1 first under its original context.
+    calls = _patch_client(monkeypatch)
+    asyncio.run(queue_remaining(store, thread_id, "q1", configurable={}, context=CTX))
+    assert _queued_ids(calls) == ["qq1"]
+    assert _context(calls[0]) == {**ctx, "question_id": None}
+    assert [i.key for i in store.search(inbox_namespace(thread_id))] == ["qq2"]
+
+
+def test_queued_question_starts_after_background_notification_turn_with_no_turn_id(monkeypatch):
+    """When turn_id is None (e.g. a woken notification run), queued questions still start."""
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+    thread_id = "t-q-wake"
+    _put_queued(store, thread_id, "qq1", "Queued after wake", "2026-11-25T00:00:01+00:00")
+    asyncio.run(queue_remaining(store, thread_id, None, configurable={}, context=CTX))
+    assert _queued_ids(calls) == ["qq1"]
+    assert store.search(inbox_namespace(thread_id)) == []
+
+
+@pytest.mark.parametrize("leftover", ["resumed run stopped", "resumed run failed", "never answered"])
+@pytest.mark.parametrize("source", ["user", "queue", "notification"])
+def test_a_plain_run_starts_cleanly_over_a_leftover_ask(monkeypatch, leftover, source):
+    """What ``runs.create`` does: new input on a thread that still lists the old ask.
+
+    The Agent Server turns input into the ask's answer only for the ``run.start``
+    command (langgraph_api/event_streaming/service.py, ``_create_or_resume_run``).
+    A run created over REST gets the input as it is, and the graph drops the ask.
+    """
+    _patch_client(monkeypatch)
+
+    class Slow(ScriptedModel):
+        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+            if leftover == "resumed run stopped" and isinstance(messages[-1], ToolMessage):
+                reached.set()
+                await asyncio.sleep(30)
+            return self._generate(messages)
+
+    script = [_ask_turn()]
+    if leftover == "resumed run failed":
+        script.append(provider_down)
+    model = Slow(script=[*script, answer_turn("Second.", [])])
+    graph = _graph(model, InMemoryStore(), checkpointer=InMemorySaver())
+    reached = asyncio.Event()
+
+    async def go():
+        await _start(graph)
+        if leftover != "never answered":
+            resume = Command(resume={"answers": {"q1": "revenue"}})
+            task = asyncio.create_task(graph.ainvoke(resume, CFG, context=CTX))
+            if leftover == "resumed run stopped":
+                await reached.wait()
+                task.cancel()
+            with pytest.raises((asyncio.CancelledError, ProviderDown)):
+                await task
+        # the ask is still listed, so a run.start here would answer it
+        assert (await graph.aget_state(CFG)).interrupts
+        extra = {
+            "user": {},
+            "queue": {"source": "queue"},
+            "notification": {"lc_source": "async_subagent"},
+        }[source]
+        message = HumanMessage("Fresh question", id="q2", additional_kwargs=extra)
+        out = await graph.ainvoke({"messages": [message]}, CFG, context=CTX)
+        return out, await graph.aget_state(CFG)
+
+    out, state = asyncio.run(go())
+    assert "__interrupt__" not in out
+    assert not state.interrupts and not state.next
+    fresh = [m for m in out["messages"] if m.id == "q2"]
+    assert [m.type for m in fresh] == ["human"]
+    assert model.seen[-1][-1].id == "q2" or any(m.id == "q2" for m in model.seen[-1])
+    assert not any(isinstance(m, ToolMessage) and "Fresh question" in str(m.content)
+                   for m in out["messages"])
+    assert out["answer"].narrative == "Second."
+
+
+def _refuse(monkeypatch, *refused: str, delay: float = 0) -> tuple[list[str], asyncio.Event]:
+    """A server that refuses some items; the started ids, and an event for the first try."""
+    started: list[str] = []
+    tried = asyncio.Event()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        tried.set()
+        await asyncio.sleep(delay)
+        item_id = json.loads(request.content)["input"]["messages"][0]["id"]
+        if item_id in refused:
+            return httpx.Response(422, json={"detail": "no"})
+        started.append(item_id)
+        return httpx.Response(200, json={"run_id": "r"})
+
+    client = LangGraphClient(
+        httpx.AsyncClient(base_url="http://server", transport=httpx.MockTransport(handle))
+    )
+    monkeypatch.setattr("analyst.steer.queue_client", lambda: client)
+    return started, tried
+
+
+def test_a_queued_item_that_fails_does_not_hold_back_the_next(monkeypatch):
+    started, _ = _refuse(monkeypatch, "qq1")
+    store = InMemoryStore()
+    for n in (1, 2):
+        _put_queued(store, "t-drain", f"qq{n}", "x", f"2026-11-25T00:00:0{n}+00:00")
+    asyncio.run(queue_remaining(store, "t-drain", "q", configurable={}, context=CTX))
+    assert started == ["qq2"]
+    assert list(_inbox(store)) == ["qq1"]
+
+
+def test_a_queued_item_the_thread_already_has_is_dropped_at_the_end_of_a_turn(monkeypatch):
+    """It ran and failed, and its item was put back: it must not run again."""
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+    model = ScriptedModel(script=[provider_down, answer_turn("ok", [])])
+    graph = _graph(model, store, checkpointer=InMemorySaver())
+    with pytest.raises(ProviderDown):
+        asyncio.run(_start(graph, "queued one", "qq1"))
+    _put_queued(store, "t-drain", "qq1", "queued one", "2026-11-25T00:00:01+00:00")
+    _put_queued(store, "t-drain", "qq2", "queued two", "2026-11-25T00:00:02+00:00")
+    asyncio.run(_start(graph, "other", "q2"))
+    assert _queued_ids(calls) == ["qq2"]
+    assert _inbox(store) == {}
+
+
+def test_stop_while_queueing_does_not_strand_the_other_late_steers(monkeypatch):
+    store = InMemoryStore()
+    for n in (1, 2):
+        _put(store, "t-drain", f"s{n}", "x", f"2026-11-25T00:00:0{n}+00:00", "q")
+
+    async def go():
+        started, tried = _refuse(monkeypatch, delay=0.05)
+        task = asyncio.create_task(
+            queue_remaining(store, "t-drain", "q", configurable={}, context=CTX)
+        )
+        await tried.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.2)
+        return started
+
+    assert asyncio.run(go()) == ["s1"]
+    assert {k: v["mode"] for k, v in _inbox(store).items()} == {"s2": "queue"}
+
+
+def test_queued_question_gets_the_default_background_not_the_ending_runs(monkeypatch):
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+    sent = {"dataset": "events", "cutoff": None, "model": "p:m1"}  # as the page writes it
+    _put_queued(store, "t-drain", "qq1", "x", "2026-11-25T00:00:01+00:00", sent)
+    ending = AnalystContext(dataset="events", background=False)
+    asyncio.run(queue_remaining(store, "t-drain", "q", configurable={}, context=ending))
+    assert _context(calls[0])["background"] is True

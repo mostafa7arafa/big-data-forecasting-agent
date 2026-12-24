@@ -5,7 +5,6 @@
 import { mount } from "@vue/test-utils";
 import { describe, expect, it } from "vitest";
 import Composer from "../../app/components/chat/Composer.vue";
-import { strategyOf } from "../../app/composables/useAgent";
 
 const button = (w: ReturnType<typeof mount>, name: string) => {
   const b = w.findAll("button").find((x) => x.text() === name);
@@ -89,12 +88,6 @@ describe("Composer", () => {
     expect(w.text()).toContain("Waiting for the server's datasets and models.");
   });
 
-  it("maps queue to enqueue; steer is not an interrupt strategy", () => {
-    expect(strategyOf("steer")).toBeUndefined();
-    expect(strategyOf("queue")).toBe("enqueue");
-    expect(strategyOf("new")).toBeUndefined();
-  });
-
   it("supports controlled modelValue so restored steer text appears in the input and clears on send", async () => {
     const w = mount(Composer, { props: { busy: false, modelValue: "only region C" } });
     const input = w.find("textarea");
@@ -102,5 +95,17 @@ describe("Composer", () => {
     await input.trigger("keydown", { key: "Enter" });
     expect(w.emitted("submit")).toEqual([["only region C", "new"]]);
     expect(w.emitted("update:modelValue")).toEqual([[""]]);
+  });
+
+  it("while waiting on an agent question, shows the waiting placeholder and Send, Queue and Stop", async () => {
+    const w = mount(Composer, { props: { busy: false, waiting: true, canStop: true } });
+    const input = w.find("textarea");
+    expect(input.attributes("placeholder")).toBe("Answer above, or tell the agent something else…");
+    expect(names(w)).toEqual(["Send", "Queue", "Stop"]);
+    await input.setValue("Actually use revenue");
+    await input.trigger("keydown", { key: "Enter" });
+    expect(w.emitted("submit")).toEqual([["Actually use revenue", "new"]]);
+    await button(w, "Stop").trigger("click");
+    expect(w.emitted("stop")).toHaveLength(1);
   });
 });

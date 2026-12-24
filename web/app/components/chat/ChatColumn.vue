@@ -10,6 +10,7 @@ import Swarm from "../swarm/Swarm.vue";
 import PanelHeading from "../survey/PanelHeading.vue";
 import SurveyMark from "../survey/SurveyMark.vue";
 import type { LiveText } from "../../lib/live";
+import type { Question, QuestionAnswers, WaitingQuestion } from "../../lib/questions";
 import { questionTagOf, type Turn, type Verification } from "../../lib/turns";
 import { swarmStateFor } from "../../lib/swarm/states";
 
@@ -37,8 +38,12 @@ const props = defineProps<{
   events?: readonly unknown[];
   /** Earlier turns were summarised (compaction): a quiet marker stands for them. */
   compacted?: boolean;
+  /** Open ask_user question waiting on the latest turn. */
+  waiting?: WaitingQuestion | null;
+  /** Locked question card while a response/skip is in flight. */
+  answering?: { interruptId: string; questions: Question[] | null; answers: QuestionAnswers | null } | null;
 }>();
-const emit = defineEmits<{ select: [index: number] }>();
+const emit = defineEmits<{ select: [index: number]; respond: [answers: QuestionAnswers]; skip: [] }>();
 
 const mark = (label: Verification["label"], reason: string): Verification => ({
   label, reason, off_model_tools: [], problems: [],
@@ -208,7 +213,11 @@ watch(
         :events="i === streamingIndex ? events : undefined"
         :revealable="revealable"
         :selected="selected === i || (selected == null && i === lastIndex)"
+        :waiting="i === lastIndex ? waiting : null"
+        :answering="i === lastIndex ? answering : null"
         @select="emit('select', i)"
+        @respond="(a) => emit('respond', a)"
+        @skip="emit('skip')"
       />
     </template>
 

@@ -7,7 +7,7 @@ import { flushPromises, mount } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defineComponent, h as render, ref, shallowRef } from "vue";
 
-const h = vi.hoisted(() => ({ stream: null as any }));
+const h = vi.hoisted(() => ({ stream: null as any, listThreads: vi.fn(async (): Promise<unknown[]> => []) }));
 
 vi.mock("@langchain/vue", async () => {
   const { shallowRef: sr } = await import("vue");
@@ -21,7 +21,7 @@ vi.mock("@langchain/vue", async () => {
 vi.mock("@langchain/langgraph-sdk", () => ({
   Client: class {
     threads = {
-      search: async () => [],
+      search: h.listThreads,
       create: async (p: { metadata: Record<string, unknown> }) => ({ thread_id: "t1", created_at: "2026-11-16T00:00:00Z", metadata: p.metadata }),
       getState: async () => ({ values: { messages: [], trace: [] } }),
       get: async () => ({}),
@@ -31,6 +31,7 @@ vi.mock("@langchain/langgraph-sdk", () => ({
 }));
 
 import Index from "../../app/pages/index.vue";
+import ThreadRail from "../../app/components/shell/ThreadRail.vue";
 import Composer from "../../app/components/chat/Composer.vue";
 import BackgroundTray from "../../app/components/tray/BackgroundTray.vue";
 import { resetMeta } from "../../app/composables/useMeta";
@@ -126,6 +127,21 @@ describe("index page", () => {
     const [input, options] = h.stream.submit.mock.calls[0];
     expect(input.messages[0]).toMatchObject({ type: "human", content: "Show me the background result." });
     expect(input.messages[0].additional_kwargs).toBeUndefined();
-    expect("multitaskStrategy" in options).toBe(false);
+    expect(options.multitaskStrategy).toBe("reject");
+  });
+
+  it("the rail's list is read again when a run ends and when another thread is chosen", async () => {
+    const w = mountPage();
+    await flushPromises();
+    h.listThreads.mockClear();
+    h.stream.isLoading.value = true;
+    await flushPromises();
+    expect(h.listThreads).not.toHaveBeenCalled();
+    h.stream.isLoading.value = false;
+    await flushPromises();
+    expect(h.listThreads).toHaveBeenCalledTimes(1);
+    w.findComponent(ThreadRail).vm.$emit("select", "t2");
+    await flushPromises();
+    expect(h.listThreads).toHaveBeenCalledTimes(2);
   });
 });

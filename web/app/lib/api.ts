@@ -1,4 +1,4 @@
-// HTTP client for the backend's /meta, /charts, /geo and /feedback routes.
+// HTTP client for the backend's /meta, /charts, /geo, /feedback and /threads routes.
 
 import { parsePayload, type ChartPayload, type RevealPayload } from "./payload";
 
@@ -30,6 +30,11 @@ export type Meta = {
   default_model: string;
 };
 export type FeedbackItem = { thread_id: string; run_id: string; rating: "up" | "down"; correction?: string | null };
+
+/** What POST /threads/{id}/queue/next did (src/analyst/thread_queue.py). */
+export type NextQueued = { status: "started" | "busy" | "waiting" | "empty" | "failed"; id: string | null };
+/** What POST /threads/{id}/question/close did. */
+export type ClosedQuestion = "closed" | "clear" | "busy" | "waiting";
 
 /** "full" for an uncut dataset, else the ISO date of the cutoff. */
 export function segmentOf(cutoff: string | null): string {
@@ -70,7 +75,18 @@ export function api(baseUrl: string) {
     }
   }
 
+  async function postJson(path: string): Promise<unknown> {
+    return (await request(path, { method: "POST" })).json();
+  }
+
   return {
+    /** Start the thread's oldest queued question, unless a run or a question is open. */
+    nextQueued: (threadId: string) => postJson(`/threads/${enc(threadId)}/queue/next`) as Promise<NextQueued>,
+    /** Drop the question the thread waits on; with `leftover`, only one nobody waits on any more. */
+    async closeQuestion(threadId: string, leftover = false): Promise<ClosedQuestion> {
+      const path = `/threads/${enc(threadId)}/question/close${leftover ? "?leftover=true" : ""}`;
+      return ((await postJson(path)) as { status: ClosedQuestion }).status;
+    },
     meta: () => getJson("/meta") as Promise<Meta>,
     async chart(
       dataset: string,

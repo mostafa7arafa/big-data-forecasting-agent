@@ -20,4 +20,18 @@ describe("ThreadRail", () => {
     await items[1]!.trigger("click");
     expect(w.emitted("select")).toEqual([["b"]]);
   });
+
+  it("shows waiting for you on a thread that is waiting for an answer", () => {
+    const w = mount(ThreadRail, {
+      props: {
+        threads: [
+          { id: "a", title: "Open question", cutoff: null, model: "M", waiting: true },
+          { id: "b", title: "Idle thread", cutoff: null, model: "M", waiting: false },
+        ],
+      },
+    });
+    const items = w.findAll(".thread-rail__item");
+    expect(items[0]!.text()).toContain("waiting for you");
+    expect(items[1]!.text()).not.toContain("waiting for you");
+  });
 });

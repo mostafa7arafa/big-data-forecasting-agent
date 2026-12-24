@@ -1,6 +1,7 @@
 // Turns out of thread messages (as the LangGraph JS SDK delivers them) and trace records.
 
 import type { RunTrace } from "./trace";
+import { normalizeArtifactAnswers, parseAskedQuestions, type Asked, type Question } from "./questions";
 
 export type Claim = {
   text: string;
@@ -28,6 +29,10 @@ export type Message = {
   type: string;
   content: string | { type?: string; text?: string }[] | null;
   id?: string;
+  name?: string;
+  tool_call_id?: string;
+  status?: string;
+  artifact?: unknown;
   additional_kwargs?: Record<string, unknown>;
   tool_calls?: unknown[];
 };
@@ -68,6 +73,8 @@ export type Turn = {
   note?: string;
   /** Steers attached to this turn, in the order sent. */
   steers: Steer[];
+  /** Settled ask_user interactions in this turn, in order (open ones are not included). */
+  asked?: Asked[];
   answer: Answer | null;
   trace: RunTrace | null;
   interrupted: boolean;
@@ -177,6 +184,7 @@ const CHIP = /\n\n(?:Verified|Not verified)[^\n]*$/;
 export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
   const turns: Turn[] = [];
   let cur: Turn | null = null;
+  let pendingAsks = new Map<string, Question[]>();
   // The backend (graph.py `compact`) saves one interrupted record (interrupted, no run id)
   // at the start of every run that follows an unanswered run, in thread order. A run
   // boundary after an unanswered turn consumes one; a notification that deepagents
@@ -196,6 +204,7 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
       // question was summarised away attach to nothing.
       if (isCompactionSummary(m)) {
         cur = null;
+        pendingAsks = new Map();
         continue;
       }
       // A background task's notification opens its result turn; its text is for the model.
@@ -212,7 +221,8 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
             continue;
           }
         }
-        cur = { id: idFor(m), question: "", origin: "asked", steers: [], answer: null, trace: null, interrupted: false, runId: null, taskId };
+        cur = { id: idFor(m), question: "", origin: "asked", steers: [], asked: [], answer: null, trace: null, interrupted: false, runId: null, taskId };
+        pendingAsks = new Map();
         turns.push(cur);
         continue;
       }
@@ -242,15 +252,38 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
         origin,
         ...(note ? { note } : {}),
         steers: [],
+        asked: [],
         answer: null,
         trace: null,
         interrupted: false,
         runId: null,
       };
+      pendingAsks = new Map();
       turns.push(cur);
       continue;
     }
-    if (m.type !== "ai" || !cur || (m.tool_calls?.length ?? 0) > 0) continue;
+    if (m.type === "tool") {
+      if (cur && typeof m.tool_call_id === "string" && pendingAsks.has(m.tool_call_id)) {
+        const questions = pendingAsks.get(m.tool_call_id)!;
+        pendingAsks.delete(m.tool_call_id);
+        if (m.status !== "error") {
+          const answers = normalizeArtifactAnswers(m.artifact);
+          cur.asked = [...(cur.asked ?? []), { questions, answers }];
+        }
+      }
+      continue;
+    }
+    if (m.type !== "ai" || !cur) continue;
+    if ((m.tool_calls?.length ?? 0) > 0) {
+      for (const rawCall of m.tool_calls ?? []) {
+        if (!rawCall || typeof rawCall !== "object") continue;
+        const tc = rawCall as { name?: unknown; id?: unknown; args?: unknown };
+        if (tc.name !== "ask_user" || typeof tc.id !== "string") continue;
+        const questions = parseAskedQuestions(tc.args);
+        if (questions) pendingAsks.set(tc.id, questions);
+      }
+      continue;
+    }
     const record = m.additional_kwargs?.analyst_answer as Answer | undefined;
     if (record && typeof record === "object") {
       cur.answer = record;

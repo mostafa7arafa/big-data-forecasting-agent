@@ -10,13 +10,15 @@ const props = withDefaults(
   defineProps<{
     /** A run is pending, streaming or settling: Enter queues, Steer and Queue show. */
     busy: boolean;
-    /** A run is streaming, so Stop has something to cancel. */
+    /** The agent is waiting on an ask_user question: Enter steers and skips the question. */
+    waiting?: boolean;
+    /** A run is streaming (or waiting on a question), so Stop has something to cancel. */
     canStop?: boolean;
     disabledReason?: string | null;
     /** Optional controlled draft (per-thread, so Stop can restore steers into the right thread). */
     modelValue?: string;
   }>(),
-  { canStop: true, disabledReason: null, modelValue: undefined },
+  { waiting: false, canStop: true, disabledReason: null, modelValue: undefined },
 );
 const emit = defineEmits<{ submit: [text: string, mode: SubmitMode]; stop: []; "update:modelValue": [value: string] }>();
 
@@ -30,6 +32,12 @@ const draft = computed({
 });
 const empty = computed(() => draft.value.trim() === "");
 const blocked = computed(() => !!props.disabledReason);
+
+const placeholder = computed(() => {
+  if (props.busy) return "Steer the running answer, or queue the next question…";
+  if (props.waiting) return "Answer above, or tell the agent something else…";
+  return "Ask a question about the data…";
+});
 
 function send(mode: SubmitMode) {
   if (empty.value || blocked.value) return;
@@ -45,19 +53,24 @@ function onKey(e: KeyboardEvent) {
 </script>
 
 <template>
-  <form class="composer" :data-busy="busy || undefined" @submit.prevent="send(busy ? 'queue' : 'new')">
+  <form class="composer" :data-busy="busy || undefined" :data-waiting="waiting || undefined" @submit.prevent="send(busy ? 'queue' : 'new')">
     <label class="visually-hidden" for="composer-input">Ask the analyst</label>
     <textarea
       id="composer-input"
       v-model="draft"
       class="composer__input"
       rows="1"
-      :placeholder="busy ? 'Steer the running answer, or queue the next question…' : 'Ask a question about the data…'"
+      :placeholder="placeholder"
       :aria-describedby="disabledReason ? 'composer-why' : undefined"
       @keydown="onKey"
     />
     <template v-if="busy">
       <button type="button" class="composer__btn" :disabled="empty || blocked" @click="send('steer')">Steer</button>
+      <button type="button" class="composer__btn" :disabled="empty || blocked" @click="send('queue')">Queue</button>
+      <button type="button" class="composer__btn composer__btn--stop" :disabled="!canStop" @click="emit('stop')">Stop</button>
+    </template>
+    <template v-else-if="waiting">
+      <button type="submit" class="composer__btn composer__btn--send" :disabled="empty || blocked">Send</button>
       <button type="button" class="composer__btn" :disabled="empty || blocked" @click="send('queue')">Queue</button>
       <button type="button" class="composer__btn composer__btn--stop" :disabled="!canStop" @click="emit('stop')">Stop</button>
     </template>
@@ -105,7 +118,7 @@ function onKey(e: KeyboardEvent) {
 .composer__btn--send { background: var(--ink); color: var(--paper); }
 .composer__btn--send:hover:not(:disabled) { background: var(--ink); opacity: 0.88; }
 .composer__btn--stop { background: var(--ink); color: var(--paper); }
-.composer__btn--stop:hover { background: var(--ink); opacity: 0.88; }
+.composer__btn--stop:hover:not(:disabled) { background: var(--ink); opacity: 0.88; }
 .composer__btn:disabled { border-color: var(--rule); color: var(--ink-2); background: transparent; }
 .composer__why { margin-top: 6px; color: var(--ink-2); font-size: 12.5px; }
 </style>

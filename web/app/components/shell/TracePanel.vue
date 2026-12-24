@@ -30,17 +30,19 @@ const props = withDefaults(
     compactionTrigger?: number | null;
     /** The chosen turn was interrupted. */
     interrupted?: boolean;
+    /** The chosen turn is waiting for the user's answer (clock stops). */
+    waiting?: boolean;
     /** The chosen turn is a background task's result. */
     taskResult?: boolean;
   }>(),
-  { events: () => [], running: false, trace: null, contextWindow: null, compactionTrigger: null, interrupted: false, taskResult: false },
+  { events: () => [], running: false, trace: null, contextWindow: null, compactionTrigger: null, interrupted: false, waiting: false, taskResult: false },
 );
 
-// --- the clock: ticks only during a live run ---
+// --- the clock: ticks only during a live run (stops while waiting for the user) ---
 const now = ref(Date.now());
 let timer: ReturnType<typeof setInterval> | null = null;
 watch(
-  () => props.running,
+  () => props.running && !props.waiting,
   (on) => {
     if (timer) clearInterval(timer);
     timer = null;
@@ -55,7 +57,7 @@ onBeforeUnmount(() => {
 
 const traceEvents = computed(() => traceEventsOf(props.events));
 const source = computed<"live" | "saved" | "kept" | "none">(() => {
-  if (props.running) return "live";
+  if (props.running && !props.waiting) return "live";
   if (props.trace) return "saved";
   return traceEvents.value.length ? "kept" : "none";
 });
@@ -137,6 +139,7 @@ const counters = computed(() => {
 });
 
 const status = computed(() => {
+  if (props.waiting) return "waiting for you";
   switch (source.value) {
     case "live": return "live";
     case "saved": return view.value.interrupted ? "interrupted" : "saved";

@@ -823,6 +823,7 @@ def build_graph(
             thread_id,
             steer_mod.open_turn_id(state["messages"]),
             left=state.get("steers_left") or (),
+            in_thread={str(m.id) for m in state["messages"] if m.id},
             configurable=configurable,
             context=await asyncio.to_thread(_context, runtime, state.get("wake_context")),
             writer=runtime.stream_writer,

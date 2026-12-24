@@ -16,8 +16,10 @@ import Narrative from "./Narrative.vue";
 import Scorecard from "./Scorecard.vue";
 import QueryDetails from "./QueryDetails.vue";
 import FeedbackBar from "./FeedbackBar.vue";
+import QuestionCard from "./QuestionCard.vue";
 import type { ChartPayload, FanData } from "../../lib/payload";
 import type { LiveText } from "../../lib/live";
+import type { Question, QuestionAnswers, WaitingQuestion } from "../../lib/questions";
 import { isNothingToCheck, type Turn } from "../../lib/turns";
 import { swarmStateFor } from "../../lib/swarm/states";
 import { runningStep } from "../../lib/trace";
@@ -43,8 +45,12 @@ const props = defineProps<{
   revealable?: boolean;
   /** The trace panel shows this turn's trace. */
   selected?: boolean;
+  /** Open ask_user question waiting on this turn, if any. */
+  waiting?: WaitingQuestion | null;
+  /** Locked question card while a response/skip for this turn is in flight. */
+  answering?: { interruptId: string; questions: Question[] | null; answers: QuestionAnswers | null } | null;
 }>();
-const emit = defineEmits<{ select: [] }>();
+const emit = defineEmits<{ select: []; respond: [answers: QuestionAnswers]; skip: [] }>();
 
 const loaded = shallowReactive(new Map<string, ChartPayload>());
 const onLoaded = (id: string, p: ChartPayload) => loaded.set(id, p);
@@ -62,6 +68,7 @@ function facetScorecards(p: ChartPayload | undefined): FacetCard[] {
   });
 }
 
+const openCard = computed(() => props.answering ?? props.waiting ?? null);
 const answer = computed(() => props.turn.answer);
 /** The kind of the turn's first chart that has loaded (comparing and heatmap poses). */
 const chartKind = computed<string | null>(() => {
@@ -111,6 +118,25 @@ const interruptedText = computed(() => answer.value?.narrative || props.partial 
         trace
       </button>
     </header>
+
+    <QuestionCard
+      v-for="(asked, idx) in turn.asked ?? []"
+      :key="`asked-${idx}`"
+      :questions="asked.questions"
+      :answers="asked.answers"
+    />
+
+    <!-- One card from the question to its answer, so a failed answer keeps the choices. -->
+    <QuestionCard
+      v-if="openCard"
+      :key="openCard.interruptId"
+      :questions="openCard.questions"
+      :locked="!!answering"
+      :submitted-answers="answering?.answers"
+      :error="answering ? null : waiting?.error"
+      @respond="(a) => emit('respond', a)"
+      @skip="emit('skip')"
+    />
 
     <template v-if="mode === 'streaming'">
       <Markdown v-if="live?.kind === 'narrative'" class="answer__live" :text="live.text" />

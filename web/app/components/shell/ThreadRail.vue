@@ -5,7 +5,7 @@
 // selection; the next question starts one with the top bar's values.
 import PanelHeading from "../survey/PanelHeading.vue";
 
-type RailThread = { id: string; title: string; cutoff?: string | null; model?: string | null };
+type RailThread = { id: string; title: string; cutoff?: string | null; model?: string | null; waiting?: boolean };
 
 defineProps<{ threads: RailThread[]; activeId?: string | null; error?: string | null; loading?: boolean }>();
 defineEmits<{ select: [id: string]; new: [] }>();
@@ -33,6 +33,7 @@ defineEmits<{ select: [id: string]; new: [] }>();
           @click="$emit('select', t.id)"
         >
           <span class="thread-rail__title">{{ t.title }}</span>
+          <span v-if="t.waiting" class="thread-rail__waiting">waiting for you</span>
           <span v-if="t.model !== undefined || t.cutoff !== undefined" class="thread-rail__meta">
             {{ t.cutoff ? `through ${t.cutoff.slice(0, 10)}` : "latest data" }}<template v-if="t.model"> · {{ t.model }}</template>
           </span>
@@ -87,6 +88,13 @@ defineEmits<{ select: [id: string]; new: [] }>();
   line-height: 1.35;
 }
 .thread-rail__meta { color: var(--ink-2); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-rail__waiting {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--water);
+}
 .thread-rail__empty { color: var(--ink-2); font-size: 13px; max-width: 24ch; }
 .thread-rail__error { color: var(--ink); font-size: 12.5px; overflow-wrap: anywhere; }
 </style>

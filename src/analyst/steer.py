@@ -24,17 +24,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from functools import partial
-from typing import Any, NotRequired
+from typing import Any, Literal, NotRequired
 
 from langchain.agents.middleware import AgentMiddleware, AgentState
 from langchain_core.messages import BaseMessage, HumanMessage
 from langgraph.config import get_config, get_stream_writer
 from langgraph.runtime import Runtime
 from langgraph.store.base import BaseStore, Item
+from langgraph_sdk.errors import ConflictError
 
 from analyst.context import AnalystContext
+from analyst.run_options import page_run_options
 from analyst.turns import turn_start_index
 
 logger = logging.getLogger(__name__)
@@ -50,10 +52,16 @@ __all__ = [
     "put_back",
     "queue_client",
     "queue_remaining",
+    "queued_items",
+    "return_held",
+    "run_context",
     "settle",
+    "start_oldest",
+    "thread_lock",
 ]
 
 INBOX = "inbox"
+QUEUE_MODE = "queue"
 QUEUE_NOTE = "arrived after the answer"
 
 # Weak values: a lock stays alive while a claim holds it, and is dropped once
@@ -88,7 +96,9 @@ def queue_client():
     return get_client()
 
 
-def _thread_lock(thread_id: str) -> asyncio.Lock:
+def thread_lock(thread_id: str) -> asyncio.Lock:
+    """The lock around changes to a thread's inbox. Not reentrant: a caller that
+    holds it uses the ``locked`` variants below."""
     lock = _LOCKS.get(thread_id)
     if lock is None:
         lock = asyncio.Lock()
@@ -113,19 +123,29 @@ async def claim(
     the single-process Agent Server. A multi-process deployment needs a
     store-level compare-and-delete (Ruling H1-R3).
     """
+    async with thread_lock(thread_id):
+        return await _claim_locked(store, thread_id, steer_id, before_delete)
+
+
+async def _claim_locked(
+    store: BaseStore,
+    thread_id: str,
+    steer_id: str,
+    before_delete: Callable[[dict], None] | None = None,
+) -> dict | None:
+    """:func:`claim` for a caller that holds the thread's lock."""
     namespace = inbox_namespace(thread_id)
-    async with _thread_lock(thread_id):
-        found = await store.aget(namespace, steer_id)
-        if found is None:
-            return None
-        value = found.value
-        if before_delete is not None and isinstance(value, dict):
-            before_delete(dict(value))
-        await store.adelete(namespace, steer_id)
-        if not isinstance(value, dict):
-            logger.warning("deleted inbox item %s whose value is not a dict", steer_id)
-            return None
-        return dict(value)
+    found = await store.aget(namespace, steer_id)
+    if found is None:
+        return None
+    value = found.value
+    if before_delete is not None and isinstance(value, dict):
+        before_delete(dict(value))
+    await store.adelete(namespace, steer_id)
+    if not isinstance(value, dict):
+        logger.warning("deleted inbox item %s whose value is not a dict", steer_id)
+        return None
+    return dict(value)
 
 
 async def put_back(store: BaseStore, thread_id: str, run: str | None) -> set[str]:
@@ -165,7 +185,17 @@ async def settle(
     earlier run (stopped before its messages were saved, or left at an ask
     nobody answered) goes back to the inbox. ``run`` keeps its own.
     """
-    in_thread = {message.id for message in messages}
+    await _release(store, thread_id, run, {str(m.id) for m in messages if m.id})
+
+
+async def return_held(store: BaseStore, thread_id: str, in_thread: Collection[str]) -> None:
+    """Give back every steer held for a thread that has no run and no open question."""
+    await _release(store, thread_id, None, in_thread)
+
+
+async def _release(
+    store: BaseStore, thread_id: str, run: str | None, in_thread: Collection[str]
+) -> None:
     for held_thread, held_run in list(_HELD):
         if held_thread != thread_id:
             continue
@@ -235,10 +265,16 @@ def _item_turn_id(value: Mapping[str, Any] | Any) -> str | None:
     return turn_id if isinstance(turn_id, str) and turn_id else None
 
 
+def _is_queued_question(value: Mapping[str, Any] | Any) -> bool:
+    """True for a question queued in the inbox (mode == 'queue', Ruling W3a-R4)."""
+    return isinstance(value, Mapping) and value.get("mode") == QUEUE_MODE
+
+
 def _belongs_to_turn(value: Mapping[str, Any] | Any, turn_id: str | None) -> bool:
-    """True only for an item tagged with this turn's question id and never returned."""
+    """True only for a steer tagged with this turn's question id and never returned."""
     return (
         turn_id is not None
+        and not _is_queued_question(value)
         and _item_turn_id(value) == turn_id
         and _RETURNED not in value
     )
@@ -282,7 +318,7 @@ class SteerInbox(AgentMiddleware):
         turn_id = open_turn_id(list(messages_in or ()))
         run = state.get("run_start_id")
         left = state.get("steers_left") or ()
-        context = _run_context(runtime.context)
+        context = run_context(runtime.context)
 
         def hold(key: str, value: dict) -> None:
             _HELD.setdefault((thread_id, run), {})[key] = {**value, _RETURNED: context}
@@ -304,7 +340,7 @@ class SteerInbox(AgentMiddleware):
         return {"messages": messages}
 
 
-def _run_context(ctx: AnalystContext) -> dict[str, Any]:
+def run_context(ctx: AnalystContext) -> dict[str, Any]:
     """The run's context as JSON for a queued run.
 
     ``question_id`` is empty because it names this run's question, and the
@@ -324,6 +360,28 @@ def _assistant_id(configurable: Mapping[str, Any]) -> str:
     return str(assistant)
 
 
+def _item_context(
+    value: Mapping[str, Any], fallback: dict[str, Any]
+) -> dict[str, Any]:
+    """Resolve the JSON run context stored on a queued item or returned steer.
+
+    The page leaves ``background`` out, as it does when it submits a question
+    itself, so a queued question gets the default and not the ending run's value.
+    """
+    stored = value.get("context") if _is_queued_question(value) else value.get(_RETURNED)
+    if isinstance(stored, Mapping):
+        if _is_queued_question(value):
+            fallback = {**fallback, "background": AnalystContext.background}
+        return {
+            "dataset": stored.get("dataset", fallback["dataset"]),
+            "cutoff": stored.get("cutoff", fallback["cutoff"]),
+            "model": stored.get("model", fallback["model"]),
+            "background": bool(stored.get("background", fallback["background"])),
+            "question_id": None,
+        }
+    return fallback
+
+
 async def _enqueue_one(
     client: Any,
     store: BaseStore,
@@ -333,73 +391,95 @@ async def _enqueue_one(
     assistant_id: str,
     context: dict[str, Any],
     writer: Callable[[Any], None] | None,
-) -> None:
-    value = await claim(store, thread_id, key)
+    locked: bool = False,
+) -> Literal["started", "missing", "failed", "busy"]:
+    """Create one item's run and take the item out of the inbox.
+
+    A run that is ending claims the item first, and its next run waits behind it.
+    ``locked`` is for a thread without a run, whose lock the caller holds: the run
+    is created first, so a process killed in between leaves the item, which is
+    dropped once the thread has its question (:func:`start_oldest`). ``busy``: a
+    run got in first, and the new one would have cancelled a question it asks.
+    """
+    if locked:
+        found = await store.aget(inbox_namespace(thread_id), key)
+        value = found.value if found is not None else None
+    else:
+        value = await claim(store, thread_id, key)
     if not value:
-        return
-    steer_id = str(value.get("id") or key)
+        return "missing"
+    item_id = str(value.get("id") or key)
     text = value.get("text")
+    is_queued = _is_queued_question(value)
+    raw_note = value.get("note") if is_queued else QUEUE_NOTE
+    note = raw_note if isinstance(raw_note, str) and raw_note else None
+    additional_kwargs: dict[str, Any] = {"source": "queue"}
+    if note is not None:
+        additional_kwargs["note"] = note
     payload = {
         "messages": [
             {
                 "role": "user",
                 "content": text if isinstance(text, str) else "",
-                "id": steer_id,
-                "additional_kwargs": {"source": "queue", "note": QUEUE_NOTE},
+                "id": item_id,
+                "additional_kwargs": additional_kwargs,
             }
         ]
     }
-    context = value.get(_RETURNED) or context
+    item_context = _item_context(value, context)
     try:
-        # The server rejects a run that sets both context and configurable.
         await client.runs.create(
             thread_id,
             assistant_id,
             input=payload,
-            context=context,
-            multitask_strategy="enqueue",
+            multitask_strategy="reject" if locked else "enqueue",
+            **page_run_options(item_context),
         )
-    except Exception:
-        logger.exception("failed to queue steer %s", steer_id)
+    except Exception as exc:
+        if locked and isinstance(exc, ConflictError):
+            return "busy"
+        logger.exception("failed to queue inbox item %s", item_id)
+        if locked:
+            return "failed"  # it never left the inbox
+        restored = dict(value) if is_queued else {**value, _RETURNED: item_context}
         try:
-            await store.aput(
-                inbox_namespace(thread_id), key, {**value, _RETURNED: context}
-            )
+            await store.aput(inbox_namespace(thread_id), key, restored)
         except Exception:
-            logger.exception("failed to restore steer %s to the inbox", steer_id)
-        return
-    _emit({"type": "steer", "id": steer_id, "status": "queued"}, writer)
+            logger.exception("failed to restore inbox item %s", item_id)
+        return "failed"
+    if locked:
+        try:
+            await store.adelete(inbox_namespace(thread_id), key)
+        except Exception:
+            logger.exception("failed to delete the started inbox item %s", item_id)
+    if note == QUEUE_NOTE:
+        _emit({"type": "steer", "id": item_id, "status": "queued"}, writer)
+    return "started"
 
 
-async def _enqueue(
+async def _promote_late_steers(
     store: BaseStore,
     thread_id: str,
     items: Sequence[Item],
-    *,
-    configurable: Mapping[str, Any],
-    context: AnalystContext,
-    writer: Callable[[Any], None] | None = None,
+    context: dict[str, Any],
 ) -> None:
-    """Claim each item and start one enqueued run. A failed create puts it back.
-
-    Each item is shielded from cancellation, so a Stop leaves it either in the
-    inbox or queued, never neither or both.
-    """
-    if not items:
-        return
-    client = queue_client()
+    """Convert remaining late steers of the ending turn into queued items so the next
+    turn starts them in order instead of stranding them (Ruling W3a-R4)."""
+    namespace = inbox_namespace(thread_id)
     for item in items:
-        await asyncio.shield(
-            _enqueue_one(
-                client,
-                store,
-                thread_id,
-                item.key,
-                assistant_id=_assistant_id(configurable),
-                context=_run_context(context),
-                writer=writer,
-            )
-        )
+        async with thread_lock(thread_id):
+            found = await store.aget(namespace, item.key)
+            if found is None or not isinstance(found.value, Mapping):
+                continue
+            if _is_queued_question(found.value):
+                continue
+            promoted = {
+                **found.value,
+                "mode": QUEUE_MODE,
+                "note": QUEUE_NOTE,
+                "context": _item_context(found.value, context),
+            }
+            await store.aput(namespace, item.key, promoted)
 
 
 async def left_by_earlier_runs(
@@ -408,14 +488,69 @@ async def left_by_earlier_runs(
     """Inbox keys the starting run must leave alone.
 
     Call it after :func:`settle`. ``turn_id`` is the run's own turn; None (a
-    woken run) leaves everything that is already there, even a steer for the
-    question that is still the latest one. Includes held steers of earlier runs
-    that could not be written back yet.
+    woken run) leaves every steer that is already there, even a steer for the
+    question that is still the latest one. Queued questions (``mode == 'queue'``)
+    are ignored here so ``deliver_leftovers`` can start them when the turn ends.
+    Includes held steers of earlier runs that could not be written back yet.
     """
     pending = await _pending(store, thread_id)
-    left = [i.key for i in pending if not _belongs_to_turn(i.value, turn_id)]
+    left = [
+        i.key
+        for i in pending
+        if not _is_queued_question(i.value) and not _belongs_to_turn(i.value, turn_id)
+    ]
     held = [key for (thread, _), items in _HELD.items() if thread == thread_id for key in items]
     return [*left, *held]
+
+
+async def queued_items(store: BaseStore, thread_id: str) -> list[Item]:
+    """Queued items in the order they start: promoted late steers, then questions."""
+    items = [i for i in await _pending(store, thread_id) if _is_queued_question(i.value)]
+    items.sort(key=lambda i: i.value.get("note") != QUEUE_NOTE)
+    return items
+
+
+async def start_oldest(
+    client: Any,
+    store: BaseStore,
+    thread_id: str,
+    items: Sequence[Item],
+    *,
+    in_thread: Collection[str],
+    assistant_id: str,
+    context: dict[str, Any],
+    writer: Callable[[Any], None] | None,
+    locked: bool = False,
+) -> tuple[Literal["started", "empty", "failed", "busy"], str | None]:
+    """Start the first of ``items`` that can be started; its message id comes second.
+
+    An item the thread already has (``in_thread``) ran before: it is dropped. One
+    that fails stays in the inbox and doesn't hold back the next. ``locked`` and
+    ``busy``: see :func:`_enqueue_one`.
+    """
+    result: Literal["empty", "failed"] = "empty"
+    for item in items:
+        item_id = str(item.value.get("id") or item.key)
+        if item_id in in_thread:
+            await (_claim_locked if locked else claim)(store, thread_id, item.key)
+            continue
+        outcome = await _enqueue_one(
+            client,
+            store,
+            thread_id,
+            item.key,
+            assistant_id=assistant_id,
+            context=context,
+            writer=writer,
+            locked=locked,
+        )
+        if outcome == "started":
+            return "started", item_id
+        if outcome == "busy":
+            return "busy", None
+        if outcome == "failed":
+            result = "failed"
+    return result, None
 
 
 async def queue_remaining(
@@ -424,28 +559,46 @@ async def queue_remaining(
     turn_id: str | None,
     *,
     left: Sequence[str] = (),
+    in_thread: Collection[str] = (),
     configurable: Mapping[str, Any],
     context: AnalystContext,
     writer: Callable[[Any], None] | None = None,
 ) -> None:
-    """Start one enqueued run per steer the ending turn ``turn_id`` did not use.
+    """Start at most ONE queued run when a turn ends normally (Ruling W3a-R4).
 
-    Items of other turns, untagged items and the keys in ``left`` stay in the
-    inbox for the client. A failed SDK call is logged and the item is put back,
-    so a steer is never dropped.
+    Priority: this turn's late steers first (oldest first), then queued items
+    (promoted late steers before user-queued questions, oldest first). Remaining
+    items stay in the inbox so a run waiting on the server never cancels an
+    open ``ask_user`` question. ``in_thread`` holds the thread's message ids.
     """
-    if turn_id is None:
-        return
-    items = [
+    pending = await _pending(store, thread_id)
+    late_steers = [
         item
-        for item in await _pending(store, thread_id)
-        if item.key not in left and _item_turn_id(item.value) == turn_id
+        for item in pending
+        if not _is_queued_question(item.value)
+        and item.key not in left
+        and turn_id is not None
+        and _item_turn_id(item.value) == turn_id
     ]
-    await _enqueue(
-        store,
-        thread_id,
-        items,
-        configurable=configurable,
-        context=context,
-        writer=writer,
-    )
+    candidates = [*late_steers, *await queued_items(store, thread_id)]
+    if not candidates:
+        return
+    defaults = run_context(context)
+
+    async def work() -> None:
+        outcome, _ = await start_oldest(
+            queue_client(),
+            store,
+            thread_id,
+            candidates,
+            in_thread=in_thread,
+            assistant_id=_assistant_id(configurable),
+            context=defaults,
+            writer=writer,
+        )
+        if outcome == "started":
+            await _promote_late_steers(store, thread_id, late_steers, defaults)
+
+    # One shield around all of it: a Stop between the start and the promotion would
+    # strand the other late steers.
+    await asyncio.shield(work())

@@ -331,4 +331,70 @@ describe("turnsFrom steers, origins and tags (W3a Task 2)", () => {
     ).toBe(false);
     expect(isNothingToCheck(null)).toBe(false);
   });
+
+  it("rebuilds settled answered and skipped ask_user cards on the right turn in order, ignoring open and error calls", () => {
+    const ask1Args = {
+      questions: [
+        { question: "Which measure?", type: "multiple_choice", choices: [{ value: "Trips" }, { value: "Revenue" }] },
+      ],
+    };
+    const ask2Args = {
+      questions: [{ id: "q1", text: "Which areas?", type: "multi", options: ["North", "South", "Other"], required: true }],
+    };
+    const ask3Args = {
+      questions: [{ id: "q1", text: "Still open?", type: "text", options: [], required: true }],
+    };
+    const turns = turnsFrom(
+      [
+        human("Turn 1", "h1"),
+        ai("", { id: "ai1", tool_calls: [{ name: "ask_user", id: "call-1", args: ask1Args }] }),
+        {
+          type: "tool",
+          id: "tm1",
+          name: "ask_user",
+          tool_call_id: "call-1",
+          status: "success",
+          content: "Q: Which measure?\nA: Revenue",
+          artifact: { status: "answered", answers: { q1: "Revenue" } },
+        },
+        ai("", { id: "ai2", tool_calls: [{ name: "ask_user", id: "call-2", args: ask2Args }] }),
+        {
+          type: "tool",
+          id: "tm2",
+          name: "ask_user",
+          tool_call_id: "call-2",
+          status: "success",
+          content: "Q: Which areas?\nA: (cancelled)",
+          artifact: null,
+        },
+        // Rejected tool call (e.g. parallel ask_user error) must not appear as a settled card.
+        ai("", { id: "ai-err", tool_calls: [{ name: "ask_user", id: "call-err", args: ask2Args }] }),
+        {
+          type: "tool",
+          id: "tm-err",
+          name: "ask_user",
+          tool_call_id: "call-err",
+          status: "error",
+          content: "ERROR: ask one ask_user at a time",
+        },
+        ai("Answered 1.", { additional_kwargs: { analyst_answer: answer, analyst_run_id: "r1" } }),
+        human("Turn 2", "h2"),
+        // Open (unsettled) ask_user has no ToolMessage yet: must not appear in turn.asked.
+        ai("", { id: "ai3", tool_calls: [{ name: "ask_user", id: "call-3", args: ask3Args }] }),
+      ],
+      [],
+    );
+    expect(turns).toHaveLength(2);
+    expect(turns[0]!.asked).toEqual([
+      {
+        questions: [{ id: "q1", text: "Which measure?", type: "choice", options: ["Trips", "Revenue", "Other"], required: true }],
+        answers: { q1: "Revenue" },
+      },
+      {
+        questions: [{ id: "q1", text: "Which areas?", type: "multi", options: ["North", "South", "Other"], required: true }],
+        answers: null,
+      },
+    ]);
+    expect(turns[1]!.asked).toEqual([]);
+  });
 });

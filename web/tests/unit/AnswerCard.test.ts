@@ -310,4 +310,41 @@ describe("AnswerCard", () => {
     expect(w.find(".answer__label").text()).toBe("waiting for you");
     expect(w.text()).not.toContain("interrupted");
   });
+
+  it("renders settled asked cards and an active waiting QuestionCard, forwarding respond and skip", async () => {
+    const q1 = [{ id: "q1", text: "Which measure?", type: "choice" as const, options: ["Trips", "Revenue", "Other"], required: true }];
+    const q2 = [{ id: "q1", text: "Which region?", type: "choice" as const, options: ["North", "South", "Other"], required: true }];
+    const w = mountCard(
+      turn({
+        answer: null,
+        interrupted: false,
+        waiting: true,
+        runId: null,
+        asked: [{ questions: q1, answers: { q1: "Revenue" } }],
+      }),
+      { waiting: { interruptId: "int-2", questions: q2 } },
+    );
+    await flushPromises();
+    expect(w.text()).toContain("waiting for you");
+    expect(w.text()).toContain("Which measure?");
+    expect(w.text()).toContain("Revenue");
+    expect(w.text()).toContain("Which region?");
+    await w.findAll("button").find((b) => b.text() === "North")!.trigger("click");
+    expect(w.emitted("respond")).toEqual([[{ q1: "North" }]]);
+  });
+
+  it("keeps one QuestionCard while an answer is sent and when it fails", async () => {
+    const questions = [{ id: "q1", text: "Which?", type: "multi" as const, options: ["A", "B"], required: true }];
+    const w = mountCard(turn({ answer: null, waiting: true, runId: null }), { waiting: { interruptId: "i1", questions } });
+    await w.findAll('input[type="checkbox"]')[1]!.setValue(true);
+    const element = w.get(".question-card").element;
+    await w.setProps({ waiting: null, answering: { interruptId: "i1", questions, answers: { q1: ["B"] } } });
+    expect(w.findAll(".question-card")).toHaveLength(1);
+    expect(w.get(".question-card").element).toBe(element);
+    expect(w.text()).toContain("Sending");
+    await w.setProps({ waiting: { interruptId: "i1", questions, error: "it is down" }, answering: null });
+    expect(w.get(".question-card").element).toBe(element);
+    expect(w.text()).toContain("it is down");
+    expect(w.findAll('input[type="checkbox"]').map((b) => (b.element as HTMLInputElement).checked)).toEqual([false, true]);
+  });
 });

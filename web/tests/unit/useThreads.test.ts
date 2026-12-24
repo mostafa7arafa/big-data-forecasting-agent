@@ -9,6 +9,7 @@ type Row = { thread_id: string; created_at: string; metadata: Record<string, unk
 function stubClient(rows: Row[] = []) {
   let n = 0;
   const client = {
+    runs: { list: vi.fn(async (_id: string): Promise<{ status: string; created_at: string }[]> => [{ status: "success", created_at: "1" }]) },
     threads: {
       search: vi.fn(async (_q?: unknown) => rows),
       create: vi.fn(async (p?: { metadata?: Record<string, unknown> }) => ({
@@ -36,8 +37,10 @@ describe("useThreads", () => {
     ]);
     const t = useThreads(client);
     await t.refresh();
-    const query = client.threads.search.mock.calls[0]![0] as { metadata: unknown };
+    const query = client.threads.search.mock.calls[0]![0] as { metadata: unknown; select: unknown };
     expect(query.metadata).toEqual({ source: "dashboard" });
+    // Without a select each row carries its thread's whole state.
+    expect(query.select).toEqual(["thread_id", "created_at", "metadata", "status", "interrupts"]);
     expect(t.threads.value.map((x) => x.id)).toEqual(["new", "old"]);
     expect(t.threads.value[0]).toMatchObject({ title: "Next month", dataset: "demo", cutoff: "2025-06-30", model: "p:m1" });
   });
@@ -135,5 +138,49 @@ describe("useThreads", () => {
     await t.refresh();
     expect(t.error.value).toMatch(/Failed to fetch/);
     expect(t.threads.value).toEqual([]);
+  });
+
+  it("marks waiting only when thread status is interrupted and an interrupt is open", async () => {
+    const client = stubClient([
+      { ...row("ask", "2026-11-14T00:00:00Z", {}), status: "interrupted", interrupts: { t: [{ id: "i1", value: {} }] } } as Row,
+      { ...row("stopped", "2026-11-13T00:00:00Z", {}), status: "interrupted", interrupts: {} } as Row,
+      { ...row("idle", "2026-11-12T00:00:00Z", {}), status: "idle", interrupts: {} } as Row,
+    ]);
+    const t = useThreads(client);
+    await t.refresh();
+    expect(t.threads.value.map((x) => [x.id, x.waiting])).toEqual([
+      ["ask", true],
+      ["stopped", false],
+      ["idle", false],
+    ]);
+  });
+
+  it("a question left behind by a stopped or failed run is not a wait", async () => {
+    const asks = (id: string) => ({ ...row(id, "2026-11-14T00:00:00Z", {}), status: "interrupted", interrupts: { t: [{ id: "i1", value: {} }] } }) as Row;
+    const client = stubClient([asks("open"), asks("left"), asks("unknown")]);
+    client.runs.list.mockImplementation(async (id) => {
+      if (id === "unknown") throw new Error("down");
+      return [{ status: id === "open" ? "success" : "interrupted", created_at: "2" }, { status: "success", created_at: "1" }];
+    });
+    const t = useThreads(client);
+    await t.refresh();
+    expect(t.threads.value.map((x) => [x.id, x.waiting])).toEqual([["open", true], ["left", false], ["unknown", false]]);
+    expect(t.error.value).toBeNull();
+  });
+
+  it("a thread created while the list is being read stays in it", async () => {
+    const client = stubClient([row("a", "2026-11-10T00:00:00Z", {})]);
+    let release!: () => void;
+    client.threads.search.mockImplementationOnce(async () => {
+      await new Promise<void>((r) => (release = r));
+      return [row("a", "2026-11-10T00:00:00Z", {})];
+    });
+    const t = useThreads(client);
+    const reading = t.refresh();
+    await t.create({ dataset: "demo", cutoff: null, model: "p:m1" }, "New");
+    release();
+    await reading;
+    expect(t.threads.value.map((x) => x.id)).toEqual(["t-new-1", "a"]);
+    expect(t.active.value?.id).toBe("t-new-1");
   });
 });
