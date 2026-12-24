@@ -395,6 +395,41 @@ def _float_decimals(value: float) -> int:
     return -exp if isinstance(exp, int) and exp < 0 else 0
 
 
+def float_matches(
+    value: float,
+    actual: float,
+    *,
+    allow_percent: bool = True,
+    decimals: int | None = None,
+) -> bool:
+    """Whether ``actual`` matches ``value`` by the verifier's Plan B §7 rule.
+
+    Whole numbers (when ``decimals is None``) require an exact match
+    (``rel_tol=1e-9``). Fractional numbers (or explicit ``decimals``) match any
+    ``actual`` that rounds half-up to ``value`` at that decimal precision. When
+    ``allow_percent`` is True, ``actual * 100`` is also tried.
+    """
+    if not math.isfinite(value) or not math.isfinite(actual):
+        return False
+    if decimals is None and float(value).is_integer():
+        if _close(actual, value):
+            return True
+        return allow_percent and _close(actual, value / 100.0)
+    dec = _float_decimals(value) if decimals is None else decimals
+    target = Decimal(repr(float(value)))
+    if _round(actual, dec) == target or math.isclose(
+        actual, value, rel_tol=1e-12, abs_tol=1e-15
+    ):
+        return True
+    if allow_percent:
+        d100 = actual * 100.0
+        if math.isfinite(d100) and _round(d100, dec) == target:
+            return True
+        if math.isclose(actual, value / 100.0, rel_tol=1e-12, abs_tol=1e-15):
+            return True
+    return False
+
+
 def trace_float(
     value: float,
     cited: list[HandleInfo],
@@ -404,20 +439,14 @@ def trace_float(
 ) -> float | None:
     """Trace a claim value directly or (if ``derive``) via one-hop derivation over ``cited``.
 
-    Returns the true matched cell or derived float, or None. Integer-valued
-    numbers keep an exact check (rel. tolerance 1e-9) unless ``decimals`` is
-    given explicitly. Numbers with a fractional part (or explicit ``decimals``)
-    match any handle cell or one-hop derived value that rounds to ``value`` at
-    that precision (Plan B §7). A percent given as a number (-5.4) also matches
-    the fraction (-0.054).
+    Returns the true matched cell or derived float, or None. Uses
+    :func:`float_matches` with ``allow_percent=True``.
     """
     if not math.isfinite(value):
         return None
     if decimals is None and float(value).is_integer():
-        targets = (value, value / 100)
-
         def confirm(d: float) -> bool:
-            return any(_close(d, t) for t in targets)
+            return float_matches(value, d, allow_percent=True)
 
         for h in cited:
             for v in h.values:
@@ -426,26 +455,15 @@ def trace_float(
         if not derive or not _derivable(cited):
             return None
         spans = []
-        for t in targets:
+        for t in (value, value / 100):
             pad = 2e-9 * max(abs(t), 1e-3)
             spans.append((t - pad, t + pad))
         return _derive_hit(cited, spans, confirm)
 
-    if decimals is None:
-        decimals = _float_decimals(value)
-    target = Decimal(repr(float(value)))
+    dec = _float_decimals(value) if decimals is None else decimals
 
     def confirm_rounded(d: float) -> bool:
-        if not math.isfinite(d):
-            return False
-        if _round(d, decimals) == target:
-            return True
-        d100 = d * 100.0
-        if math.isfinite(d100) and _round(d100, decimals) == target:
-            return True
-        return math.isclose(d, value, rel_tol=1e-12, abs_tol=1e-15) or math.isclose(
-            d, value / 100.0, rel_tol=1e-12, abs_tol=1e-15
-        )
+        return float_matches(value, d, allow_percent=True, decimals=dec)
 
     for h in cited:
         for v in h.values:
@@ -453,7 +471,7 @@ def trace_float(
                 return v
     if not derive or not _derivable(cited):
         return None
-    half = 0.5 * 10.0 ** (-decimals)
+    half = 0.5 * 10.0 ** (-dec)
     pad = 1e-9 * max(1.0, abs(value))
     lo, hi = value - half - pad, value + half + pad
     spans = [(lo, hi), (lo / 100.0, hi / 100.0)]
