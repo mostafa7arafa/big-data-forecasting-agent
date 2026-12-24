@@ -52,6 +52,7 @@ __all__ = [
     "WorkerContext",
     "format_context_header",
     "is_background_notification",
+    "message_field",
     "notification_task_id",
     "parse_context_header",
     "resolve_worker_context",
@@ -88,7 +89,8 @@ _SOURCE_KEYS = ("lc_source", "source")
 _DEPRECATED_NOTIFICATION_KEY = "deepagents_notification"
 
 
-def _get(message: object, name: str) -> Any:
+def message_field(message: object, name: str) -> Any:
+    """``name`` on a message object, or on its dict form."""
     if isinstance(message, Mapping):
         return message.get(name)
     return getattr(message, name, None)
@@ -103,7 +105,7 @@ def is_background_notification(message: object) -> bool:
     authorizes anything (cited handles must still exist in the result store).
     """
     for location in ("additional_kwargs", "response_metadata", "metadata"):
-        meta = _get(message, location)
+        meta = message_field(message, location)
         if not isinstance(meta, Mapping):
             continue
         if any(meta.get(key) == NOTIFICATION_SOURCE for key in _SOURCE_KEYS):
@@ -134,13 +136,13 @@ def worker_report(message: object) -> str | None:
     call: JSON with the report in ``result``, or for a report with media the
     status JSON followed by the report's own blocks.
     """
-    content = _get(message, "content")
+    content = message_field(message, "content")
     if is_background_notification(message):
         return _text(content)
     if (
-        _get(message, "type") != "tool"
-        or _get(message, "name") != _CHECK_TOOL
-        or _get(message, "status") == "error"
+        message_field(message, "type") != "tool"
+        or message_field(message, "name") != _CHECK_TOOL
+        or message_field(message, "status") == "error"
     ):
         return None
     blocks = content if isinstance(content, list) else [content]
@@ -263,7 +265,7 @@ class GuardState(AgentState):
 
 def notification_task_id(message: object) -> str | None:
     """The id of the task a notification reports on."""
-    meta = _get(message, "additional_kwargs")
+    meta = message_field(message, "additional_kwargs")
     if not isinstance(meta, Mapping):
         return None
     for key in ("lc_data", _DEPRECATED_NOTIFICATION_KEY):
@@ -589,8 +591,8 @@ class WorkerState(AgentState):
 
 def _first_human_text(messages: Iterable[Any]) -> str | None:
     for message in messages:
-        if isinstance(message, HumanMessage) or _get(message, "type") == "human":
-            content = _get(message, "content")
+        if isinstance(message, HumanMessage) or message_field(message, "type") == "human":
+            content = message_field(message, "content")
             if isinstance(content, str):
                 return content
             if isinstance(content, list):

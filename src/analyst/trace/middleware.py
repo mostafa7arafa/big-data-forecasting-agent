@@ -115,7 +115,6 @@ def emit(
     step: StepTrace | None,
     *,
     first_token_at: str | None = None,
-    writer: Callable[[Any], None] | None = None,
 ) -> None:
     """Write a trace event to the graph's custom stream; a no-op outside a graph.
 
@@ -123,11 +122,10 @@ def emit(
     step streamed no token or is not a model call), so a live client computes
     time to first token the way the saved trace does.
     """
-    if writer is None:
-        try:
-            writer = get_stream_writer()
-        except RuntimeError:  # not inside a runnable context
-            return
+    try:
+        writer = get_stream_writer()
+    except RuntimeError:  # not inside a runnable context
+        return
     payload: dict[str, Any] = {
         "type": "trace",
         "event": event,
@@ -318,22 +316,8 @@ async def _stop_thread_work(tool_name: str) -> None:
 class TraceMiddleware(AgentMiddleware):
     """Wall-clock stamps on model and tool calls, plus live trace events."""
 
-    def __init__(
-        self,
-        *,
-        step_name: str | None = None,
-        on_model_message: Callable[..., None] | None = None,
-        stream_writer: Callable[[], Callable[[Any], None] | None] | None = None,
-    ) -> None:
-        self._step_name = step_name
+    def __init__(self, *, on_model_message: Callable[..., None] | None = None) -> None:
         self._on_model_message = on_model_message
-        self._stream_writer = stream_writer
-
-    def _emit(
-        self, event: str, step: StepTrace | None, *, first_token_at: str | None = None
-    ) -> None:
-        writer = self._stream_writer() if self._stream_writer is not None else None
-        emit(event, step, first_token_at=first_token_at, writer=writer)
 
     # --- model calls
 
@@ -342,12 +326,12 @@ class TraceMiddleware(AgentMiddleware):
         step = StepTrace(
             id=f"model-{uuid.uuid4().hex[:12]}",
             kind="model",
-            name=self._step_name or _model_name(request),
+            name=_model_name(request),
             started_at=started,
             ended_at=None,
             status="ok",
         )
-        self._emit("step_started", step)
+        emit("step_started", step)
         return step, started
 
     def _finish_model(
@@ -365,8 +349,6 @@ class TraceMiddleware(AgentMiddleware):
             "ended_at": _iso(ended),
             "first_token_at": _iso(first),
         }
-        if self._step_name is not None:
-            marks["name"] = self._step_name
         result, message = _stamp_model_result(result, marks)
         if message is not None:
             if self._on_model_message is not None:
@@ -376,12 +358,12 @@ class TraceMiddleware(AgentMiddleware):
             )
         else:
             done = step.model_copy(update={"ended_at": ended})
-        self._emit("step_finished", done, first_token_at=marks["first_token_at"])
+        emit("step_finished", done, first_token_at=marks["first_token_at"])
         return result
 
     def _failed(self, step: StepTrace, exc: BaseException) -> None:
         status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
-        self._emit("step_finished", step.model_copy(update={"ended_at": _now(), "status": status}))
+        emit("step_finished", step.model_copy(update={"ended_at": _now(), "status": status}))
 
     def wrap_model_call(
         self, request: ModelRequest, handler: Callable[[ModelRequest], Any]

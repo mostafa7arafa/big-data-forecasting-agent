@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.types as pat
 
-from analyst.background import worker_report
+from analyst.background import message_field, worker_report
 from analyst.data.results import ResultStore
 from analyst.errors import UnknownNameError
 from analyst.verify.numbers import StatedNumber, _round, intervals, matches
@@ -216,12 +216,6 @@ def load_handle_info(store: ResultStore, handle_id: str) -> HandleInfo | None:
     )
 
 
-def _get(message: object, name: str):
-    if isinstance(message, dict):
-        return message.get(name)
-    return getattr(message, name, None)
-
-
 def collect_handles(messages, store: ResultStore) -> dict[str, HandleInfo]:
     """Handles produced by tools in ``messages``, plus those reported by workers.
 
@@ -230,7 +224,7 @@ def collect_handles(messages, store: ResultStore) -> dict[str, HandleInfo]:
     """
     found: dict[str, HandleInfo] = {}
     for message in messages:
-        artifact = _get(message, "artifact")
+        artifact = message_field(message, "artifact")
         entries: list[dict] = []
         if isinstance(artifact, dict):
             if isinstance(artifact.get("handle_id"), str):

@@ -3183,3 +3183,249 @@ def test_epistemic_disclaimer_allows_in_clause_causal_cue_only(tmp_path):
         res = run(ans, {}, store)
         assert res.label == "not_verified", (text, res)
         assert "unsupported causal claim" in res.problems, (text, res.problems)
+
+
+# --- quantities are written in digits -------------------------------------------
+
+
+def _beside_valid_claim(narrative: str, handle: str, **kwargs) -> Answer:
+    claim = Claim(
+        text="There were 100 trips.", type="descriptive", values=[100], handles=[handle]
+    )
+    return Answer(narrative=narrative, claims=[claim], **kwargs)
+
+
+def _labels(store, text: str, values: list[float], question: str = "") -> list:
+    """The verdicts on ``text`` as a claim, and as a narrative beside a claim."""
+    h = save(store, values)
+    claim = Claim(text=text, type="comparative", handles=[h])
+    states = Claim(
+        text="The change is shown.", type="comparative", values=values, handles=[h]
+    )
+    return [
+        run(Answer(narrative="Here it is.", claims=[claim]), {}, store, question),
+        run(Answer(narrative=text, claims=[states]), {}, store, question),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "phrase"),
+    [
+        ("Trips rose one hundred and twelve percent.", "one hundred and twelve percent"),
+        ("Trips rose a hundred percent.", "a hundred percent"),
+        ("Revenue fell by twelve percent.", "twelve percent"),
+        ("A twelve-percent drop.", "twelve-percent"),
+        ("A twelve\u2010percent drop.", "twelve\u2010percent"),
+        ("It rose Twenty\u2011Five per cent.", "Twenty\u2011Five per cent"),
+        ("It rose three percentage points.", "three percentage points"),
+        ("It rose twelve pct.", "twelve pct"),
+        ("It rose twelve point five percent.", "twelve point five percent"),
+        ("It rose zero point three percent.", "zero point three percent"),
+        ("There were half a million trips.", "half a million"),
+        ("There were a million trips.", "a million"),
+        ("Trips rose zero percent.", "zero percent"),
+        ("There were two and a half million trips.", "two and a half million"),
+        ("There were three hundred thousand trips.", "three hundred thousand"),
+        ("There were nineteen hundred trips.", "nineteen hundred"),
+        ("There were one hundred trips.", "one hundred"),
+        ("There were two hundred and five.", "two hundred and five"),
+        ("There were one million a day.", "one million"),
+        ("It was between ten and twelve percent.", "ten and twelve percent"),
+        ("Total trips were roughly ten and a half times Queens pickups.", "ten and a half times"),
+    ],
+)
+def test_quantity_in_words_is_a_problem(tmp_path, text, phrase):
+    problem = f'quantity in words "{phrase}": write it in digits'
+    for result in _labels(ResultStore(tmp_path), text, [100.0, 112.0]):
+        assert result.problems == [problem]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I made two charts.",
+        "The next three months look flat.",
+        "This is one of the busiest zones.",
+        "Half of the chart is empty.",
+        "I can run it one more time.",
+        "It is quiet at times, and busy a few times a day.",
+        "It peaked several times, many times at night.",
+        "The scale runs up to one hundred.",
+        "Two zones, ten percentiles and one millionaire.",
+        "The two Times Square zones are busy.",
+        "Compare the two halves of the year.",
+        "Double-check the totals, or ask me to double check them.",
+        "I summed it twice to double-confirm, and not to double-count.",
+        "The chart is a double axis chart.",
+    ],
+)
+def test_ordinary_number_words_are_no_problem(tmp_path, text):
+    for result in _labels(ResultStore(tmp_path), text, [100.0, 97.0]):
+        assert result.label == "verified", result
+
+
+@pytest.mark.parametrize(
+    ("text", "word"),
+    [
+        ("Trips doubled.", "doubled"),
+        ("Manhattan trips doubled from 2024 to 2025.", "doubled"),
+        ("Trips doubled. They rose from 100 to 204.", "doubled"),
+        ("Trips tripled in July 2025.", "tripled"),
+        ("Trips quadrupled.", "quadrupled"),
+        ("Trips halved.", "halved"),
+        ("Trips grew fivefold.", "fivefold"),
+        ("A two-fold rise in trips.", "two-fold"),
+        ("Queens had twice as many trips as Brooklyn.", "twice as"),
+        ("Queens had twice the trips of Brooklyn.", "twice the"),
+        ("Brooklyn had more than twice as many trips in 2026 as in 2023.", "more than twice"),
+        ("Trips are expected to double.", "to double"),
+        ("Trips will more than triple.", "will more than triple"),
+        ("Trips did halve.", "did halve"),
+        ("Trips not only doubled, they soared.", "doubled"),
+        ("No zone is quiet: trips doubled.", "doubled"),
+        ("Revenue did not move and trips doubled.", "doubled"),
+        ("The top 5 zones doubled.", "doubled"),
+    ],
+)
+def test_ratio_word_needs_its_numbers(tmp_path, text, word):
+    problem = f'"{word}" without its numbers: state them in digits'
+    for result in _labels(
+        ResultStore(tmp_path), text, [100.0, 204.0], question="the top 5 zones"
+    ):
+        assert result.problems == [problem]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Trips doubled, from 100 to 204.",
+        "No borough doubled its trips.",
+        "Trips did not double.",
+        "Trips haven't doubled.",
+        "Trips haven\u2019t more than doubled.",
+        "Trips never really doubled.",
+        "Trips neither doubled nor halved.",
+        "Trips hardly doubled.",
+        "Trips are not expected to double.",
+        "It is unclear if trips doubled.",
+        "You asked whether trips doubled: they rose from 100 to 204.",
+    ],
+)
+def test_ratio_word_with_numbers_or_denied_is_fine(tmp_path, text):
+    for result in _labels(ResultStore(tmp_path), text, [100.0, 204.0]):
+        assert result.label == "verified", result
+
+
+def test_ratio_word_with_a_derived_percentage(tmp_path):
+    claim, _ = _labels(ResultStore(tmp_path), "Trips more than doubled (+104%).", [100.0, 204.0])
+    assert claim.label == "verified", claim
+
+
+@pytest.mark.parametrize("text", ["Visits doubled.", "Visits rose twelve percent."])
+def test_words_alone_are_not_a_decline(tmp_path, text):
+    result = run(Answer(narrative=text, claims=[]), {}, ResultStore(tmp_path))
+    assert result.problems[0] == "no evidence cited"
+    assert len(result.problems) == 2
+
+
+# --- off-model evidence nobody cited --------------------------------------------
+
+
+def test_prose_matching_an_ungoverned_turn_handle_is_off_model(tmp_path):
+    store = ResultStore(tmp_path)
+    h = save(store, [100.0])
+    other = info("r_bbbbbbbbbb", [777.0], "run_sql", governed=False)
+    result = run(_beside_valid_claim("The other count was 777.", h), {other.handle_id: other}, store)
+    assert result.off_model_tools == ["run_sql"]
+
+
+@pytest.mark.parametrize("where", ["narrative", "claim value"])
+def test_ungoverned_linked_backtest_makes_the_answer_off_model(tmp_path, where):
+    store = ResultStore(tmp_path)
+    forecast = info(save(store, [100.0], "forecast"), [100.0], "forecast")
+    forecast.backtest_handle = save(store, [777.0], "backtest", governed=False)
+    handles = {forecast.handle_id: forecast}
+    answer = _beside_valid_claim("There were 100 trips.", forecast.handle_id)
+    assert run(answer, handles, store).label == "verified"
+    if where == "narrative":
+        answer.narrative = "The backtest saw 777."
+    else:
+        answer.claims[0].values = [100, 777]
+    assert run(answer, handles, store).off_model_tools == ["backtest"]
+
+
+# --- remaining work items ------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("item", "ok"),
+    [
+        ("Split the $5.2M revenue drop caused by the storm", False),
+        ("Split the $5.2M revenue drop", False),
+        ("Look at the drop caused by the storm", False),
+        ("Check whether the drop caused by the storm lasted", False),
+        ("Check whether trips held and what the storm caused", False),
+        ("Check whether the drop was caused by the storm", True),
+        ("Test whether congestion pricing caused the fall", True),
+        ("Check if the fee led to fewer trips", True),
+        ("Check whether trips doubled at airports", True),
+        ("Explain why visits doubled", True),
+        ("Split the twelve percent drop", True),
+        ("Compare with last year", True),
+        ("Forecast the next 12 months", True),
+        ("Break the 100 trips down by zone", True),
+    ],
+)
+def test_remaining_items_are_checked(tmp_path, item, ok):
+    store = ResultStore(tmp_path)
+    h = save(store, [100.0, 97.0])
+    answer = _beside_valid_claim("There were 100 trips.", h, partial=True, remaining=[item])
+    assert run(answer, {}, store).label == ("verified" if ok else "not_verified")
+
+
+def test_remaining_numbers_count_without_claims(tmp_path):
+    answer = Answer(
+        narrative="I ran out of steps.", claims=[], partial=True, remaining=["Split the $5.2M"]
+    )
+    result = run(answer, {}, ResultStore(tmp_path))
+    assert result.problems == ["no evidence cited", "untraced number $5.2M"]
+
+
+def test_whether_licenses_a_cause_only_in_remaining(tmp_path):
+    store = ResultStore(tmp_path)
+    h = save(store, [100.0, 97.0])
+    text = "I checked whether the storm caused the fall."
+    assert run(_beside_valid_claim(text, h), {}, store).problems == ["unsupported causal claim"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Revenue doubles in summer.",
+        "Trips could double.",
+        "There was a doubling of trips.",
+        "Queens carried twice Brooklyn's volume.",
+        "Trips in zones with no airport doubled.",
+        "Trips not in Manhattan doubled.",
+        "Not surprisingly trips doubled.",
+    ],
+)
+def test_more_ratio_words_need_their_numbers(tmp_path, text):
+    for result in _labels(ResultStore(tmp_path), text, [100.0, 204.0]):
+        assert result.label == "not_verified", result
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Trips doubled vs. 2024 (100 to 204).",
+        "Trips doubled, i.e. from 100 to 204.",
+        "Trips doubled:\n- 2024: 100\n- 2025: 204",
+        "Trips doubled:\n\n- 2024: 100\n- 2025: 204",
+        "I ran the model three times.",
+        "It runs three times a day.",
+    ],
+)
+def test_ratio_words_beside_their_numbers_and_counted_times_pass(tmp_path, text):
+    for result in _labels(ResultStore(tmp_path), text, [100.0, 204.0]):
+        assert result.label == "verified", result

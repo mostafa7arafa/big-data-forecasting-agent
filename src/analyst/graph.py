@@ -67,6 +67,7 @@ from analyst.state import AnalystState, Answer, Verification
 from analyst.trace import build_trace, run_id_of
 from analyst.turns import (
     ANSWER_KEY,
+    RUN_ID_KEY,
     SOURCE_KEY,
     answered_question_ids,
     answered_scopes,
@@ -77,6 +78,7 @@ from analyst.turns import (
     run_start_index,
     source_of,
     turn_messages,
+    with_stopped_notes,
 )
 from analyst.verify import (
     NO_CLAIMS,
@@ -95,7 +97,6 @@ __all__ = [
     "label_chip",
 ]
 
-RUN_ID_KEY = "analyst_run_id"
 _VERIFY_SOURCE = "verify"
 _GUARD_PREFIXES = (
     "Tool call limit reached:",
@@ -123,7 +124,8 @@ RETRY_TEXT = (
     "Verification failed: {problems}. Fix the answer: cite handles for every "
     "number, hedge and cite facts for causes, and give a claim without evidence "
     "the handle or the fact or quirk id it rests on, never an unrelated one; "
-    "otherwise remove it or state it in the narrative."
+    "otherwise remove it or state it in the narrative. Write quantities in digits "
+    '("12%", "2.1 times").'
 )
 
 LABEL_CHIPS = {
@@ -146,27 +148,6 @@ def label_chip(verification: Verification) -> str:
     if verification.label == "not_verified":
         return f"{chip}: {verification.reason}"
     return chip
-
-
-def _source(message: Any) -> str | None:
-    return source_of(message)
-
-
-def _text(message: BaseMessage) -> str:
-    return message_text(message)
-
-
-def _question(messages: Sequence[BaseMessage]) -> HumanMessage | None:
-    """The latest real user turn: not one the graph wrote, not a worker note.
-
-    Numbers in the question are exempt from tracing, so a background task's
-    notification must never stand in for it.
-    """
-    idx = question_start_index(messages)
-    if idx is None:
-        return None
-    message = messages[idx]
-    return message if isinstance(message, HumanMessage) else None
 
 
 def _run_start(
@@ -429,7 +410,7 @@ def build_graph(
         is_retry = (
             bool(state.get("retries"))
             and bool(messages)
-            and _source(messages[-1]) == _VERIFY_SOURCE
+            and source_of(messages[-1]) == _VERIFY_SOURCE
         )
         start = (
             _run_start(messages, state.get("run_start_id"))
@@ -481,7 +462,11 @@ def build_graph(
         # Keep analyst_answer on inner state["messages"] so inner middleware
         # (e.g. DedupeReadCalls) resolves post-partial Continue turns cleanly;
         # _StripAnswerRecord strips it from every outgoing model request.
-        messages = raw_messages
+        # An unanswered question is marked here, once, so the model, the summary
+        # call, the partial answer and helpers all read the same messages. Only new
+        # messages, or the saved copies by id, go back to the thread.
+        current = {run_start_id: answering} if run_start_id and answering else {}
+        messages = with_stopped_notes(raw_messages, {**(woken_runs or {}), **current})
         # Background task records, in-state files, and deepagents' summarisation
         # cursor/session id ride through the inner agent and back.
         carried: dict[str, Any] = {}
@@ -783,7 +768,7 @@ def build_graph(
                 label="not_verified", reason="no structured answer"
             )
             final = Answer(
-                narrative=_text(last_ai) if last_ai is not None else "",
+                narrative=message_text(last_ai) if last_ai is not None else "",
                 claims=[],
                 charts=turn_charts,
                 verification=verification,

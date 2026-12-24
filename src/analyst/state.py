@@ -126,7 +126,8 @@ class AnalystState(TypedDict):
     #: this turn's AI messages the thread drops (the raw structured answer),
     #: kept only so the run trace counts their tokens; reset on a new turn.
     trace_hidden: NotRequired[list]
-    #: pre-H1 checkpoint key: kept so older threads load without losing shape.
+    #: whether this run summarised the thread. An older thread may also have it
+    #: set because its first message is a compaction digest.
     compacted: NotRequired[bool]
     #: in-state files for deepagents' StateBackend (carried across turns).
     files: NotRequired[dict[str, Any]]

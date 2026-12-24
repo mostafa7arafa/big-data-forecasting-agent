@@ -30,7 +30,7 @@ from analyst.memory.knowledge import TOPICS
 from analyst.prompts import build_system_prompt
 from analyst.semantic.compiler import MetricQuery
 from analyst.state import Answer, Claim
-from analyst.turns import message_text
+from analyst.turns import message_text, source_of
 
 REPO = Path(__file__).resolve().parents[2]
 CTX = AnalystContext(dataset="events", background=False)
@@ -970,14 +970,13 @@ def test_zero_claim_answer_is_not_retried():
 def test_question_skips_compaction_summary():
     from langchain_core.messages.notification import add_notification_metadata
 
-    from analyst.graph import _question
-    from analyst.turns import COMPACTION_SOURCE
+    from analyst.turns import COMPACTION_SOURCE, question_start_index
 
     summary = add_notification_metadata(
         HumanMessage("Goal: 5 things"), source=COMPACTION_SOURCE
     )
     real = HumanMessage("real question")
-    assert _question([real, summary]) is real
+    assert question_start_index([real, summary]) == 0
 
 
 def test_custom_stream_reaches_protocol_v2_clients():
@@ -1024,6 +1023,7 @@ def test_retry_text_covers_handles_causes_and_evidenceless_claims():
     from analyst.graph import RETRY_TEXT
 
     assert "cite handles for every number" in RETRY_TEXT
+    assert 'Write quantities in digits ("12%", "2.1 times").' in RETRY_TEXT
     assert "hedge and cite facts for causes" in RETRY_TEXT
     assert (
         "give a claim without evidence the handle or the fact or quirk id it rests on, "
@@ -1134,3 +1134,26 @@ def test_model_error_on_the_first_pass_still_fails_the_run():
     model = ScriptedModel(script=[tool_turn(call("query_metrics", COUNT, "c1")), provider_down])
     with pytest.raises(ProviderDown):
         run(model, [HumanMessage("how many events?")])
+
+
+def test_quantity_in_words_is_retried_in_digits():
+    def words(messages: list[BaseMessage]) -> AIMessage:
+        hid = handles_in(messages)[-1]
+        text = "Events rose by twelve percent."
+        claim = {"text": text, "type": "descriptive", "values": [], "handles": [hid]}
+        return answer_turn(text, [claim])
+
+    model = ScriptedModel(
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), words, cite_total]
+    )
+    out = run(model, [HumanMessage("how many events?")])
+    assert out["retries"] == 1
+    assert out["answer"].verification.label == "verified"
+    feedback = next(m for m in out["messages"] if source_of(m) == "verify")
+    assert 'quantity in words "twelve percent": write it in digits' in feedback.content
+
+
+def test_prompt_asks_for_digits():
+    memory = registry.get_service("events", None).memory
+    prompt = build_system_prompt(memory, dataset="ds", cutoff=None, background=False)
+    assert "Write quantities in digits, never in words" in prompt

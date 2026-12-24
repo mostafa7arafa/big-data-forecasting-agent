@@ -1,7 +1,6 @@
 """The analyst inner agent, built on ``deepagents.create_deep_agent``.
 
-Replaces the hand-rolled ``create_agent`` loop, compaction node and tool-result
-clearing with deepagents' harness:
+What it is made of:
 
 - ``StateBackend`` for ephemeral in-thread files: ``/scratch/**`` is writable;
   ``/conversation_history/**`` (deepagents' offloaded conversation history — the
@@ -105,7 +104,7 @@ from analyst.steer import SteerInbox
 from analyst.tools import DATA_TOOLS
 from analyst.trace.build import STAMP_KEY
 from analyst.trace.middleware import atimed_model_call
-from analyst.turns import ANSWER_KEY
+from analyst.turns import without_answer_record
 
 __all__ = [
     "FILE_PERMISSIONS",
@@ -238,24 +237,6 @@ def ensure_harness_profile(model: BaseChatModel) -> None:
         _REGISTERED_PROFILES.add(key)
 
 
-_RUN_ID_KEY = "analyst_run_id"
-
-
-def _strip_answer_record(message: AnyMessage) -> AnyMessage:
-    """Copy ``message`` without the bulky structured answer record before model calls."""
-    if isinstance(message, AIMessage) and (
-        ANSWER_KEY in message.additional_kwargs
-        or _RUN_ID_KEY in message.additional_kwargs
-    ):
-        kwargs = {
-            k: v
-            for k, v in message.additional_kwargs.items()
-            if k not in (ANSWER_KEY, _RUN_ID_KEY)
-        }
-        return message.model_copy(update={"additional_kwargs": kwargs})
-    return message
-
-
 class _StripAnswerRecord(AgentMiddleware):
     """Strip ``analyst_answer`` / ``analyst_run_id`` from outgoing model requests only.
 
@@ -270,7 +251,7 @@ class _StripAnswerRecord(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Any],
     ) -> Any:
-        cleaned = [_strip_answer_record(m) for m in request.messages]
+        cleaned = [without_answer_record(m) for m in request.messages]
         return handler(request.override(messages=cleaned))
 
     async def awrap_model_call(
@@ -278,7 +259,7 @@ class _StripAnswerRecord(AgentMiddleware):
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[Any]],
     ) -> Any:
-        cleaned = [_strip_answer_record(m) for m in request.messages]
+        cleaned = [without_answer_record(m) for m in request.messages]
         return await handler(request.override(messages=cleaned))
 
 

@@ -1,8 +1,7 @@
 """Soft budget pacing notes and honest partial answers at the hard runaway guard.
 
-Instead of terminating silently at 40 tool / 25 model calls, the analyst receives
-at most one request-only system-reminder note per counter when it first crosses
-50% and 80% of its soft budget:
+The analyst receives at most one request-only system-reminder note per counter
+when it first crosses 50% and 80% of its soft budget:
 
 - Tool calls (excluding :data:`~analyst.middleware.ask_user.NON_BUDGET_TOOLS`
   and the structured ``Answer`` tool): 50% = call 20, 80% = call 32 (soft 40).
@@ -44,7 +43,7 @@ from analyst.middleware.cost import _with_cost
 from analyst.state import Answer
 from analyst.trace.build import STAMP_KEY
 from analyst.trace.middleware import atimed_model_call
-from analyst.turns import ANSWER_KEY, message_text
+from analyst.turns import message_text, without_answer_record
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +73,6 @@ HARD_MODEL_LIMIT = 60
 BUDGET_NOTE_SOURCE = "budget"
 
 _ANSWER_TOOL = Answer.__name__
-_RUN_ID_KEY = "analyst_run_id"
 _DEFAULT_REMAINING = "Continue the analysis from the results collected so far."
 _FALLBACK_FAILED_REMAINING = (
     "Could not write a partial summary (the summary model call failed). "
@@ -280,19 +278,6 @@ class BudgetNotes(AgentMiddleware):
         return self._updated_state(state)
 
 
-def _strip_record(message: BaseMessage) -> BaseMessage:
-    if isinstance(message, AIMessage) and (
-        ANSWER_KEY in message.additional_kwargs or _RUN_ID_KEY in message.additional_kwargs
-    ):
-        kwargs = {
-            k: v
-            for k, v in message.additional_kwargs.items()
-            if k not in (ANSWER_KEY, _RUN_ID_KEY)
-        }
-        return message.model_copy(update={"additional_kwargs": kwargs})
-    return message
-
-
 def _extract_answer(result: Any) -> tuple[Answer | None, AIMessage | None]:
     if isinstance(result, Answer):
         return result, None
@@ -364,7 +349,7 @@ async def partial_answer(
     work is preserved in thread state and records each failed attempt as an
     error step in ``RunTrace``.
     """
-    cleaned = [_strip_record(m) for m in messages]
+    cleaned = [without_answer_record(m) for m in messages]
     prompt_messages: list[BaseMessage] = []
     if not cleaned or not isinstance(cleaned[0], SystemMessage):
         prompt_messages.append(SystemMessage(content=_PARTIAL_SYSTEM_PROMPT))

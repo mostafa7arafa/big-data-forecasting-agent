@@ -82,7 +82,7 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-#: Tools excluded from the soft tool budget (consumed by Task 7's budget middleware).
+#: Tools excluded from the soft tool budget (see ``analyst.middleware.budget``).
 NON_BUDGET_TOOLS: frozenset[str] = frozenset({"ask_user", "write_todos"})
 
 _TYPE_TO_CONTRACT: dict[str, str] = {

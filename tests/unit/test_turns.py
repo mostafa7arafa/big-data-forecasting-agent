@@ -8,7 +8,6 @@ from analyst.background import NOTIFICATION_SOURCE
 from analyst.data import registry
 from analyst.turns import (
     COMPACTION_SOURCE,
-    NON_START_SOURCES,
     SOURCE_KEY,
     TURN_START_SOURCES,
     exempt_text,
@@ -41,7 +40,6 @@ def _human(text: str | list, source: str | None = None) -> HumanMessage:
 def test_constants_and_source_of():
     assert SOURCE_KEY == "source"
     assert TURN_START_SOURCES == {None, "queue"}
-    assert NON_START_SOURCES == {"steer", "continue", "verify", "plan"}
     assert source_of(HumanMessage("plain")) is None
     assert source_of(_human("s", "steer")) == "steer"
     assert source_of(HumanMessage("m", response_metadata={"source": "queue"})) == "queue"

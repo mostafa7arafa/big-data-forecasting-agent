@@ -67,7 +67,8 @@ invent, estimate or recall a number. `values` holds every measured, predicted \
 or derived figure the claim's text states, never dates, years, interval \
 levels, the horizon or window counts.
 - Round large numbers with a unit (3.61M, 26k), or give the exact value; \
-never write a rounded number in full (3,611,000).
+never write a rounded number in full (3,611,000). Write quantities in digits, \
+never in words: "12%", "2.1 times", and "doubled" only beside its numbers.
 - A derived number (difference, % change, share or ratio) uses at most one \
 step from cited handle values; anything longer gets its own query.
 - Beyond that one step, never state a number you computed yourself: no sums, \

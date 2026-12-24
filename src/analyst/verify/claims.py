@@ -2,14 +2,15 @@
 
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
 from datetime import date
 
 from analyst.charts import ChartStore, chart_handles
 from analyst.data.results import ResultStore
 from analyst.errors import UnknownNameError
 from analyst.semantic.model import Memory
-from analyst.state import Answer, Verification
+from analyst.state import Answer, Claim, Verification
 from analyst.verify.numbers import (
     StatedNumber,
     extract_label_values,
@@ -29,6 +30,7 @@ from analyst.verify.trace import (
     trace_float,
     trace_value,
 )
+from analyst.verify.words import CLAUSE_BREAK, SENTENCE_END, wording_problems
 
 HEDGES: tuple[str, ...] = (
     "coincides with",
@@ -73,19 +75,13 @@ NO_CLAIMS = "no claims (decline or acknowledgement)"
 
 _HEDGE_RE = _words(HEDGES)
 _CUE_RE = _words(CAUSAL_CUES)
-_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
 _DISCLAIMER_RE = re.compile(
     r"\b(?:(?:does|do|did)\s+not|(?:doesn|don|didn)['\u2019]t|cannot|can['\u2019]t|can\s+not)\s+"
     r"(?:establish|prove|show|demonstrate|determine|tell|say)\s+"
     r"(?:that|whether|if|what|why|how\s+much)\b",
     re.IGNORECASE,
 )
-_DISCLAIMER_BREAK_RE = re.compile(
-    r"""[,;:.()/\u2013\u2014\u2026"'`\u2018\u2019\u201c\u201d]|(?<!\w)-|-(?!\w)"""
-    r"|\b(?:but|and|because|since|so|yet|although|though|however|while|whereas"
-    r"|when|as|given|thus|until|that|which|who)\b",
-    re.IGNORECASE,
-)
+_QUESTION_RE = re.compile(r"\b(?:whether|if)\b", re.IGNORECASE)
 _COPULA_END_RE = re.compile(
     r"\b(?:is|are|was|were|be|been)\s+(?:\w+ly\s+)?$", re.IGNORECASE
 )
@@ -98,14 +94,20 @@ def is_hedged(text: str) -> bool:
 
 def causal_sentences(text: str) -> list[str]:
     """Sentences of ``text`` that contain a causal cue word."""
-    return [s for s in _SENTENCE_END.split(text) if _CUE_RE.search(s)]
+    return [s for s in SENTENCE_END.split(text) if _CUE_RE.search(s)]
 
 
-def _cue_disclaimed(sentence: str, cue: re.Match[str]) -> bool:
-    """Whether ``cue`` is the first causal cue after an in-clause epistemic disclaimer."""
-    for d in _DISCLAIMER_RE.finditer(sentence, 0, cue.start()):
+def _cue_disclaimed(sentence: str, cue: re.Match[str], *, work_item: bool) -> bool:
+    """Whether ``cue`` is the first causal cue after an in-clause epistemic disclaimer.
+
+    In a ``work_item`` "whether" or "if" disclaims too: it asks, not states.
+    """
+    openers = list(_DISCLAIMER_RE.finditer(sentence, 0, cue.start()))
+    if work_item:
+        openers += _QUESTION_RE.finditer(sentence, 0, cue.start())
+    for d in openers:
         between = sentence[d.end() : cue.start()]
-        if _DISCLAIMER_BREAK_RE.search(between) or _CUE_RE.search(between):
+        if CLAUSE_BREAK.search(between) or _CUE_RE.search(between):
             continue
         active = cue.group(0).lower() in ("caused", "led to", "resulted in") and not re.match(
             r"\s+by\b", sentence[cue.end() :], re.IGNORECASE
@@ -115,26 +117,35 @@ def _cue_disclaimed(sentence: str, cue: re.Match[str]) -> bool:
     return False
 
 
-def _has_undisclaimed_cue(sentence: str) -> bool:
-    return any(not _cue_disclaimed(sentence, m) for m in _CUE_RE.finditer(sentence))
+def _has_undisclaimed_cue(sentence: str, *, work_item: bool) -> bool:
+    return any(
+        not _cue_disclaimed(sentence, m, work_item=work_item)
+        for m in _CUE_RE.finditer(sentence)
+    )
 
 
 def unsupported_causes(
-    texts: list[str], cited_ids: set[str], allowed_ids: set[str]
+    texts: list[str],
+    cited_ids: set[str],
+    allowed_ids: set[str],
+    *,
+    work_items: bool = False,
 ) -> list[str]:
     """Causal sentences that are not hedged, or that no allowed cited id licenses.
 
     A sentence with a causal cue needs a hedge, and the answer must cite (in
     some claim's ``fact_ids``) at least one id from ``allowed_ids``. A narrow
     exception allows a causal cue that follows an in-clause epistemic disclaimer
-    (e.g. "does not establish that ... caused ...").
+    (e.g. "does not establish that ... caused ..."). In ``work_items`` one that
+    follows "whether" or "if" is allowed the same way.
     """
     licensed = bool(cited_ids & allowed_ids)
     return [
         sentence
         for text in texts
         for sentence in causal_sentences(text)
-        if _has_undisclaimed_cue(sentence) and not (licensed and is_hedged(sentence))
+        if _has_undisclaimed_cue(sentence, work_item=work_items)
+        and not (licensed and is_hedged(sentence))
     ]
 
 
@@ -150,18 +161,6 @@ def allowed_fact_ids(memory: Memory, cutoff: date | None) -> set[str]:
     """Ids that may license a hedged cause: context facts and known data quirks
     (spec §5.7 lists known data gaps as allowed facts), as of ``cutoff``."""
     return set(_allowed_fact_texts(memory, cutoff))
-
-
-def _fact_numbers(
-    fact_ids: Sequence[str], fact_texts: dict[str, str]
-) -> list[StatedNumber]:
-    """Numbers stated in the text of allowed facts/quirks cited in ``fact_ids``."""
-    return [
-        num
-        for fid in fact_ids
-        if (text := fact_texts.get(fid))
-        for num in extract_numbers(text)
-    ]
 
 
 def _matches_fact_float(value: float, fact_nums: Sequence[StatedNumber]) -> bool:
@@ -443,51 +442,100 @@ def _matches_column_mean_value(
     )
 
 
-def verify_answer(
+@dataclass(frozen=True)
+class ClaimEvidence:
+    """What one claim's numbers may trace to.
+
+    ``cited`` handles allow one derivation hop. The rest match directly only:
+    the ``backtests`` linked to cited forecasts, their summary ``scores`` (with
+    a score cue), their ``means`` (with an average cue), and the numbers
+    in the facts the claim cites.
+    """
+
+    cited: list[HandleInfo]
+    backtests: list[HandleInfo]
+    scores: list[HandleInfo]
+    means: list[HandleInfo]
+    fact_numbers: list[StatedNumber]
+
+
+@dataclass
+class _Check:
+    """One answer's check: its evidence, and what the steps found so far."""
+
+    question: str
+    evidence: list[ClaimEvidence]
+    #: every handle of the turn and of the claims; prose may match a cell directly.
+    everything: list[HandleInfo]
+    problems: list[str]
+    #: handles the answer rests on; an ungoverned one makes it off-model.
+    used: dict[str, HandleInfo]
+    #: the true cells or derived values behind claim values, never the rounded ones.
+    traced_values: list[float] = field(default_factory=list)
+
+    def use(self, handles: Sequence[HandleInfo]) -> None:
+        self.used.update({h.handle_id: h for h in handles})
+
+
+def _unique(handles: Iterable[HandleInfo]) -> list[HandleInfo]:
+    return list({h.handle_id: h for h in handles}.values())
+
+
+def _resolve(
     answer: Answer,
     *,
     question: str,
     handles: dict[str, HandleInfo],
-    memory: Memory,
-    cutoff: date | None,
+    fact_texts: dict[str, str],
     store: ResultStore,
-    charts: ChartStore | None = None,
-) -> Verification:
-    if not answer.claims and not extract_numbers(answer.narrative, exclude=question):
-        # Nothing claimed or stated: not an answer about the data, so the
-        # causal-cue scan does not apply ("because the data ends on ...").
-        return Verification(label="not_verified", reason=NO_CLAIMS, problems=[NO_CLAIMS])
+    charts: ChartStore | None,
+) -> _Check:
+    """Load what the claims and charts cite; note what is unknown or missing."""
     problems: list[str] = []
     known: dict[str, HandleInfo] = {}
+    backtests: dict[str, HandleInfo | None] = {}
 
     def resolve(handle_id: str) -> HandleInfo | None:
-        if handle_id in known:
-            return known[handle_id]
-        info = handles.get(handle_id) or load_handle_info(store, handle_id)
-        if info is not None:
+        if handle_id not in known:
+            info = handles.get(handle_id) or load_handle_info(store, handle_id)
+            if info is None:
+                return None
             known[handle_id] = info
-        return info
+        return known[handle_id]
 
-    fact_texts = _allowed_fact_texts(memory, cutoff)
-    fact_ids = set(fact_texts)
+    def linked_backtest(forecast: HandleInfo) -> HandleInfo | None:
+        handle_id = forecast.backtest_handle
+        if forecast.produced_by != "forecast" or not handle_id:
+            return None
+        if handle_id not in backtests:
+            info = load_handle_info(store, handle_id)
+            is_backtest = info is not None and info.produced_by == "backtest"
+            backtests[handle_id] = info if is_backtest else None
+        return backtests[handle_id]
 
-    claim_handles: list[list[HandleInfo]] = []
+    evidence: list[ClaimEvidence] = []
     for claim in answer.claims:
-        cited = []
+        cited: list[HandleInfo] = []
         for handle_id in claim.handles:
             info = resolve(handle_id)
             if info is None:
                 problems.append(f"unknown handle {handle_id}")
             else:
                 cited.append(info)
-        has_fact = (
-            claim.type in _FACT_ONLY_CLAIM_TYPES
-            and bool(fact_ids & set(claim.fact_ids))
-        )
-        if not cited and not has_fact:
+        facts = [fact_texts[fid] for fid in claim.fact_ids if fid in fact_texts]
+        if not cited and not (facts and claim.type in _FACT_ONLY_CLAIM_TYPES):
             snippet = " ".join(claim.text.split())[:80]
             problems.append(f'claim cites no evidence: "{snippet}"')
-        claim_handles.append(cited)
+        evidence.append(
+            ClaimEvidence(
+                cited=cited,
+                backtests=_unique(bt for h in cited if (bt := linked_backtest(h))),
+                scores=_summary_score_handles(cited),
+                means=_forecast_mean_handles(cited),
+                fact_numbers=[n for text in facts for n in extract_numbers(text)],
+            )
+        )
+
     for chart_id in answer.charts:
         stored = None
         try:
@@ -501,178 +549,130 @@ def verify_answer(
         for handle_id in chart_handles(stored.spec):
             resolve(handle_id)
 
-    for claim in answer.claims:
-        if claim.type != "causal":
-            continue
-        if not is_hedged(claim.text) or not fact_ids & set(claim.fact_ids):
-            problems.append("unsupported causal claim")
-    # Causes stated in prose (the narrative and every claim's text, per
-    # sentence) are checked too.
+    cited_by_claims = {h.handle_id: h for ev in evidence for h in ev.cited}
+    return _Check(
+        question=question,
+        evidence=evidence,
+        everything=list({**handles, **cited_by_claims}.values()),
+        problems=problems,
+        used=dict(known),
+    )
+
+
+def _check_causes(check: _Check, answer: Answer, fact_ids: set[str]) -> None:
+    """Causal claims, and causes stated in any prose (per sentence)."""
+    unsupported = [
+        claim
+        for claim in answer.claims
+        if claim.type == "causal"
+        and (not is_hedged(claim.text) or not fact_ids & set(claim.fact_ids))
+    ]
+    check.problems.extend("unsupported causal claim" for _ in unsupported)
     cited_ids = {fid for claim in answer.claims for fid in claim.fact_ids}
-    prose = [answer.narrative] + [c.text for c in answer.claims]
-    if (
+    prose = [answer.narrative, *(c.text for c in answer.claims)]
+    if not unsupported and (
         unsupported_causes(prose, cited_ids, fact_ids)
-        and "unsupported causal claim" not in problems
+        or unsupported_causes(answer.remaining, cited_ids, fact_ids, work_items=True)
     ):
-        problems.append("unsupported causal claim")
+        check.problems.append("unsupported causal claim")
 
-    backtest_cache: dict[str, HandleInfo | None] = {}
 
-    def linked_backtests(cited: Sequence[HandleInfo]) -> list[HandleInfo]:
-        out: list[HandleInfo] = []
-        seen_ids: set[str] = set()
-        for info in cited:
-            bt_id = info.backtest_handle if info.produced_by == "forecast" else None
-            if not bt_id or bt_id in seen_ids:
-                continue
-            if bt_id not in backtest_cache:
-                loaded = load_handle_info(store, bt_id)
-                backtest_cache[bt_id] = (
-                    loaded
-                    if loaded is not None and loaded.produced_by == "backtest"
-                    else None
-                )
-            bt = backtest_cache[bt_id]
-            if bt is not None:
-                seen_ids.add(bt_id)
-                out.append(bt)
-        return out
-
-    claim_backtests = [linked_backtests(cited) for cited in claim_handles]
-    all_cited_backtests = list(
-        {bt.handle_id: bt for bts in claim_backtests for bt in bts}.values()
-    )
-    claim_summary_scores = [_summary_score_handles(cited) for cited in claim_handles]
-    claim_forecast_means = [_forecast_mean_handles(cited) for cited in claim_handles]
-
-    # Claim values trace (one hop allowed) to the handles that claim cites, or
-    # directly (no derivation) to a cited forecast's linked backtest table or
-    # score-cued backtest_summary scores, a cited single-series forecast mean
-    # (yhat/baseline with same-clause cue), a cited forecast/backtest's
-    # noun-tied windows_used/horizon/levels, or an allowed cited fact/quirk's
-    # text. Only true handle/derived values from cited handles enter
-    # traced_claim_values.
-    cited_by_claims = {h.handle_id: h for cited in claim_handles for h in cited}
-    cited_list = list(cited_by_claims.values())
-    all_cited_summary_scores = _summary_score_handles(cited_list)
-    all_cited_forecast_means = _forecast_mean_handles(cited_list)
-    everything = list({**handles, **cited_by_claims}.values())
-    used: dict[str, HandleInfo] = {h.handle_id: h for h in known.values()}
-    traced_claim_values: list[float] = []
-    claim_fact_nums: list[list[StatedNumber]] = []
-    for claim, cited, bts, sscores, fmeans in zip(
-        answer.claims,
-        claim_handles,
-        claim_backtests,
-        claim_summary_scores,
-        claim_forecast_means,
-        strict=True,
-    ):
-        label_values = extract_label_values(claim.text)
-        claim_numbers = extract_numbers(claim.text)
-        stated_words = extract_number_words(claim.text)
-        has_score_cue = _SCORE_CUE_RE.search(claim.text) is not None
-        fnums = _fact_numbers(claim.fact_ids, fact_texts)
-        claim_fact_nums.append(fnums)
-        for value in claim.values:
-            if (
-                math.isfinite(value)
-                and float(value).is_integer()
-                and int(value) in label_values
-                and int(value) not in stated_words
-                and not any(matches(n, value) for n in claim_numbers)
-            ):
-                continue
-            matched = _trace_claim_value(value, claim.text, claim_numbers, cited)
-            if matched is not None:
-                traced_claim_values.append(matched)
-                continue
-            if (
-                _trace_claim_value(value, claim.text, claim_numbers, bts, derive=False)
-                is not None
-            ):
-                used.update({bt.handle_id: bt for bt in bts})
-                continue
-            if (
+def _check_claim_values(check: _Check, claim: Claim, evidence: ClaimEvidence) -> None:
+    """Every number in ``claim.values`` traces to the claim's own evidence."""
+    text = claim.text
+    numbers = extract_numbers(text)
+    label_values = extract_label_values(text) - extract_number_words(text)
+    has_score_cue = _SCORE_CUE_RE.search(text) is not None
+    for value in claim.values:
+        if (
+            math.isfinite(value)
+            and float(value).is_integer()
+            and int(value) in label_values
+            and not any(matches(n, value) for n in numbers)
+        ):
+            continue  # a year, date or interval label, not a measured value
+        matched = _trace_claim_value(value, text, numbers, evidence.cited)
+        if matched is not None:
+            check.traced_values.append(matched)
+            continue
+        if (
+            _trace_claim_value(value, text, numbers, evidence.backtests, derive=False)
+            is not None
+        ):
+            check.use(evidence.backtests)
+            continue
+        if (
+            (
                 has_score_cue
-                and _trace_claim_value(
-                    value, claim.text, claim_numbers, sscores, derive=False
-                )
+                and _trace_claim_value(value, text, numbers, evidence.scores, derive=False)
                 is not None
-            ):
-                continue
-            if _matches_column_mean_value(value, claim.text, claim_numbers, fmeans):
-                continue
-            if _matches_forecast_meta_value(value, cited, claim.text):
-                continue
-            if _matches_fact_float(value, fnums):
-                continue
-            problems.append(f"untraced number {value:g}")
+            )
+            or _matches_column_mean_value(value, text, numbers, evidence.means)
+            or _matches_forecast_meta_value(value, evidence.cited, text)
+            or _matches_fact_float(value, evidence.fact_numbers)
+        ):
+            continue
+        check.problems.append(f"untraced number {value:g}")
 
-    all_cited_fact_nums = [fn for fnums in claim_fact_nums for fn in fnums]
 
-    def trace_prose(
-        text: str,
-        cited: list[HandleInfo] | None,
-        fact_nums: Sequence[StatedNumber],
-        backtests: list[HandleInfo],
-        summary_scores: list[HandleInfo],
-        forecast_means: list[HandleInfo],
-    ) -> None:
-        meta_handles = cited if cited is not None else cited_list
-        for number in extract_numbers(text, exclude=question):
-            if cited is not None and trace_value(number, cited):
-                continue
-            if _matches_forecast_meta_prose(number, text, meta_handles):
-                continue
-            if _matches_fact_prose(number, fact_nums):
-                continue
-            bt_direct = direct_handles(number, backtests) if backtests else []
-            if bt_direct:
-                used.update({h.handle_id: h for h in bt_direct})
-                continue
-            if (
-                summary_scores
-                and _SCORE_CUE_RE.search(_clause_around(text, number.span))
-                and direct_handles(number, summary_scores)
-            ):
-                continue
-            if _matches_column_mean_prose(number, text, forecast_means):
-                continue
-            direct = direct_handles(number, everything)
-            if direct:
-                used.update({h.handle_id: h for h in direct})
-                continue
-            if any(matches(number, v) for v in traced_claim_values):
-                continue
-            problems.append(f"untraced number {number.raw}")
-
-    for claim, cited, fnums, bts, sscores, fmeans in zip(
-        answer.claims,
-        claim_handles,
-        claim_fact_nums,
-        claim_backtests,
-        claim_summary_scores,
-        claim_forecast_means,
-        strict=True,
+def _check_prose_number(
+    check: _Check, number: StatedNumber, text: str, evidence: ClaimEvidence
+) -> bool:
+    """Whether ``number`` matches the evidence, or a cell of the turn, directly."""
+    if _matches_forecast_meta_prose(number, text, evidence.cited) or _matches_fact_prose(
+        number, evidence.fact_numbers
     ):
-        trace_prose(claim.text, cited, fnums, bts, sscores, fmeans)
-    trace_prose(
-        answer.narrative,
-        None,
-        all_cited_fact_nums,
-        all_cited_backtests,
-        all_cited_summary_scores,
-        all_cited_forecast_means,
+        return True
+    if backtests := direct_handles(number, evidence.backtests):
+        check.use(backtests)
+        return True
+    if (
+        evidence.scores
+        and _SCORE_CUE_RE.search(_clause_around(text, number.span))
+        and direct_handles(number, evidence.scores)
+    ) or _matches_column_mean_prose(number, text, evidence.means):
+        return True
+    if direct := direct_handles(number, check.everything):
+        check.use(direct)
+        return True
+    return any(matches(number, v) for v in check.traced_values)
+
+
+def _check_prose(check: _Check, answer: Answer) -> None:
+    """Numbers in the claims' text, the narrative and the remaining items.
+
+    Only a claim's own text may derive a number from the handles it cites. The
+    rest of the prose rests on all claims together. The remaining items plan
+    work, so a quantity in words is no problem there.
+    """
+    for claim, ev in zip(answer.claims, check.evidence, strict=True):
+        for number in extract_numbers(claim.text, exclude=check.question):
+            if not trace_value(number, ev.cited) and not _check_prose_number(
+                check, number, claim.text, ev
+            ):
+                check.problems.append(f"untraced number {number.raw}")
+        check.problems += wording_problems(claim.text, exclude=check.question)
+
+    combined = ClaimEvidence(
+        cited=_unique(h for ev in check.evidence for h in ev.cited),
+        backtests=_unique(h for ev in check.evidence for h in ev.backtests),
+        scores=_unique(h for ev in check.evidence for h in ev.scores),
+        means=_unique(h for ev in check.evidence for h in ev.means),
+        fact_numbers=[n for ev in check.evidence for n in ev.fact_numbers],
     )
+    for text in (answer.narrative, *answer.remaining):
+        for number in extract_numbers(text, exclude=check.question):
+            if not _check_prose_number(check, number, text, combined):
+                check.problems.append(f"untraced number {number.raw}")
+    check.problems += wording_problems(answer.narrative, exclude=check.question)
 
-    if not answer.claims:
-        # Numbers stated but nothing cited: never verified.
-        problems.insert(0, "no evidence cited")
 
-    if problems:
-        return Verification(label="not_verified", reason=problems[0], problems=problems)
-    off_model = sorted({h.produced_by for h in used.values() if not h.governed})
+def _label(check: _Check) -> Verification:
+    if check.problems:
+        return Verification(
+            label="not_verified", reason=check.problems[0], problems=check.problems
+        )
+    off_model = sorted({h.produced_by for h in check.used.values() if not h.governed})
     if off_model:
         return Verification(
             label="verified_off_model",
@@ -680,3 +680,44 @@ def verify_answer(
             off_model_tools=off_model,
         )
     return Verification(label="verified", reason="every number traced")
+
+
+def verify_answer(
+    answer: Answer,
+    *,
+    question: str,
+    handles: dict[str, HandleInfo],
+    memory: Memory,
+    cutoff: date | None,
+    store: ResultStore,
+    charts: ChartStore | None = None,
+) -> Verification:
+    """Label ``answer``: every number traced, every cause supported, or why not."""
+    if (
+        not answer.claims
+        and not wording_problems(answer.narrative, exclude=question)
+        and not any(
+            extract_numbers(text, exclude=question)
+            for text in (answer.narrative, *answer.remaining)
+        )
+    ):
+        # Nothing claimed or stated: not an answer about the data, so the
+        # causal-cue scan does not apply ("because the data ends on ...").
+        return Verification(label="not_verified", reason=NO_CLAIMS, problems=[NO_CLAIMS])
+    fact_texts = _allowed_fact_texts(memory, cutoff)
+    check = _resolve(
+        answer,
+        question=question,
+        handles=handles,
+        fact_texts=fact_texts,
+        store=store,
+        charts=charts,
+    )
+    _check_causes(check, answer, set(fact_texts))
+    for claim, evidence in zip(answer.claims, check.evidence, strict=True):
+        _check_claim_values(check, claim, evidence)
+    _check_prose(check, answer)
+    if not answer.claims:
+        # Numbers stated but nothing cited: never verified.
+        check.problems.insert(0, "no evidence cited")
+    return _label(check)

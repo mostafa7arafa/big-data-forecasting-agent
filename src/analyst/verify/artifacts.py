@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any
 
 from langchain_core.messages import BaseMessage, ToolMessage
 
-from analyst.background import worker_report
+from analyst.background import message_field, worker_report
 from analyst.charts.store import CHART_ID_RE, ChartStore
 
 __all__ = ["collect_artifacts"]
@@ -18,12 +17,6 @@ _CHARTS_LINE = re.compile(
     re.MULTILINE | re.IGNORECASE,
 )
 _CHART_ID = re.compile(r"\bc_[0-9a-f]{10}\b")
-
-
-def _get(message: object, name: str) -> Any:
-    if isinstance(message, Mapping):
-        return message.get(name)
-    return getattr(message, name, None)
 
 
 def _is_tool_message(message: object) -> bool:
@@ -55,10 +48,10 @@ def collect_artifacts(
             out.append(aid)
 
     for message in messages:
-        if _is_tool_message(message) and _get(message, "name") == "make_chart":
-            if _get(message, "status") == "error":
+        if _is_tool_message(message) and message_field(message, "name") == "make_chart":
+            if message_field(message, "status") == "error":
                 continue
-            artifact = _get(message, "artifact")
+            artifact = message_field(message, "artifact")
             if not isinstance(artifact, Mapping):
                 continue
             aid = artifact.get("chart_id") or artifact.get("table_id")

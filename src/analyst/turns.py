@@ -9,7 +9,7 @@ Two anchors govern a thread:
   Continue stay citable and the original question's numbers stay exempt.
   A woken run is the exception once its task has a recorded question:
   :func:`answered_scopes` pairs the run with that question's messages instead.
-- **Run start** (:func:`run_start_index`, :func:`run_starts`): a question start,
+- **Run start** (:func:`run_start_index`): a question start,
   a ``continue`` message, or a background worker notification. Trace boundaries
   and interrupted-turn detection anchor here so each woken or continued run is
   recorded as its own run.
@@ -35,8 +35,10 @@ __all__ = [
     "ANSWER_KEY",
     "COMPACTION_SOURCE",
     "CONTINUE_SOURCE",
-    "NON_START_SOURCES",
+    "REFINED_NOTE",
+    "RUN_ID_KEY",
     "SOURCE_KEY",
+    "STOPPED_NOTE",
     "TURN_START_SOURCES",
     "answered_question_ids",
     "answered_scopes",
@@ -48,14 +50,17 @@ __all__ = [
     "message_text",
     "question_start_index",
     "run_start_index",
-    "run_starts",
     "source_of",
     "turn_messages",
     "turn_start_index",
+    "with_stopped_notes",
+    "without_answer_record",
 ]
 
 #: ``additional_kwargs`` key carrying the turn's structured ``Answer`` record.
 ANSWER_KEY = "analyst_answer"
+#: ``additional_kwargs`` key carrying the id of the run that wrote the answer.
+RUN_ID_KEY = "analyst_run_id"
 #: ``lc_source`` tag on pre-H1 compaction summary messages kept in older threads.
 COMPACTION_SOURCE = "compaction"
 #: ``source`` tag on Continue messages sent after a partial answer.
@@ -64,8 +69,17 @@ CONTINUE_SOURCE = "continue"
 SOURCE_KEY = "source"
 #: human message sources that always start a new turn.
 TURN_START_SOURCES: frozenset[str | None] = frozenset({None, "queue"})
-#: human message sources that belong to the current turn (``continue`` only after a partial answer).
-NON_START_SOURCES: frozenset[str] = frozenset({"steer", "continue", "verify", "plan"})
+#: added to a stopped question in what the model is sent.
+STOPPED_NOTE = (
+    "<system-reminder>This question was stopped before it was answered. It is only "
+    "context: do not answer it unless the user asks for it again."
+    "</system-reminder>"
+)
+#: the same when the next message is a steer an earlier run gave back.
+REFINED_NOTE = (
+    "<system-reminder>This question was not answered. The next message refines it."
+    "</system-reminder>"
+)
 
 
 def is_compaction_summary(message: object) -> bool:
@@ -138,6 +152,15 @@ def _answer_record(message: Any) -> Mapping[str, Any] | None:
     kwargs = getattr(message, "additional_kwargs", None)
     record = kwargs.get(ANSWER_KEY) if isinstance(kwargs, Mapping) else None
     return record if isinstance(record, Mapping) else None
+
+
+def without_answer_record[M: BaseMessage](message: M) -> M:
+    """``message`` as a model is sent it: without the bulky answer record."""
+    kwargs = message.additional_kwargs
+    if not isinstance(message, AIMessage) or not {ANSWER_KEY, RUN_ID_KEY} & kwargs.keys():
+        return message
+    kept = {k: v for k, v in kwargs.items() if k not in (ANSWER_KEY, RUN_ID_KEY)}
+    return message.model_copy(update={"additional_kwargs": kept})
 
 
 def _is_plain_or_queued_start(message: BaseMessage) -> bool:
@@ -222,11 +245,6 @@ def question_start_index(messages: Sequence[BaseMessage]) -> int | None:
 def turn_start_index(messages: Sequence[BaseMessage]) -> int | None:
     """Index of the latest turn-starting user message, or None when none exists."""
     return question_start_index(messages)
-
-
-def run_starts(messages: Sequence[BaseMessage]) -> list[int]:
-    """Indices of every message in ``messages`` that starts a run."""
-    return [i for i, message in enumerate(messages) if is_run_start(message)]
 
 
 def run_start_index(messages: Sequence[BaseMessage]) -> int | None:
@@ -393,3 +411,43 @@ def exempt_text(messages: Sequence[BaseMessage]) -> str:
         else:
             parts.extend(_ask_user_answer_values(message))
     return "\n".join(parts)
+
+
+def with_stopped_notes(
+    messages: Sequence[BaseMessage], woken_runs: Mapping[str, Sequence[str]] | None
+) -> list[BaseMessage]:
+    """``messages`` as the model is sent them: an unanswered question says so.
+
+    A user question is unanswered when, with no answer in between, another user
+    question follows it, or a background result starts a run that answers other
+    questions (``woken_runs``, the current run included). A question keeps its
+    first note, so the cached prompt prefix changes at most once per stop.
+    """
+    out = list(messages)
+    pending: int | None = None  # index of the latest question with no answer yet
+
+    def mark(note: str) -> None:
+        if pending is not None:
+            out[pending] = _with_note(messages[pending], note)
+
+    for i, message in enumerate(messages):
+        if _is_plain_or_queued_start(message):
+            returned_steer = "note" in message.additional_kwargs
+            mark(REFINED_NOTE if returned_steer else STOPPED_NOTE)
+            pending = i
+        elif pending is not None and message.id in (woken_runs or {}):
+            if messages[pending].id not in woken_runs[message.id]:
+                mark(STOPPED_NOTE)
+                pending = None
+        elif isinstance(message, AIMessage) and not message.tool_calls:
+            pending = None
+    return out
+
+
+def _with_note(message: BaseMessage, note: str) -> BaseMessage:
+    content = message.content
+    if isinstance(content, str):
+        noted: Any = f"{content}\n\n{note}"
+    else:
+        noted = [*content, {"type": "text", "text": note}]
+    return message.model_copy(update={"content": noted})
