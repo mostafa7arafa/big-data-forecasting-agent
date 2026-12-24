@@ -31,6 +31,8 @@
 - **W3a-R2: typing while the agent waits for an answer.** The message is delivered as a steer and the open question is skipped, so the agent reads it in the same turn. A plain new submit would abandon the paused run. Cost if wrong: the user picks an option instead.
 - **W3a-R3: a continued turn keeps every part.** The card shows the first, partial answer, a "continued" divider, then the next answer. Cost if wrong: a longer card.
 - **W3a-R4: a queued question waits for the turn to end.** A server-side queued run starts even when the agent has an open question, and cancels it. So Queue writes an inbox item with mode `queue`; the server starts it as its own run when the turn has ended, never while a question is open. Found by the H1 final review. Cost if wrong: a queued question starts a little later.
+- **W3a-R5: Stop returns undelivered steers to the composer.** The server puts a steer back in the inbox when its run is stopped, and would run it after the next question, where "only Queens" lands on the wrong one (seen live). So after a Stop settles, the dashboard deletes the thread's returned steers from the inbox and puts their text back in the composer, before any text already there. After an error the server's behaviour stays. Cost if wrong: the user presses Enter once more.
+- **W3a-R6: a background result that finishes after a Stop says so.** The Agent Server keeps a stopped thread "interrupted", and deepagents wakes only idle threads, so the result waits for the next message (checked live; it is not lost). The tray shows "Result ready" with a "Show it" button, which sends "Show me the background result." as a normal question.
 
 ## Review Focus
 
@@ -115,6 +117,8 @@ const HOSTILE = [
   - A steer just sent shows as `pending` under the question. When the state holds its id, there is one bubble, now `delivered`.
   - A `{"type": "steer", "id", "status": "queued"}` event, or a `source: "queue"` message with that steer's id, moves the text to its own turn, tagged "queued · arrived after the answer".
   - A question sent with Queue is tagged "queued" before and after it settles.
+  - After a Stop, a steer that never reached the thread leaves the inbox and its text is back in the composer; one that reached it stays on the turn (W3a-R5). A Stop with no steer leaves the composer alone.
+  - A task that is done on a stopped thread shows "Result ready" and "Show it" in the tray; it goes back to normal once the result is in the thread (W3a-R6).
   - A stopped turn's label reads "stopped"; a turn that ended by an error or a lost run still reads "interrupted".
   - A thread saved before this change gives the same turns as today (existing fixtures).
   - An answer with nothing to check (reason `no claims (decline or acknowledgement)`) shows a neutral label, not "Not verified" (spec goal 7).
