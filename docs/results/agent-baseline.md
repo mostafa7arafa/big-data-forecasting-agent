@@ -135,3 +135,45 @@ The same harness and graders, re-run after Plan W1 added the typed chart catalog
 - Latency: median 33.9 s, p95 106.5 s (B2: 21.2 s and 67.8 s). Reasoning summaries add time, and a single run is noisy.
 - Mean trajectory score: 0.91 (B2: 0.89). Mean tokens 16,643 per question.
 - Small categories stay noisy: one question moves trap by 20 points.
+
+## Plan H1: the agentic harness (55 + 6 questions)
+
+The analyst now runs on deepagents with skills, helpers, `ask_user`, steering and budgets. The 55 questions and their expected answers are the same as in W1. Six vague questions are new and are scored apart: the agent should ask before it answers.
+
+One run is noisy, so this is three runs of `make eval-agent` on 2026-12-24 with `openai:gpt-6-luna`, max concurrency 3. **The code changed between the runs** (verifier precision, forecast evidence, named filters), so they are not three repeats of one version.
+
+| Run | Git | Experiment |
+|---|---|---|
+| 1 | `2b79795` | `openai-gpt-6-luna-2b79795-f0d311ec` |
+| 2 | `0c36bb8` | `openai-gpt-6-luna-0c36bb8-0a3a66f1` |
+| 3 | `d6c0de4` | `openai-gpt-6-luna-d6c0de4-b36aa747` |
+
+| Category | Rows | W1 | Run 1 | Run 2 | Run 3 |
+|---|---:|---:|---:|---:|---:|
+| Lookup | 20 | 16 | 16 | 15 | 14 |
+| Comparison | 8 | 6 | 8 | 7 | 8 |
+| Forecast | 8 | 7 | 7 | 7 | 7 |
+| Off-model (`run_sql`) | 6 | 2 | 6 | 4 | 6 |
+| Python (`run_python`) | 5 | 5 | 5 | 5 | 4 |
+| Grounding trap | 5 | 3 | 4 | 3 | 3 |
+| Safe handling | 3 | 2 | 3 | 3 | 3 |
+| **All** | **55** | **41** | **49** | **44** | **45** |
+| All, strict number matching | 55 | 41 | 48 | 42 | 41 |
+| Asked without need | 55 | n/a | 0 | 0 | 1 |
+| Asked on a vague question | 6 | n/a | 5 | 4 | 4 |
+| Labelled Not verified | 55 | 20 | 9 | 5 | 4 |
+
+| Measure | W1 | Run 1 | Run 2 | Run 3 |
+|---|---:|---:|---:|---:|
+| Latency, median | 33.9 s | 18.8 s | 18.5 s | 19.1 s |
+| Latency, p95 | 106.5 s | 76.3 s | 57.0 s | 56.6 s |
+| Cost per question | n/a | $0.0016 | $0.0015 | $0.0015 |
+
+**Targets:** at least 41 of 55 was met in every run. Asking on at least 5 of the 6 vague questions was met only in run 1. The prompt was not tuned to those six rows.
+
+**How to read it:**
+- The strict row uses W1's rule: a claim's value must equal the expected one almost exactly. The main row also accepts a correctly rounded value with enough significant digits, but only on rows that set no tolerance of their own. W1 was graded only by the strict rule, and by that rule run 3 equals W1 (41).
+- The verifier and the graders share the rule for what counts as a causal claim, and H1 relaxed it for sentences such as "this does not establish that X caused Y". Regrading run 3 with the older rule changed no result.
+- Rows that failed in all three runs: a003, a009 and a012 (right value, but these rows allow an error of one in a million, so "$19.82" or "87.98%" fails), a037 (three-month forecast; the agent gives two and says why), a047, and a061 (did not ask).
+- a010 fails when the agent is more precise than the expected answer: the row expects 7.99, already rounded, and run 3 said 7.995 (7.9948 unrounded). The graders were left alone so the numbers stay comparable with W1.
+- a044 in run 3 is a real mistake: the drop on 21–24 September 2023 was reported without the known data gap.

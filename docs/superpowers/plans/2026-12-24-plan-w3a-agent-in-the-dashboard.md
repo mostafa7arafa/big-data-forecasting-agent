@@ -30,6 +30,7 @@
 - **W3a-R1: a `todos` stream event instead of `stream.values.todos`.** The analyst runs as a nested agent, so the root state gets `todos` only when the node ends. Cost if wrong: one small event to remove.
 - **W3a-R2: typing while the agent waits for an answer.** The message is delivered as a steer and the open question is skipped, so the agent reads it in the same turn. A plain new submit would abandon the paused run. Cost if wrong: the user picks an option instead.
 - **W3a-R3: a continued turn keeps every part.** The card shows the first, partial answer, a "continued" divider, then the next answer. Cost if wrong: a longer card.
+- **W3a-R4: a queued question waits for the turn to end.** A server-side queued run starts even when the agent has an open question, and cancels it. So Queue writes an inbox item with mode `queue`; the server starts it as its own run when the turn has ended, never while a question is open. Found by the H1 final review. Cost if wrong: a queued question starts a little later.
 
 ## Review Focus
 
@@ -116,6 +117,7 @@ const HOSTILE = [
   - A question sent with Queue is tagged "queued" before and after it settles.
   - A stopped turn's label reads "stopped"; a turn that ended by an error or a lost run still reads "interrupted".
   - A thread saved before this change gives the same turns as today (existing fixtures).
+  - An answer with nothing to check (reason `no claims (decline or acknowledgement)`) shows a neutral label, not "Not verified" (spec goal 7).
 - [ ] **Step 2:** Run (FAIL). Implement. Steers render between the question and the answer card, in the order sent. After a reload, "stopped" comes from the thread's last run status (`runs.list`); when that is unknown, say "interrupted".
 - [ ] **Step 3:** Run (PASS). Commit `feat(web): steered, queued and stopped are told apart`.
 
@@ -148,6 +150,7 @@ const HOSTILE = [
   - A failed resume unlocks the card and keeps the choices.
   - Stop while waiting ends the wait, the turn reads "stopped", and the next question starts a normal run (Review Focus 4).
   - Sending from the composer while waiting writes the inbox item first, then resumes with `cancelled` (W3a-R2).
+  - A question queued before or while the agent waits doesn't cancel the wait. It runs as its own turn after the answer, and nothing is lost if the user skips or stops (W3a-R4; server test in `tests/unit/test_steer_inbox.py`).
   - An interrupt whose value doesn't parse shows "The agent asked something this page can't show" with a Skip button.
 - [ ] **Step 4:** Run (FAIL). Implement with `stream.respond(value, { interruptId })`. Check in the installed SDK that the resumed run gets `config.configurable`; if it doesn't, pass it explicitly. The composer placeholder while waiting: "Answer above, or tell the agent something else…".
 - [ ] **Step 5:** The rail shows "waiting for you" from the thread's `status: "interrupted"` when an interrupt is open. The trace panel shows the same words, and its clock stops.
