@@ -2456,3 +2456,101 @@ def test_numeric_columns_helper_removed():
     import analyst.verify.trace as trace_mod
 
     assert not hasattr(trace_mod, "_numeric_columns")
+
+
+# --- Plan H1, Task 11 Part A (A1) -------------------------------------------
+
+
+def test_range_shares_unit_and_rejects_wrong_lower_bound(tmp_path):
+    """Task 11 A1 (+ fix 1): strict range unit sharing; labels, em dashes, and masked gaps never join."""
+    for text, expected in (
+        ("80% interval 3.42–3.80M", [(3.42, 1e6), (3.8, 1e6)]),
+        ("3.42-3.80M", [(3.42, 1e6), (3.8, 1e6)]),
+        ("2.90 to 3.34M", [(2.9, 1e6), (3.34, 1e6)]),
+        ("3.42 – 3.80M", [(3.42, 1e6), (3.8, 1e6)]),
+        ("3.42 to 3.80M", [(3.42, 1e6), (3.8, 1e6)]),
+        ("3.42–3.80 million", [(3.42, 1e6), (3.8, 1e6)]),
+        ("3.42–3.80 thousand", [(3.42, 1e3), (3.8, 1e3)]),
+        ("12–18k", [(12.0, 1e3), (18.0, 1e3)]),
+        ("1.2 to 1.5 billion", [(1.2, 1e9), (1.5, 1e9)]),
+        ("March 12 thousand trips", [(12.0, 1e3)]),
+    ):
+        got = [(n.value, n.scale) for n in extract_numbers(text)]
+        assert got == expected, (text, got)
+
+    # Never percent, year, date, em dash, unequal decimals, masked gap, or words between.
+    for text, expected in (
+        ("3.42–3.80%", [(3.42, 1, False), (3.8, 1, True)]),
+        ("up 12.3% to 3.9 million", [(12.3, 1, True), (3.9, 1e6, False)]),
+        ("2025–2026M", [(2026.0, 1e6, False)]),
+        ("2024-01-01 to 3.9M", [(3.9, 1e6, False)]),
+        ("1.2—1.5B", [(1.2, 1, False), (1.5, 1e9, False)]),
+        ("from 3 to 4.1M zones", [(3.0, 1, False), (4.1, 1e6, False)]),
+        ("from 3 zones to 4.1M trips", [(3.0, 1, False), (4.1, 1e6, False)]),
+        ("from 3,420 to 4.1M trips", [(3420.0, 1, False), (4.1, 1e6, False)]),
+        ("Ran 3 - 80% prediction interval 3.42M", [(3.0, 1, False), (3.42, 1e6, False)]),
+        ("Ran 3 to 12 months 3.4M", [(3.0, 1, False), (3.4, 1e6, False)]),
+    ):
+        got = [(n.value, n.scale, n.percent) for n in extract_numbers(text)]
+        assert got == expected, (text, got)
+
+    # End-to-end verification: 3.42–3.80M passes; 3.55–3.80M fails when lower bound is 3.42M.
+    store = ResultStore(tmp_path)
+    h = save(store, [3_420_390.23, 3_802_373.09], produced_by="forecast")
+    ok = Answer(
+        narrative="80% interval 3.42–3.80M.",
+        claims=[
+            Claim(
+                text="80% interval 3.42–3.80M.",
+                type="forecast",
+                values=[3_420_390.23, 3_802_373.09],
+                handles=[h],
+            )
+        ],
+    )
+    assert run(ok, {}, store).label == "verified"
+
+    bad = Answer(
+        narrative="80% interval 3.55–3.80M.",
+        claims=[
+            Claim(
+                text="80% interval 3.55–3.80M.",
+                type="forecast",
+                values=[3_420_390.23, 3_802_373.09],
+                handles=[h],
+            )
+        ],
+    )
+    assert run(bad, {}, store).label == "not_verified"
+
+    # Part A fix 1 must-fail: labels/non-ranges must NOT inherit the next number's unit.
+    for idx, (text, vals, cells) in enumerate(
+        [
+            ("Vendor 2 — 8.1M trips.", [8_100_000], [8_100_000.0, 2_000_000.0]),
+            ("Zone 4 - 3.9M trips.", [3_900_000], [3_900_000.0, 4_200_000.0]),
+            ("Zone 4 - 9M trips.", [9_000_000], [9_000_000.0, 4_000_000.0]),
+            ("The busiest hour had 5 — 3.2M trips in total.", [3_200_000], [3_200_000.0, 5_400_000.0]),
+            ("The fleet grew from 3 to 4.1M trips.", [4_100_000], [4_100_000.0, 3_000_000.0]),
+        ]
+    ):
+        hi = save(store, cells, tag=f"a1_bad_{idx}")
+        ans = Answer(
+            narrative=text,
+            claims=[Claim(text=text, type="descriptive", values=vals, handles=[hi])],
+        )
+        assert run(ans, {}, store).label == "not_verified", text
+
+    # Part A fix 1 must-pass: top-5 rank preserved; mixed-precision 950 to 1.2k stays unscaled.
+    h_top5 = save(store, [3_200_000.0], tag="a1_top5")
+    top5 = Answer(
+        narrative="Top 5 - 3.2M trips.",
+        claims=[Claim(text="Top 5 - 3.2M trips.", type="descriptive", values=[3_200_000], handles=[h_top5])],
+    )
+    assert run(top5, {}, store, question="top 5 zones?").label == "verified"
+
+    h_950 = save(store, [950.0, 1200.0], tag="a1_950")
+    fell_950 = Answer(
+        narrative="Fell from 950 to 1.2k.",
+        claims=[Claim(text="Fell from 950 to 1.2k.", type="comparative", values=[950, 1200], handles=[h_950])],
+    )
+    assert run(fell_950, {}, store).label == "verified"

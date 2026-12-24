@@ -9,6 +9,7 @@ its cutoff.
 from collections.abc import Callable
 from datetime import date
 
+from analyst.data.results import is_result_handle_id
 from analyst.errors import UnknownNameError
 from analyst.semantic.model import (
     ContextFact,
@@ -53,13 +54,28 @@ here and in a forecast card's `candidates_source`.\
 """
 
 
+_DESCRIBE_ONLY_TARGETS = frozenset({"coverage", "schema"})
+
+
+def _is_describe_target(topic: str) -> bool:
+    return (
+        topic in _DESCRIBE_ONLY_TARGETS
+        or topic.startswith("dimension:")
+        or is_result_handle_id(topic)
+    )
+
+
 def read_topic(memory: Memory, topic: str, *, cutoff: date | None) -> str:
     """Render one knowledge topic as compact Markdown (at most 4,096 chars)."""
     if topic not in TOPICS:
         available = ", ".join(TOPICS)
+        if _is_describe_target(topic):
+            hint = f"call describe({topic!r}) instead; or read_knowledge with one of: {available}"
+        else:
+            hint = f"call read_knowledge with one of: {available}"
         raise UnknownNameError(
             f"unknown knowledge topic {topic!r}; available: {available}",
-            hint=f"call read_knowledge with one of: {available}",
+            hint=hint,
         )
     if topic == "recap":
         # Free prose cannot be date-filtered, so it never leaks past a cutoff.

@@ -17,6 +17,7 @@ woken by a task's notification is narrowed to them.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import replace
@@ -71,6 +72,11 @@ ASYNC_TASK_TOOL_NAMES: frozenset[str] = frozenset(
     t.name for t in AsyncSubAgentMiddleware(async_subagents=[WORKER]).tools
 )
 START_TOOL = "start_async_task"
+_CHECK_TOOL = "check_async_task"
+_RUNNING_STATUSES = frozenset({"running", "pending"})
+_STILL_RUNNING_REPLY = (
+    "Still running. Its result arrives by itself; finish your answer now."
+)
 
 # --- notifications -----------------------------------------------------------
 
@@ -400,6 +406,82 @@ class BackgroundGuard(AgentMiddleware):
             result, update={**result.update, "background_contexts": recorded}
         )
 
+    @staticmethod
+    def _already_checked(request: ToolCallRequest) -> bool:
+        task_id = (request.tool_call.get("args") or {}).get("task_id")
+        if not isinstance(task_id, str) or not task_id:
+            return False
+        state = request.state if isinstance(request.state, Mapping) else {}
+        messages = state.get("messages") or []
+        if not messages:
+            return False
+        from analyst.turns import run_start_index
+
+        start = run_start_index(messages)
+        call_id = request.tool_call.get("id")
+        for message in messages[start:]:
+            if not isinstance(message, AIMessage):
+                continue
+            for tc in getattr(message, "tool_calls", None) or ():
+                if tc.get("id") == call_id:
+                    return False
+                if (
+                    tc.get("name") == _CHECK_TOOL
+                    and (tc.get("args") or {}).get("task_id") == task_id
+                ):
+                    return True
+        return False
+
+    @staticmethod
+    def _tool_message_status(msg: ToolMessage) -> str | None:
+        if not isinstance(msg.content, str):
+            return None
+        try:
+            data = json.loads(msg.content)
+        except ValueError:
+            return None
+        if isinstance(data, Mapping) and isinstance(data.get("status"), str):
+            return data["status"]
+        return None
+
+    @classmethod
+    def _result_status(cls, result: Any, task_id: str | None) -> str | None:
+        if isinstance(result, Command) and isinstance(result.update, Mapping):
+            tasks = result.update.get("async_tasks")
+            if isinstance(tasks, Mapping) and task_id in tasks:
+                task = tasks[task_id]
+                if isinstance(task, Mapping) and isinstance(task.get("status"), str):
+                    return task["status"]
+            for msg in result.update.get("messages") or ():
+                if isinstance(msg, ToolMessage):
+                    return cls._tool_message_status(msg)
+            return None
+        if isinstance(result, ToolMessage):
+            return cls._tool_message_status(result)
+        return None
+
+    def _finish_check(
+        self, request: ToolCallRequest, result: Any, *, repeated: bool
+    ) -> Any:
+        if not repeated:
+            return result
+        task_id = (request.tool_call.get("args") or {}).get("task_id")
+        if self._result_status(result, task_id) not in _RUNNING_STATUSES:
+            return result
+        if isinstance(result, Command) and isinstance(result.update, Mapping):
+            msgs = result.update.get("messages")
+            if isinstance(msgs, list):
+                replaced = [
+                    m.model_copy(update={"content": _STILL_RUNNING_REPLY})
+                    if isinstance(m, ToolMessage)
+                    else m
+                    for m in msgs
+                ]
+                return replace(result, update={**result.update, "messages": replaced})
+        if isinstance(result, ToolMessage):
+            return result.model_copy(update={"content": _STILL_RUNNING_REPLY})
+        return result
+
     def wrap_tool_call(
         self,
         request: ToolCallRequest,
@@ -409,6 +491,9 @@ class BackgroundGuard(AgentMiddleware):
             return handler(request)
         if refused := self._refuse_off(request):
             return refused
+        if request.tool_call["name"] == _CHECK_TOOL:
+            repeated = self._already_checked(request)
+            return self._finish_check(request, handler(request), repeated=repeated)
         if request.tool_call["name"] != START_TOOL:
             return handler(request)
         prepared = self._prepare(request, self._occupied(request))
@@ -425,6 +510,9 @@ class BackgroundGuard(AgentMiddleware):
             return await handler(request)
         if refused := self._refuse_off(request):
             return refused
+        if request.tool_call["name"] == _CHECK_TOOL:
+            repeated = self._already_checked(request)
+            return self._finish_check(request, await handler(request), repeated=repeated)
         if request.tool_call["name"] != START_TOOL:
             return await handler(request)
         prepared = self._prepare(request, await self._aoccupied(request))

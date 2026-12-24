@@ -62,9 +62,10 @@ rows. A tool error comes with a hint: fix the call and try again."""
 CLAIM_RULES = """\
 ## Answer
 Finish with the structured answer: a short `narrative` plus `claims`.
-- Every number you state comes from a tool result: put it in a claim's \
-`values` and cite the handle ids it came from in `handles`. Never invent, \
-estimate or recall a number.
+- Every number you state comes from a tool result, cited in `handles`; never \
+invent, estimate or recall a number. `values` holds every measured, predicted \
+or derived figure the claim's text states, never dates, years, interval \
+levels, the horizon or window counts.
 - Round large numbers with a unit (3.61M, 26k), or give the exact value; \
 never write a rounded number in full (3,611,000).
 - A derived number (difference, % change, share or ratio) uses at most one \

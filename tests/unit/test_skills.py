@@ -101,6 +101,17 @@ def test_forecast_skill_requires_seasonal_naive():
     assert "SeasonalNaive" in forecast_text
 
 
+def test_explore_data_skill_puts_coverage_with_describe():
+    """Task 11 A3: explore-data skill pairs coverage with describe, not read_knowledge."""
+    skill_files = load_skill_files()
+    text = file_data_to_string(skill_files["/skills/explore-data/SKILL.md"])
+    orient_line = next(line for line in text.splitlines() if "Orient first" in line)
+    describe_idx = orient_line.index("`describe`")
+    rk_idx = orient_line.index("`read_knowledge`")
+    cov_idx = orient_line.lower().index("coverage")
+    assert cov_idx < rk_idx and describe_idx < rk_idx
+
+
 @pytest.mark.parametrize("skill_name", ["explore-data", "compare"])
 def test_chart_rule_in_skills(skill_name: str):
     skill_files = load_skill_files()

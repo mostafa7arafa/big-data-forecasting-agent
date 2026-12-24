@@ -490,6 +490,16 @@ def test_prompt_claim_rules_narrative_only_and_method_wording():
     assert '"due to"' in p or "'due to'" in p or "`due to`" in p
 
 
+def test_prompt_claim_values_rule():
+    """Task 11 A2 (+ fix 1): values holds every measured, predicted or derived figure, never labels."""
+    memory = registry.get_service("events", None).memory
+    p = build_system_prompt(memory, dataset="ds", cutoff=None, background=False)
+    assert (
+        "`values` holds every measured, predicted or derived figure the claim's text "
+        "states, never dates, years, interval levels, the horizon or window counts."
+    ) in p
+
+
 # --- fix round 2 -----------------------------------------------------------
 
 

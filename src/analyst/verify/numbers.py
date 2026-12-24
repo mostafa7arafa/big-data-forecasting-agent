@@ -2,11 +2,12 @@
 
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import ROUND_HALF_UP, Decimal
 
 _SCALES = {
     "k": 1e3,
+    "thousand": 1e3,
     "m": 1e6,
     "mn": 1e6,
     "million": 1e6,
@@ -24,7 +25,7 @@ _MONTH = (
 # number ("March 3,412,005", "March 3.2M", "May 5k", "June 12%").
 _DAY = (
     r"(?:3[01]|[12]\d|0?[1-9])(?!\d)(?:st|nd|rd|th)?"
-    r"(?![.,]\d)(?!\s?(?:%|(?i:percent|million|billion|mn|bn|k|m|b)\b))"
+    r"(?![.,]\d)(?!\s?(?:%|(?i:percent|thousand|million|billion|mn|bn|k|m|b)\b))"
 )
 
 _NUMBER_WORDS = {
@@ -137,8 +138,10 @@ _NUMBER = re.compile(
     r"(?P<num>\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
     # Scientific notation ("1e6", "2.5E-3") is one value: the exponent is a scale.
     r"(?:[eE](?P<exp>[-+]?\d+)\b)?"
-    r"(?:\s?(?:(?P<suf>%|(?i:percentage\s+points?|percent|pp|billion|million|bn|mn)\b)|(?P<suf1>[kKmMB]\b)))?"
+    r"(?:\s?(?:(?P<suf>%|(?i:percentage\s+points?|percent|pp|thousand|billion|million|bn|mn)\b)|(?P<suf1>[kKmMB]\b)))?"
 )
+_RANGE_JOIN_PLAIN = re.compile(r"^(?:[\u2013-]|\s+to\s+)$", re.IGNORECASE)
+_RANGE_JOIN_DECIMAL = re.compile(r"^(?:\s*[\u2013-]\s*|\s+to\s+)$", re.IGNORECASE)
 
 _YEAR_RANGE_BEFORE = re.compile(r"\b(?:19|20|21)\d{2}\s*[-–—/]\s*$")
 # A bare 1900-2100 integer is a year unless it is a quantity: a quantity cue
@@ -267,7 +270,7 @@ def _is_year_label(masked: str, m: re.Match[str]) -> bool:
 
 
 def _extract(text: str) -> list[StatedNumber]:
-    out: list[StatedNumber] = []
+    items: list[tuple[StatedNumber, bool, bool]] = []
     masked = _mask(text)
     for m in _NUMBER.finditer(masked):
         if _is_year_label(masked, m):
@@ -282,19 +285,34 @@ def _extract(text: str) -> list[StatedNumber]:
         decimals = len(digits.split(".")[1]) if "." in digits else 0
         suf_low = suffix.lower() if suffix else ""
         percent = suf_low in ("%", "percent", "pp") or suf_low.startswith("percentage")
+        has_unit = suf_low in _SCALES
         scale = _SCALES.get(suf_low, 1) if suffix else 1
         if exponent is not None:
             scale *= 10.0 ** int(exponent)
-        out.append(
-            StatedNumber(
-                value=value,
-                decimals=decimals,
-                scale=scale,
-                percent=percent,
-                raw=m.group(0).strip(),
-                span=(m.start(), m.start() + len(m.group(0).rstrip())),
-            )
+        bare = suffix is None and exponent is None and "," not in digits
+        num = StatedNumber(
+            value=value,
+            decimals=decimals,
+            scale=scale,
+            percent=percent,
+            raw=m.group(0).strip(),
+            span=(m.start(), m.start() + len(m.group(0).rstrip())),
         )
+        items.append((num, bare, has_unit))
+    out: list[StatedNumber] = []
+    for i, (num, bare, _) in enumerate(items):
+        if bare and i + 1 < len(items):
+            nxt, _, nxt_has_unit = items[i + 1]
+            gap = text[num.span[1] : nxt.span[0]]
+            join_re = _RANGE_JOIN_DECIMAL if num.decimals > 0 else _RANGE_JOIN_PLAIN
+            if (
+                nxt_has_unit
+                and num.decimals == nxt.decimals
+                and num.value < nxt.value
+                and join_re.match(gap)
+            ):
+                num = replace(num, scale=nxt.scale)
+        out.append(num)
     return out
 
 

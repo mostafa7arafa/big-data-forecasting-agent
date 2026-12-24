@@ -179,7 +179,16 @@ def test_unknown_topic_hint(memory):
     with pytest.raises(UnknownNameError) as excinfo:
         read_topic(memory, "weather", cutoff=None)
     assert "metrics" in excinfo.value.hint
+    assert "describe(" not in excinfo.value.hint
     assert "weather" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("target", ["coverage", "schema", "dimension:area", "r_0123456789"])
+def test_unknown_topic_hint_points_to_describe_for_describe_targets(memory, target):
+    """Task 11 A3: unknown read_knowledge topic hints describe(...) when target is a describe target."""
+    with pytest.raises(UnknownNameError) as excinfo:
+        read_topic(memory, target, cutoff=None)
+    assert f"describe({target!r})" in excinfo.value.hint
 
 
 def test_long_topic_is_truncated(memory):
