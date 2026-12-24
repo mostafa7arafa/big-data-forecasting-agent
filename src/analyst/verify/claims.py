@@ -24,6 +24,7 @@ from analyst.verify.numbers import (
 from analyst.verify.trace import (
     HandleInfo,
     direct_handles,
+    float_matches,
     load_handle_info,
     trace_float,
     trace_value,
@@ -221,7 +222,14 @@ def _matches_forecast_meta_prose(
     )
 
 
-_CLAUSE_BOUNDARY = re.compile(r"[.!?;]|\s+[\u2013\u2014-]\s+|,\s+")
+_CLAUSE_BOUNDARY = re.compile(
+    r"\.(?!\d)|[!?;]|\n+|\s+[\u2013\u2014-]\s+|,\s+|\b(?:but|while|whereas)\b",
+    re.IGNORECASE,
+)
+_MEAN_CUE_RE = re.compile(r"\b(?:averages?|averaged|mean)\b", re.IGNORECASE)
+_SCORE_CUE_RE = re.compile(
+    r"\b(?:mase|mae|error|coverage|baseline|backtest)\b", re.IGNORECASE
+)
 _DECREASE_RE = re.compile(
     r"\b(?:down|fell|fall|drop(?:ped)?|declined?|decreased?|lower|fewer|less)\b",
     re.IGNORECASE,
@@ -240,6 +248,69 @@ def _clause_around(text: str, span: tuple[int, int]) -> str:
     m_after = _CLAUSE_BOUNDARY.search(text, end)
     hi = m_after.start() if m_after else len(text)
     return text[lo:hi]
+
+
+def _summary_score_handles(cited: Sequence[HandleInfo]) -> list[HandleInfo]:
+    """Direct-only HandleInfo wrappers over forecast ``backtest_summary`` scores."""
+    return [
+        HandleInfo(
+            handle_id=h.handle_id,
+            produced_by=h.produced_by,
+            governed=h.governed,
+            values=list(h.summary_scores),
+        )
+        for h in cited
+        if h.produced_by == "forecast" and h.summary_scores
+    ]
+
+
+def _forecast_mean_handles(cited: Sequence[HandleInfo]) -> list[HandleInfo]:
+    """Direct-only HandleInfo wrappers over single-series forecast ``yhat``/``baseline`` means."""
+    return [
+        HandleInfo(
+            handle_id=h.handle_id,
+            produced_by=h.produced_by,
+            governed=h.governed,
+            values=list(h.forecast_means),
+        )
+        for h in cited
+        if h.produced_by == "forecast" and h.forecast_means
+    ]
+
+
+def _mean_prose_fits(num: StatedNumber, actual: float) -> bool:
+    """Forecast-mean precision: bare whole numbers stay exact; decimals/units/percents use matches."""
+    if num.scale == 1 and num.decimals == 0 and not num.percent:
+        return float_matches(num.value, actual, allow_percent=False)
+    return matches(num, actual)
+
+
+def _matches_column_mean_prose(
+    num: StatedNumber, text: str, mean_handles: Sequence[HandleInfo]
+) -> bool:
+    """Whether ``num`` in ``text`` has an average/mean cue in its clause and matches a forecast mean."""
+    if not mean_handles or not _MEAN_CUE_RE.search(_clause_around(text, num.span)):
+        return False
+    return any(_mean_prose_fits(num, m) for h in mean_handles for m in h.values)
+
+
+def _claim_matches_prose_num(value: float, n: StatedNumber, clause: str) -> bool:
+    """Whether prose token ``n`` in ``clause`` represents claim float ``value``."""
+    n_val = n.value * n.scale
+    if math.isclose(n_val, value, rel_tol=1e-9, abs_tol=1e-12):
+        return True
+    if n.percent and math.isclose(n_val / 100.0, value, rel_tol=1e-9, abs_tol=1e-12):
+        return True
+    same_sign = (n.value >= 0 and value >= 0) or (n.value < 0 and value < 0)
+    if same_sign and (n.scale > 1 or n.decimals > 0 or n.percent) and matches(n, value):
+        return True
+    return bool(
+        n.value > 0
+        and value < 0
+        and _DECREASE_RE.search(clause)
+        and not _INCREASE_RE.search(clause)
+        and math.isclose(n_val, -value, rel_tol=1e-9, abs_tol=1e-12)
+    )
 
 
 def _trace_lost_decimals(
@@ -285,6 +356,55 @@ def _trace_unsigned_decrease(
             if matched is not None:
                 return matched
     return None
+
+
+def _trace_claim_value(
+    value: float,
+    claim_text: str,
+    claim_numbers: Sequence[StatedNumber],
+    targets: list[HandleInfo],
+    *,
+    derive: bool = True,
+) -> float | None:
+    """Trace a claim float via exact/precision match, lost-decimal, or unsigned-decrease."""
+    if not targets:
+        return None
+    matched = trace_float(value, targets, derive=derive)
+    if matched is None:
+        matched = _trace_lost_decimals(value, claim_numbers, targets, derive=derive)
+    if matched is None:
+        matched = _trace_unsigned_decrease(
+            value, claim_text, claim_numbers, targets, derive=derive
+        )
+    return matched
+
+
+def _matches_column_mean_value(
+    value: float,
+    claim_text: str,
+    claim_numbers: Sequence[StatedNumber],
+    mean_handles: list[HandleInfo],
+) -> bool:
+    """Whether claim ``value`` matches a single-series forecast mean with a same-clause cue."""
+    if not mean_handles or not math.isfinite(value):
+        return False
+    cue_nums = [
+        n
+        for n in claim_numbers
+        if (clause := _clause_around(claim_text, n.span))
+        and _MEAN_CUE_RE.search(clause)
+        and _claim_matches_prose_num(value, n, clause)
+    ]
+    if not cue_nums:
+        return False
+    if _trace_claim_value(value, claim_text, cue_nums, mean_handles, derive=False) is not None:
+        return True
+    return float(value).is_integer() and any(
+        n.scale > 1
+        and math.isclose(n.value * n.scale, value, rel_tol=1e-9, abs_tol=1e-12)
+        and any(matches(n, m) for h in mean_handles for m in h.values)
+        for n in cue_nums
+    )
 
 
 def verify_answer(
@@ -380,24 +500,36 @@ def verify_answer(
     all_cited_backtests = list(
         {bt.handle_id: bt for bts in claim_backtests for bt in bts}.values()
     )
+    claim_summary_scores = [_summary_score_handles(cited) for cited in claim_handles]
+    claim_forecast_means = [_forecast_mean_handles(cited) for cited in claim_handles]
 
     # Claim values trace (one hop allowed) to the handles that claim cites, or
-    # directly (no derivation) to a cited forecast's linked backtest table, or
-    # to a cited forecast/backtest's noun-tied windows_used/horizon/levels, or
-    # an allowed cited fact/quirk's text. Only true handle/derived values from
-    # cited handles enter traced_claim_values.
+    # directly (no derivation) to a cited forecast's linked backtest table or
+    # score-cued backtest_summary scores, a cited single-series forecast mean
+    # (yhat/baseline with same-clause cue), a cited forecast/backtest's
+    # noun-tied windows_used/horizon/levels, or an allowed cited fact/quirk's
+    # text. Only true handle/derived values from cited handles enter
+    # traced_claim_values.
     cited_by_claims = {h.handle_id: h for cited in claim_handles for h in cited}
     cited_list = list(cited_by_claims.values())
+    all_cited_summary_scores = _summary_score_handles(cited_list)
+    all_cited_forecast_means = _forecast_mean_handles(cited_list)
     everything = list({**handles, **cited_by_claims}.values())
     used: dict[str, HandleInfo] = {h.handle_id: h for h in known.values()}
     traced_claim_values: list[float] = []
     claim_fact_nums: list[list[StatedNumber]] = []
-    for claim, cited, bts in zip(
-        answer.claims, claim_handles, claim_backtests, strict=True
+    for claim, cited, bts, sscores, fmeans in zip(
+        answer.claims,
+        claim_handles,
+        claim_backtests,
+        claim_summary_scores,
+        claim_forecast_means,
+        strict=True,
     ):
         label_values = extract_label_values(claim.text)
         claim_numbers = extract_numbers(claim.text)
         stated_words = extract_number_words(claim.text)
+        has_score_cue = _SCORE_CUE_RE.search(claim.text) is not None
         fnums = _fact_numbers(claim.fact_ids, fact_texts)
         claim_fact_nums.append(fnums)
         for value in claim.values:
@@ -409,29 +541,26 @@ def verify_answer(
                 and not any(matches(n, value) for n in claim_numbers)
             ):
                 continue
-            matched = trace_float(value, cited)
-            if matched is None:
-                matched = _trace_lost_decimals(value, claim_numbers, cited)
-            if matched is None:
-                matched = _trace_unsigned_decrease(
-                    value, claim.text, claim_numbers, cited
-                )
+            matched = _trace_claim_value(value, claim.text, claim_numbers, cited)
             if matched is not None:
                 traced_claim_values.append(matched)
                 continue
-            if bts:
-                bt_matched = trace_float(value, bts, derive=False)
-                if bt_matched is None:
-                    bt_matched = _trace_lost_decimals(
-                        value, claim_numbers, bts, derive=False
-                    )
-                if bt_matched is None:
-                    bt_matched = _trace_unsigned_decrease(
-                        value, claim.text, claim_numbers, bts, derive=False
-                    )
-                if bt_matched is not None:
-                    used.update({bt.handle_id: bt for bt in bts})
-                    continue
+            if (
+                _trace_claim_value(value, claim.text, claim_numbers, bts, derive=False)
+                is not None
+            ):
+                used.update({bt.handle_id: bt for bt in bts})
+                continue
+            if (
+                has_score_cue
+                and _trace_claim_value(
+                    value, claim.text, claim_numbers, sscores, derive=False
+                )
+                is not None
+            ):
+                continue
+            if _matches_column_mean_value(value, claim.text, claim_numbers, fmeans):
+                continue
             if _matches_forecast_meta_value(value, cited, claim.text):
                 continue
             if _matches_fact_float(value, fnums):
@@ -445,6 +574,8 @@ def verify_answer(
         cited: list[HandleInfo] | None,
         fact_nums: Sequence[StatedNumber],
         backtests: list[HandleInfo],
+        summary_scores: list[HandleInfo],
+        forecast_means: list[HandleInfo],
     ) -> None:
         meta_handles = cited if cited is not None else cited_list
         for number in extract_numbers(text, exclude=question):
@@ -458,6 +589,14 @@ def verify_answer(
             if bt_direct:
                 used.update({h.handle_id: h for h in bt_direct})
                 continue
+            if (
+                summary_scores
+                and _SCORE_CUE_RE.search(_clause_around(text, number.span))
+                and direct_handles(number, summary_scores)
+            ):
+                continue
+            if _matches_column_mean_prose(number, text, forecast_means):
+                continue
             direct = direct_handles(number, everything)
             if direct:
                 used.update({h.handle_id: h for h in direct})
@@ -466,11 +605,24 @@ def verify_answer(
                 continue
             problems.append(f"untraced number {number.raw}")
 
-    for claim, cited, fnums, bts in zip(
-        answer.claims, claim_handles, claim_fact_nums, claim_backtests, strict=True
+    for claim, cited, fnums, bts, sscores, fmeans in zip(
+        answer.claims,
+        claim_handles,
+        claim_fact_nums,
+        claim_backtests,
+        claim_summary_scores,
+        claim_forecast_means,
+        strict=True,
     ):
-        trace_prose(claim.text, cited, fnums, bts)
-    trace_prose(answer.narrative, None, all_cited_fact_nums, all_cited_backtests)
+        trace_prose(claim.text, cited, fnums, bts, sscores, fmeans)
+    trace_prose(
+        answer.narrative,
+        None,
+        all_cited_fact_nums,
+        all_cited_backtests,
+        all_cited_summary_scores,
+        all_cited_forecast_means,
+    )
 
     if not answer.claims:
         # Numbers stated but nothing cited: never verified.

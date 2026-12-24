@@ -8,6 +8,7 @@ from decimal import Decimal
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.types as pat
 
 from analyst.background import is_background_notification
@@ -48,6 +49,8 @@ class HandleInfo:
     backtest_handle: str | None = None
     column_names: list[str] = field(default_factory=list)
     column_dates: list[list[date | None]] = field(default_factory=list)
+    summary_scores: list[float] = field(default_factory=list)
+    forecast_means: list[float] = field(default_factory=list)
 
     def column_lists(self) -> list[list[float]]:
         return self.columns or ([self.values] if self.values else [])
@@ -114,13 +117,60 @@ def _extract_columns(
     return out_cols, out_names, out_dates
 
 
+_FORECAST_MEAN_COLS = frozenset({"yhat", "baseline"})
+
+
+def _finite_float(raw: object) -> float | None:
+    if not isinstance(raw, int | float) or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except OverflowError:
+        return None
+    return val if math.isfinite(val) else None
+
+
 def _meta_count(card, key: str, *, allowed_producers: tuple[str, ...]) -> float | None:
     if card.produced_by not in allowed_producers:
         return None
-    raw = card.meta.get(key)
-    if isinstance(raw, int | float) and not isinstance(raw, bool):
-        return float(raw)
-    return None
+    return _finite_float(card.meta.get(key))
+
+
+def _extract_forecast_means(card, table: pa.Table) -> list[float]:
+    """Means of ``yhat`` and ``baseline`` on a single-series forecast handle only."""
+    if card.produced_by != "forecast":
+        return []
+    if "unique_id" in table.column_names:
+        ids = {v for v in table.column("unique_id").to_pylist() if v is not None}
+        if len(ids) != 1:
+            return []
+    means: list[float] = []
+    for col, field_ in zip(table.columns, table.schema, strict=True):
+        if field_.name not in _FORECAST_MEAN_COLS:
+            continue
+        if not (
+            pat.is_integer(field_.type)
+            or pat.is_floating(field_.type)
+            or pat.is_decimal(field_.type)
+        ):
+            continue
+        valid = pc.drop_null(col)
+        if valid.length() == 0:
+            continue
+        val = _finite_float(pc.mean(valid).as_py())
+        if val is not None:
+            means.append(val)
+    return means
+
+
+def _extract_summary_scores(card) -> list[float]:
+    """Finite numeric scores from ``meta['backtest_summary']`` on forecast cards only."""
+    if card.produced_by != "forecast":
+        return []
+    raw = card.meta.get("backtest_summary")
+    if not isinstance(raw, dict):
+        return []
+    return [fv for v in raw.values() if (fv := _finite_float(v)) is not None]
 
 
 def load_handle_info(store: ResultStore, handle_id: str) -> HandleInfo | None:
@@ -129,19 +179,21 @@ def load_handle_info(store: ResultStore, handle_id: str) -> HandleInfo | None:
         if not store.exists(handle_id):
             return None
         card = store.card(handle_id)
-        columns, col_names, col_dates = _extract_columns(store.load(handle_id))
+        table = store.load(handle_id)
+        columns, col_names, col_dates = _extract_columns(table)
+        forecast_means = _extract_forecast_means(card, table)
     except (UnknownNameError, OSError, ValueError):
         return None
     values = [v for col in columns for v in col]
-    levels = (
+    raw_levels = (
         card.meta.get("levels")
         if card.produced_by in ("forecast", "backtest")
         else None
     )
     levels = [
-        float(x)
-        for x in (levels if isinstance(levels, list) else [])
-        if isinstance(x, int | float) and not isinstance(x, bool)
+        fv
+        for x in (raw_levels if isinstance(raw_levels, list) else [])
+        if (fv := _finite_float(x)) is not None
     ]
     raw_bt = card.meta.get("backtest_handle") if card.produced_by == "forecast" else None
     backtest_handle = raw_bt if isinstance(raw_bt, str) and raw_bt else None
@@ -159,6 +211,8 @@ def load_handle_info(store: ResultStore, handle_id: str) -> HandleInfo | None:
         backtest_handle=backtest_handle,
         column_names=col_names,
         column_dates=col_dates,
+        summary_scores=_extract_summary_scores(card),
+        forecast_means=forecast_means,
     )
 
 

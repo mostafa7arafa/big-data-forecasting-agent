@@ -200,6 +200,10 @@ _LEVEL_NOUN = (
     r"(?:(?:prediction|nominal|interval)\s+){0,2}"
     r"(?:intervals?|bands?|PIs?|confidence|coverage)"
 )
+_RANGE_NUM = (
+    r"[-−–+]?\$?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"(?:\s?(?:thousand|million|billion|mn|bn|[kKmMB]\b))?"
+)
 _LEVEL_BEFORE_RES = (
     re.compile(
         rf"\b(?P<p1>{_PCT_TOKEN})(?:\s*(?:and|&|/)\s*(?P<p2>{_PCT_TOKEN}))?\s+{_LEVEL_NOUN}\b",
@@ -210,6 +214,26 @@ _LEVEL_BEFORE_RES = (
         rf"(?P<p1>{_PCT_TOKEN})(?:\s*(?:and|&|/)\s*(?P<p2>{_PCT_TOKEN}))?",
         re.IGNORECASE,
     ),
+    re.compile(
+        rf"\b(?:intervals?|bands?|PIs?)"
+        rf"(?:\s+(?:(?:shown|used|given)\s+)?(?:are|is)|:)\s+(?:the\s+)?"
+        rf"(?P<p1>{_PCT_TOKEN})(?:\s*(?:and|&|/)\s*(?P<p2>{_PCT_TOKEN}))?"
+        rf"(?=\s*(?:[.,;)\]]|$))",
+        re.IGNORECASE,
+    ),
+)
+_LEVEL_RANGE_BODY = (
+    rf"(?P<p1>{_PCT_TOKEN})(?::\s*|\s+)"
+    rf"{_RANGE_NUM}\s*(?:[\u2013\u2014-]|\bto\b)\s*{_RANGE_NUM}"
+    rf"(?!\s*(?:times|x|days?|weeks?|months?|years?|hours?|folds?|windows?|zones?)\b)"
+)
+_LEVEL_RANGE_OPEN_RE = re.compile(
+    rf"(?:^|[\(\[;:]\s*){_LEVEL_RANGE_BODY}",
+    re.IGNORECASE,
+)
+_LEVEL_RANGE_CONT_RE = re.compile(
+    rf"(?:,\s*|\band\s+){_LEVEL_RANGE_BODY}",
+    re.IGNORECASE,
 )
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
 _ACTUAL_COVERAGE_RE = re.compile(
@@ -350,6 +374,31 @@ def horizon_count_matches(text: str) -> list[tuple[int, tuple[int, int]]]:
     return out
 
 
+def _add_level_matches(
+    regex: re.Pattern[str],
+    sent: str,
+    start: int,
+    out: list[tuple[int, tuple[int, int]]],
+    *,
+    min_start: int = 0,
+) -> list[int]:
+    ends: list[int] = []
+    for m in regex.finditer(sent):
+        if m.start() < min_start:
+            continue
+        groups = m.groupdict()
+        for key in ("p1", "p2"):
+            raw = groups.get(key)
+            if raw is None:
+                continue
+            digits = _ORDINAL_DIGITS.search(raw)
+            if digits:
+                s, e = m.span(key)
+                out.append((int(digits.group(0)), (start + s, start + e)))
+        ends.append(m.end())
+    return ends
+
+
 def level_count_matches(text: str) -> list[tuple[int, tuple[int, int]]]:
     """``(level, span)`` pairs for interval/coverage level percentages in ``text``.
 
@@ -363,15 +412,12 @@ def level_count_matches(text: str) -> list[tuple[int, tuple[int, int]]]:
         if _ACTUAL_COVERAGE_RE.search(sent):
             continue
         for pattern in _LEVEL_BEFORE_RES:
-            for m in pattern.finditer(sent):
-                for key in ("p1", "p2"):
-                    raw = m.group(key)
-                    if raw is None:
-                        continue
-                    digits = _ORDINAL_DIGITS.search(raw)
-                    if digits:
-                        s, e = m.span(key)
-                        out.append((int(digits.group(0)), (start + s, start + e)))
+            _add_level_matches(pattern, sent, start, out)
+        open_ends = _add_level_matches(_LEVEL_RANGE_OPEN_RE, sent, start, out)
+        if open_ends:
+            _add_level_matches(
+                _LEVEL_RANGE_CONT_RE, sent, start, out, min_start=open_ends[0]
+            )
     return out
 
 

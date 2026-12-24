@@ -2554,3 +2554,370 @@ def test_range_shares_unit_and_rejects_wrong_lower_bound(tmp_path):
         claims=[Claim(text="Fell from 950 to 1.2k.", type="comparative", values=[950, 1200], handles=[h_950])],
     )
     assert run(fell_950, {}, store).label == "verified"
+
+
+# --- Plan H1, Task 11 Part C ------------------------------------------------
+
+
+def test_forecast_backtest_summary_scores_direct_only(tmp_path):
+    """Task 11 Part C item 1: forecast meta['backtest_summary'] is direct-only evidence on that forecast."""
+    from analyst.verify.trace import load_handle_info
+
+    store = ResultStore(tmp_path)
+    fc = store.save(
+        pa.table({"yhat": [3_611_381.66]}),
+        produced_by="forecast",
+        source="c1_fc",
+        governed=True,
+        elapsed_s=0.0,
+        meta={
+            "levels": [80, 95],
+            "horizon": 1,
+            "windows_used": 6,
+            "backtest_summary": {
+                "best_model": "AutoARIMA",
+                "mean_mase": 0.9322,
+                "baseline_mean_mase": 2.5968,
+                "mean_relative_mae": 0.41,
+                "mean_coverage_80": 0.78,
+                "mean_coverage_95": 0.9444,
+                "bad_nan": float("nan"),
+                "bad_inf": float("inf"),
+                "bad_bool": True,
+                "huge_int": 10**400,
+            },
+        },
+    ).handle_id
+    fc_other = store.save(
+        pa.table({"yhat": [1_000_000.0]}),
+        produced_by="forecast",
+        source="c1_fc_other",
+        governed=True,
+        elapsed_s=0.0,
+        meta={
+            "levels": [80, 95],
+            "horizon": 1,
+            "windows_used": 6,
+            "backtest_summary": {
+                "best_model": "AutoETS",
+                "mean_mase": 0.55,
+                "baseline_mean_mase": 1.10,
+            },
+        },
+    ).handle_id
+    q = save(store, [3_611_381.66], produced_by="query_metrics", tag="c1_q")
+    crafted_q = store.save(
+        pa.table({"trips": [100.0]}),
+        produced_by="query_metrics",
+        source="c1_crafted_q",
+        governed=True,
+        elapsed_s=0.0,
+        meta={
+            "backtest_summary": {
+                "mean_mase": 0.9322,
+                "baseline_mean_mase": 2.5968,
+            }
+        },
+    ).handle_id
+
+    import math
+
+    fc_info = load_handle_info(store, fc)
+    assert fc_info is not None
+    assert 0.9322 in fc_info.summary_scores and 2.5968 in fc_info.summary_scores
+    assert all(isinstance(v, float) and math.isfinite(v) for v in fc_info.summary_scores)
+    crafted_info = load_handle_info(store, crafted_q)
+    assert crafted_info is not None and crafted_info.summary_scores == []
+
+    # Must pass: citing the forecast (claim + narrative).
+    text = "Mean MASE was 0.9322 for AutoARIMA versus 2.5968 for the baseline."
+    ok = Answer(
+        narrative=text,
+        claims=[Claim(text=text, type="forecast", values=[0.9322, 2.5968], handles=[fc])],
+    )
+    assert run(ok, {fc: fc_info}, store).label == "verified"
+
+    # Must fail: citing another forecast, even when fc is in run handles.
+    wrong_fc = Answer(
+        narrative=text,
+        claims=[Claim(text=text, type="forecast", values=[0.9322, 2.5968], handles=[fc_other])],
+    )
+    assert run(wrong_fc, {fc: fc_info}, store).label == "not_verified"
+
+    # Must fail: citing only the query handle.
+    only_q = Answer(
+        narrative=text,
+        claims=[Claim(text=text, type="forecast", values=[0.9322, 2.5968], handles=[q])],
+    )
+    assert run(only_q, {fc: fc_info}, store).label == "not_verified"
+
+    # Must fail: wrong claim value (0.95 vs 0.9322) even when prose rounds to 0.93.
+    bad_val = Answer(
+        narrative="MASE was 0.93",
+        claims=[Claim(text="MASE was 0.93", type="forecast", values=[0.95], handles=[fc])],
+    )
+    assert run(bad_val, {fc: fc_info}, store).label == "not_verified"
+
+    # Must fail: query card with crafted backtest_summary.
+    crafted = Answer(
+        narrative=text,
+        claims=[Claim(text=text, type="descriptive", values=[0.9322, 2.5968], handles=[crafted_q])],
+    )
+    assert run(crafted, {}, store).label == "not_verified"
+
+    # Must fail: derived difference from summary scores (direct only).
+    derived = Answer(
+        narrative="Baseline MASE was 1.6646 higher.",
+        claims=[Claim(text="Baseline MASE was 1.6646 higher.", type="comparative", values=[1.6646], handles=[fc])],
+    )
+    assert run(derived, {fc: fc_info}, store).label == "not_verified"
+
+    # Must fail (Part C fix 1 item 3): summary scores require a score word in clause/claim.
+    for text, vals in (
+        ("Trips will rise 41%.", [41]),
+        ("78% of trips are paid by card.", []),
+        ("78% of trips are paid by card.", [0.78]),
+        ("Mean MASE was 0.9322; trips rose 41%.", [0.9322, 41]),
+    ):
+        no_score_word = Answer(
+            narrative=text,
+            claims=[Claim(text=text, type="forecast", values=vals, handles=[fc])],
+        )
+        assert run(no_score_word, {fc: fc_info}, store).label == "not_verified", (text, vals)
+
+
+def test_column_mean_requires_same_clause_cue_and_cited_handle(tmp_path):
+    """Task 11 Part C item 2 (+ fix 1): yhat/baseline mean on a single-series forecast only, with same-clause cue."""
+    from analyst.verify.trace import load_handle_info
+
+    store = ResultStore(tmp_path)
+    # 28-day single-series forecast whose yhat mean is 107,737.8142 (baseline mean 99,000.0, lo_80 mean 85,000.0).
+    yhat_28 = [107_737.8142 + (i - 13.5) * 100.0 for i in range(28)]
+    base_28 = [99_000.0 + (i - 13.5) * 50.0 for i in range(28)]
+    lo_28 = [85_000.0 + (i - 13.5) * 40.0 for i in range(28)]
+    fc = store.save(
+        pa.table(
+            {
+                "unique_id": ["series"] * 28,
+                "yhat": yhat_28,
+                "baseline": base_28,
+                "lo_80": lo_28,
+            }
+        ),
+        produced_by="forecast",
+        source="c2_fc",
+        governed=True,
+        elapsed_s=0.0,
+    ).handle_id
+    fc_info = load_handle_info(store, fc)
+    assert fc_info is not None
+
+    # Must pass: average / averaged / averages / mean in the same clause, exact or rounded, and with unit.
+    for text, vals in (
+        ("The average point forecast is 107,737.81 trips per day.", [107_737.81]),
+        ("The average point forecast is 107,737.81 trips per day.", [107_737.8142]),
+        ("Daily point forecasts averaged 107,737.81 trips.", [107_737.81]),
+        ("Daily point forecasts averages 107,737.81 trips.", [107_737.81]),
+        ("The mean point forecast is 107,737.81 trips per day.", [107_737.81]),
+        ("The average point forecast is 107.7k trips per day.", [107_737.81]),
+        ("The average point forecast is 107.7k trips per day.", [107_700]),
+        ("The baseline averages 99,000 trips per day.", [99_000]),
+    ):
+        ans = Answer(
+            narrative=text,
+            claims=[Claim(text=text, type="forecast", values=vals, handles=[fc])],
+        )
+        assert run(ans, {fc: fc_info}, store).label == "verified", (text, vals)
+
+    # Interval column lo_80 does NOT provide a column mean even on a single-series forecast.
+    lo_mean = Answer(
+        narrative="The average lower bound is 85,000.",
+        claims=[Claim(text="The average lower bound is 85,000.", type="forecast", values=[85_000], handles=[fc])],
+    )
+    assert run(lo_mean, {fc: fc_info}, store).label == "not_verified"
+
+    # Must fail: no cue word, cue in another sentence or clause, rounded bare whole number, wrong value.
+    for text, vals in (
+        ("The point forecast is 107,737.81 trips per day.", [107_737.81]),
+        ("The average was computed. Point forecast is 107,737.81 trips.", [107_737.81]),
+        ("Average was high, while forecast is 107,737.81 trips.", [107_737.81]),
+        ("Average was high; forecast is 107,737.81 trips.", [107_737.81]),
+        ("Average was high while forecast is 107,737.81 trips.", [107_737.81]),
+        ("The average point forecast is 107,738 trips per day.", [107_738]),
+        ("The average point forecast is 107,737.82 trips per day.", [107_737.82]),
+        ("The average point forecast is 7,737.81 above the floor.", [7_737.81]),
+    ):
+        ans = Answer(
+            narrative=text,
+            claims=[Claim(text=text, type="forecast", values=vals, handles=[fc])],
+        )
+        assert run(ans, {fc: fc_info}, store).label == "not_verified", (text, vals)
+
+    # Must fail: mean from a handle the claim does not cite.
+    other = save(store, [500.0, 600.0], tag="c2_other")
+    uncited = Answer(
+        narrative="The average point forecast is 107,737.81 trips per day.",
+        claims=[
+            Claim(
+                text="The average point forecast is 107,737.81 trips per day.",
+                type="forecast",
+                values=[107_737.81],
+                handles=[other],
+            )
+        ],
+    )
+    assert run(uncited, {fc: fc_info}, store).label == "not_verified"
+
+    # Must fail (Part C fix 1 item 1): query_metrics handles NEVER provide column means.
+    for tag, col, data, text, vals in (
+        ("fare", "avg_fare", [14.12, 41.55, 24.31, 50.98], "The average fare was $32.74.", [32.74]),
+        ("tip", "tip_rate", [0.10, 0.15], "The average tip rate was 12.5%.", [12.5]),
+        ("chg", "trips_change_pct", [4.0, 7.0], "Trips grew 5.5% on average.", [5.5]),
+        ("trips", "trips", [400.0, 600.5], "Manhattan averages 500.25 trips.", [500.25]),
+    ):
+        qh = store.save(
+            pa.table({col: data}),
+            produced_by="query_metrics",
+            source=f"c2_q_{tag}",
+            governed=True,
+            elapsed_s=0.0,
+        ).handle_id
+        q_ans = Answer(
+            narrative=text,
+            claims=[Claim(text=text, type="descriptive", values=vals, handles=[qh])],
+        )
+        assert run(q_ans, {}, store).label == "not_verified", (tag, text)
+
+    # Must fail (Part C fix 1 item 1): two-series forecast NEVER provides a combined mean.
+    fc_two = store.save(
+        pa.table({"unique_id": ["Manhattan", "Brooklyn"], "yhat": [100.0, 15.5]}),
+        produced_by="forecast",
+        source="c2_fc_two",
+        governed=True,
+        elapsed_s=0.0,
+    ).handle_id
+    two_ans = Answer(
+        narrative="Manhattan's forecast averages 57.75 trips a day.",
+        claims=[
+            Claim(
+                text="Manhattan's forecast averages 57.75 trips a day.",
+                type="forecast",
+                values=[57.75],
+                handles=[fc_two],
+            )
+        ],
+    )
+    assert run(two_ans, {}, store).label == "not_verified"
+
+    # Must fail: "average ... rose 5%" where 5 is only the mean of another claim's forecast handle.
+    h_mean5 = store.save(
+        pa.table({"unique_id": ["s1", "s1"], "yhat": [4.0, 6.0]}),
+        produced_by="forecast",
+        source="c2_mean5",
+        governed=True,
+        elapsed_s=0.0,
+    ).handle_id
+    h_trips = save(store, [200.0, 300.0], tag="c2_trips")
+    cross_claim = Answer(
+        narrative="Group A had 4 and 6. Average trips rose 5%.",
+        claims=[
+            Claim(text="Group A had 4 and 6.", type="forecast", values=[4, 6], handles=[h_mean5]),
+            Claim(text="Average trips rose 5%.", type="comparative", values=[5], handles=[h_trips]),
+        ],
+    )
+    assert run(cross_claim, {}, store).label == "not_verified"
+
+
+def test_interval_levels_before_range_and_in_list(tmp_path):
+    """Task 11 Part C item 3 (+ fix 1): level before range and clause-ending interval list; false forms fail."""
+    store = ResultStore(tmp_path)
+    fc = store.save(
+        pa.table(
+            {
+                "yhat": [173_303.90],
+                "lo_80": [153_144.98],
+                "hi_80": [193_462.82],
+            }
+        ),
+        produced_by="forecast",
+        source="c3_fc",
+        governed=True,
+        elapsed_s=0.0,
+        meta={"levels": [80, 95], "horizon": 1, "windows_used": 6},
+    ).handle_id
+    fc_pair = store.save(
+        pa.table({"lo_80": [153.0], "hi_80": [193.0], "lo_95": [143.0], "hi_95": [203.0]}),
+        produced_by="forecast",
+        source="c3_fc_pair",
+        governed=True,
+        elapsed_s=0.0,
+        meta={"levels": [80, 95], "horizon": 1, "windows_used": 6},
+    ).handle_id
+
+    for text, vals, hid in (
+        ("Brooklyn 173,303.90 (80% 153,144.98–193,462.82)", [173_303.90, 153_144.98, 193_462.82], fc),
+        ("Brooklyn 173,303.90 (80% 153,144.98–193,462.82)", [173_303.90, 80, 153_144.98, 193_462.82], fc),
+        ("(80% 153–193, 95% 143–203)", [153, 193, 143, 203], fc_pair),
+        ("(80% 153–193, 95% 143–203)", [80, 153, 193, 95, 143, 203], fc_pair),
+        ("Intervals are 80% and 95%.", [], fc),
+        ("Intervals are 80% and 95%.", [80, 95], fc),
+        ("The intervals shown are 80% and 95%.", [], fc),
+        ("The intervals shown are 80% and 95%.", [80, 95], fc),
+        ("Intervals used are 80% and 95%.", [], fc),
+        ("Bands given are 80% and 95%.", [], fc),
+    ):
+        ans = Answer(
+            narrative=text,
+            claims=[Claim(text=text, type="forecast", values=vals, handles=[hid])],
+        )
+        assert run(ans, {}, store).label == "verified", (text, vals)
+
+    # Must still fail (even if 3 and 5 are present in cells for the range-like cases).
+    fc_35 = store.save(
+        pa.table({"yhat": [3.0, 5.0]}),
+        produced_by="forecast",
+        source="c3_fc_35",
+        governed=True,
+        elapsed_s=0.0,
+        meta={"levels": [80, 95], "horizon": 1, "windows_used": 6},
+    ).handle_id
+    for text, vals, hid in (
+        ("95% of trips", [95], fc),
+        ("95% of trips", [], fc),
+        ("80% trips", [80], fc),
+        ("80% trips", [], fc),
+        ("Actual interval coverage of 80%.", [80], fc),
+        ("Actual interval coverage of 80%.", [], fc),
+        ("grew 80% 3-5 times", [80, 3, 5], fc_35),
+        ("grew 80% 3-5 times", [], fc_35),
+        ("Time intervals: 80% of trips were at night.", [80], fc),
+        ("Time intervals: 80% of trips were at night.", [], fc),
+        ("Intervals are 80% and 95% wider than last year.", [80, 95], fc),
+        ("Intervals are 80% and 95% wider than last year.", [], fc),
+        ("Bands are 80% wider in 2027.", [80], fc),
+        ("Bands are 80% wider in 2027.", [], fc),
+        ("The interval is 95% of the forecast.", [95], fc),
+        ("The interval is 95% of the forecast.", [], fc),
+        ("Card share rose, 80% 3-5 zones.", [80, 3, 5], fc_35),
+        ("Card share rose, 80% 3-5 zones.", [], fc_35),
+    ):
+        ans = Answer(
+            narrative=text,
+            claims=[Claim(text=text, type="forecast", values=vals, handles=[hid])],
+        )
+        assert run(ans, {}, store).label == "not_verified", (text, vals)
+
+
+def test_clause_around_does_not_split_inside_decimals():
+    """Task 11 Part C fix 1 item 5: a decimal point inside a number is never a clause boundary."""
+    from analyst.verify.claims import _clause_around
+
+    text = "Mean MASE was 0.9322 for AutoARIMA versus 2.5968 for the baseline."
+    idx = text.index("2.5968")
+    clause = _clause_around(text, (idx, idx + len("2.5968")))
+    assert "Mean MASE" in clause and "0.9322" in clause and "baseline" in clause
+
+    two_sent = "Mean was 0.93. Trips were 2.59."
+    idx2 = two_sent.index("2.59")
+    clause2 = _clause_around(two_sent, (idx2, idx2 + len("2.59")))
+    assert "Mean" not in clause2 and "2.59" in clause2
