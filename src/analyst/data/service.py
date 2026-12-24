@@ -63,6 +63,11 @@ _SCORE_FIELDS = (
     "scaled_crps",
 )
 _BASELINE_NOTE = "no model beat the seasonal baseline"
+_FILTER_NOTE_PREFIX = (
+    "named filters are not applied automatically "
+    "(describe filters in words, not codes or thresholds): "
+)
+_FILTER_NOTE_LIMIT = 600
 _BACKTEST_SERIES_LIMIT = 5
 _FORECAST_LEVELS = (80, 95)
 _VALUE_LIMIT = 50
@@ -146,12 +151,14 @@ class DataService:
         t0 = time.perf_counter()
         table = self.engine.execute(sql)
         elapsed_s = time.perf_counter() - t0
+        note = _named_filters_note(self.memory.semantic.filters)
         return self.store.save(
             table,
             produced_by="run_sql",
             source=sql,
             governed=False,
             elapsed_s=elapsed_s,
+            notes=[note] if note else [],
         )
 
     def describe(self, target: str) -> str:
@@ -506,6 +513,39 @@ class DataService:
             meta=meta,
             index=complete,
         )
+
+
+def _named_filters_note(filters) -> str | None:
+    """Note reminding run_sql callers of approved named filters, capped at 600 chars."""
+    approved = [f for f in filters if f.status == "approved"]
+    if not approved:
+        return None
+    entries = [f"{f.name} = {f.expr}" for f in approved]
+    full = _FILTER_NOTE_PREFIX + "; ".join(entries)
+    if len(full) <= _FILTER_NOTE_LIMIT:
+        return full
+    kept: list[str] = []
+    for idx, entry in enumerate(entries):
+        remaining = len(entries) - (idx + 1)
+        suffix = (
+            f"; … (+{remaining} more; see read_knowledge('metrics'))"
+            if remaining
+            else ""
+        )
+        candidate = _FILTER_NOTE_PREFIX + "; ".join([*kept, entry]) + suffix
+        if len(candidate) <= _FILTER_NOTE_LIMIT:
+            kept.append(entry)
+        else:
+            break
+    if kept:
+        omitted = len(entries) - len(kept)
+        return (
+            _FILTER_NOTE_PREFIX
+            + "; ".join(kept)
+            + f"; … (+{omitted} more; see read_knowledge('metrics'))"
+        )
+    noun = "filter" if len(entries) == 1 else "filters"
+    return f"{_FILTER_NOTE_PREFIX}see read_knowledge('metrics') ({len(entries)} {noun})"
 
 
 def _metric_additive(memory: Memory, value_col: str) -> bool:

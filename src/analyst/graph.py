@@ -118,7 +118,9 @@ _CARRIED_DICT_KEYS = frozenset(
 
 RETRY_TEXT = (
     "Verification failed: {problems}. Fix the answer: cite handles for every "
-    "number, hedge and cite facts for causes."
+    "number, hedge and cite facts for causes, and give a claim without evidence "
+    "the handle or the fact or quirk id it rests on, never an unrelated one; "
+    "otherwise remove it or state it in the narrative."
 )
 
 LABEL_CHIPS = {

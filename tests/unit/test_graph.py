@@ -1014,3 +1014,15 @@ def test_agent_factory_seam_is_used():
     assert ctx == CTX
     assert extra_middleware == [marker]
     assert out["answer"].verification.label == "verified", out["answer"].verification
+
+
+def test_retry_text_covers_handles_causes_and_evidenceless_claims():
+    """Task 11 Part D (+ fix 1 item 2): RETRY_TEXT keeps its two rules and adds exact evidenceless-claim guidance."""
+    from analyst.graph import RETRY_TEXT
+
+    assert "cite handles for every number" in RETRY_TEXT
+    assert "hedge and cite facts for causes" in RETRY_TEXT
+    assert (
+        "give a claim without evidence the handle or the fact or quirk id it rests on, "
+        "never an unrelated one; otherwise remove it or state it in the narrative."
+    ) in RETRY_TEXT

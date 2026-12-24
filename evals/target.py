@@ -329,6 +329,12 @@ def _row_passed_strict(row: dict) -> bool:
     return bool(row["passed"])
 
 
+def _reason_bucket(reason: str) -> str:
+    if reason.startswith("claim cites no evidence:"):
+        return "claim cites no evidence"
+    return reason
+
+
 def summarize(results: list[dict]) -> dict:
     """The one summary both the local and the LangSmith path print.
 
@@ -373,7 +379,7 @@ def summarize(results: list[dict]) -> dict:
         # A row without a label (target error, no verification) counts as no_label.
         labels[label if label in LABELS else "no_label"] += 1
         if label == "not_verified":
-            reasons[str(verification.get("reason") or "?")] += 1
+            reasons[_reason_bucket(str(verification.get("reason") or "?"))] += 1
         if "latency_s" in out:
             latency.append(float(out["latency_s"]))
         usage = out.get("usage") or {}

@@ -564,3 +564,18 @@ def test_summary_reports_known_counts_for_cost_and_tokens():
     text_all = format_summary(s_all)
     assert "Cost per question: $0.0100 (known for 3/3 runs)" in text_all
     assert "mean tokens 150 (known for 3/3 runs)" in text_all
+
+
+def test_summarize_groups_claim_cites_no_evidence_as_one_reason():
+    """Task 11 Part D item 2: distinct claim snippets still group under 'claim cites no evidence'."""
+    rows = [
+        _verdict("not_verified", 'claim cites no evidence: "A data gap occurred on 2023-09-21."'),
+        _verdict("not_verified", 'claim cites no evidence: "Another note about a quirk."'),
+        _verdict("not_verified", 'claim cites no evidence: "Third uncited claim."'),
+        _verdict("not_verified", "untraced number 12%"),
+    ]
+    s = summarize(rows)
+    assert s["not_verified_reasons"] == [
+        ("claim cites no evidence", 3),
+        ("untraced number 12%", 1),
+    ]

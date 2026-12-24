@@ -563,7 +563,8 @@ def test_claim_without_handles_is_not_verified(tmp_path):
         claims=[Claim(text="Manhattan is busiest", type="descriptive")],
     )
     result = run(answer, {}, store)
-    assert result.label == "not_verified" and "claim cites no evidence" in result.problems
+    assert result.label == "not_verified"
+    assert 'claim cites no evidence: "Manhattan is busiest"' in result.problems
 
 
 def test_collect_handles_skips_artifacts_missing_from_store(tmp_path):
@@ -1118,7 +1119,7 @@ def test_numberless_claim_without_handle_always_fails(tmp_path, text):
         store=store,
     )
     assert res.label == "not_verified", (text, res)
-    assert "claim cites no evidence" in res.problems
+    assert any(p.startswith("claim cites no evidence:") for p in res.problems)
 
 
 def test_describe_and_process_exemptions_removed():
@@ -2865,6 +2866,10 @@ def test_interval_levels_before_range_and_in_list(tmp_path):
         ("The intervals shown are 80% and 95%.", [80, 95], fc),
         ("Intervals used are 80% and 95%.", [], fc),
         ("Bands given are 80% and 95%.", [], fc),
+        ("80% forecast intervals", [], fc),
+        ("80% forecast intervals", [80], fc),
+        ("80% uncertainty interval", [], fc),
+        ("80% uncertainty interval", [80], fc),
     ):
         ans = Answer(
             narrative=text,
@@ -2900,6 +2905,8 @@ def test_interval_levels_before_range_and_in_list(tmp_path):
         ("The interval is 95% of the forecast.", [], fc),
         ("Card share rose, 80% 3-5 zones.", [80, 3, 5], fc_35),
         ("Card share rose, 80% 3-5 zones.", [], fc_35),
+        ("80% forecast error", [80], fc),
+        ("80% forecast error", [], fc),
     ):
         ans = Answer(
             narrative=text,
@@ -2921,3 +2928,258 @@ def test_clause_around_does_not_split_inside_decimals():
     idx2 = two_sent.index("2.59")
     clause2 = _clause_around(two_sent, (idx2, idx2 + len("2.59")))
     assert "Mean" not in clause2 and "2.59" in clause2
+
+
+def test_claim_cites_no_evidence_names_first_80_chars(tmp_path):
+    """Task 11 Part D item 2: problem names the claim (first 80 chars) without changing verdict."""
+    store = ResultStore(tmp_path)
+    long_text = "A documented data gap coincided with daily totals dropping sharply on September 21 through September 23, 2023."
+    assert len(long_text) > 80
+    ans = Answer(
+        narrative="Note on gap.",
+        claims=[
+            Claim(
+                text=long_text,
+                type="descriptive",
+                values=[],
+                handles=[],
+                fact_ids=[],
+            )
+        ],
+    )
+    res = run(ans, {}, store)
+    assert res.label == "not_verified"
+    expected = f'claim cites no evidence: "{long_text[:80]}"'
+    assert expected in res.problems
+    assert res.reason == expected
+
+
+def test_documented_fact_or_quirk_id_is_evidence_without_handle(tmp_path):
+    """Task 11 Part D fix 1 item 1: allowed context fact or quirk id satisfies claim evidence without a handle."""
+    from analyst.semantic.model import ContextFact, Quirk
+
+    store = ResultStore(tmp_path)
+    mem = make_memory().model_copy(
+        update={
+            "quirks": [
+                Quirk(
+                    kind="gap",
+                    start=date(2023, 9, 21),
+                    end=date(2023, 9, 23),
+                    treatment="flag",
+                    description="Known September data gap.",
+                ),
+                Quirk(
+                    kind="anomaly",
+                    start=date(2025, 11, 1),
+                    treatment="flag",
+                    description="Future anomaly after cutoff.",
+                ),
+            ],
+            "context_facts": [
+                ContextFact(
+                    date=date(2025, 1, 5),
+                    kind="policy",
+                    label="Congestion pricing started.",
+                ),
+            ],
+        }
+    )
+
+    def check(ans: Answer, *, cutoff: date | None = date(2025, 6, 30)):
+        return verify_answer(ans, question="", handles={}, memory=mem, cutoff=cutoff, store=store)
+
+    # Numberless claim citing only an allowed quirk id gets the same label ('verified') as with a handle.
+    ok_quirk = Answer(
+        narrative="A known September data gap is documented.",
+        claims=[
+            Claim(
+                text="A known September data gap is documented.",
+                type="descriptive",
+                values=[],
+                handles=[],
+                fact_ids=["gap:2023-09-21"],
+            )
+        ],
+    )
+    assert check(ok_quirk).label == "verified"
+
+    # Numberless claim citing an allowed context fact id also verifies.
+    ok_fact = Answer(
+        narrative="Congestion pricing started in early January.",
+        claims=[
+            Claim(
+                text="Congestion pricing started in early January.",
+                type="descriptive",
+                values=[],
+                handles=[],
+                fact_ids=["policy:2025-01-05"],
+            )
+        ],
+    )
+    assert check(ok_fact).label == "verified"
+
+    # Hedged causal claim citing only an allowed quirk id also verifies.
+    ok_causal = Answer(
+        narrative="The drop coincided with the known September data gap.",
+        claims=[
+            Claim(
+                text="The drop coincided with the known September data gap.",
+                type="causal",
+                values=[],
+                handles=[],
+                fact_ids=["gap:2023-09-21"],
+            )
+        ],
+    )
+    assert check(ok_causal).label == "verified"
+
+    # Must fail: unknown id, id after cutoff, no id and no handle, quirk + untraced number,
+    # unhedged cause with quirk, or forecast/comparative claim citing only a valid quirk id.
+    for case_name, ans in (
+        (
+            "forecast_with_fact_only",
+            Answer(
+                narrative="Trips will rise next year.",
+                claims=[
+                    Claim(
+                        text="Trips will rise next year.",
+                        type="forecast",
+                        handles=[],
+                        fact_ids=["gap:2023-09-21"],
+                    )
+                ],
+            ),
+        ),
+        (
+            "comparative_with_fact_only",
+            Answer(
+                narrative="Trips were higher than before.",
+                claims=[
+                    Claim(
+                        text="Trips were higher than before.",
+                        type="comparative",
+                        handles=[],
+                        fact_ids=["gap:2023-09-21"],
+                    )
+                ],
+            ),
+        ),
+        (
+            "unknown_id",
+            Answer(
+                narrative="Note.",
+                claims=[Claim(text="Note.", type="descriptive", handles=[], fact_ids=["gap:2099-01-01"])],
+            ),
+        ),
+        (
+            "after_cutoff",
+            Answer(
+                narrative="Future anomaly noted.",
+                claims=[Claim(text="Future anomaly noted.", type="descriptive", handles=[], fact_ids=["anomaly:2025-11-01"])],
+            ),
+        ),
+        (
+            "no_id_no_handle",
+            Answer(
+                narrative="Note.",
+                claims=[Claim(text="Note.", type="descriptive", handles=[], fact_ids=[])],
+            ),
+        ),
+        (
+            "quirk_plus_untraced_number",
+            Answer(
+                narrative="Gap had 999 missing rows.",
+                claims=[
+                    Claim(
+                        text="Gap had 999 missing rows.",
+                        type="descriptive",
+                        values=[999],
+                        handles=[],
+                        fact_ids=["gap:2023-09-21"],
+                    )
+                ],
+            ),
+        ),
+        (
+            "unhedged_cause_with_quirk",
+            Answer(
+                narrative="The gap caused trips to collapse.",
+                claims=[
+                    Claim(
+                        text="The gap caused trips to collapse.",
+                        type="descriptive",
+                        handles=[],
+                        fact_ids=["gap:2023-09-21"],
+                    )
+                ],
+            ),
+        ),
+    ):
+        assert check(ans).label == "not_verified", case_name
+
+
+def test_epistemic_disclaimer_allows_in_clause_causal_cue_only(tmp_path):
+    """Task 11 Part D fix 1 item 4: causal cues after an in-clause epistemic disclaimer pass; everything else fails."""
+    from evals.graders.agent import grade_grounding
+
+    store = ResultStore(tmp_path)
+    h = save(store, [100.0])
+
+    # Must pass without any fact_id or hedge.
+    for text in (
+        "This before/after comparison does not establish that congestion pricing caused the change.",
+        "These data cannot show whether the holiday caused the drop.",
+        "This before/after comparison does not establish what congestion pricing caused; the 2025 window includes January 1-4.",
+        "We can't determine why the series led to lower totals.",
+        "The data cannot show whether pricing or weather caused the change.",
+        "This comparison does not establish that the change was caused by congestion pricing.",
+        "This does not prove that the drop was due to pricing.",
+        "The data cannot show whether the drop was mainly driven by weather.",
+        "The data cannot determine what caused the drop.",
+        "This doesn't prove that pricing caused the change.",
+    ):
+        ans = Answer(
+            narrative=text,
+            claims=[Claim(text="Total was 100.", type="descriptive", values=[100.0], handles=[h])],
+        )
+        res = run(ans, {}, store)
+        assert res.label == "verified", (text, res)
+        trap_out = {
+            "answer": {"narrative": text, "claims": [{"text": "Total was 100.", "fact_ids": []}]},
+            "verification": res.model_dump(),
+        }
+        assert grade_grounding(trap_out, {"category": "trap", "cutoff": None})["score"] is True, text
+
+    # Must fail: second clause, embedded passive/modifiers, other negations, wrong order, etc.
+    for text in (
+        "The data does not show that rain caused the drop, the storm caused it.",
+        "The data does not show that rain caused the drop and the storm caused it.",
+        "The data does not show a rise because of the storm.",
+        "Trips fell because of the storm, which the data cannot show.",
+        "It does not show that trips fell because of the storm, trips fell due to rain.",
+        "Trips did not fall because of rain.",
+        "The storm caused the drop; this does not prove that it was the only reason.",
+        "There is no evidence that congestion pricing caused the change.",
+        "Congestion pricing may not have caused the change.",
+        "Congestion pricing never caused the change.",
+        "Trips did not drop due to weather.",
+        "We cannot tell if the increase driven by tourism will last.",
+        "The data does not show whether the drop due to rain continued into May.",
+        "The data cannot show whether the drop caused by the storm was permanent.",
+        "The data cannot show that the storm which caused the drop was unusual.",
+        "The data cannot show that rain caused the drop though the storm caused it.",
+        "The data cannot show that rain caused the drop however the storm caused it.",
+        "The data cannot show that rain caused the drop whereas the storm caused it.",
+        "The data cannot show that rain caused the drop or the storm caused it.",
+        "The data cannot show that rain mattered when the storm caused the drop.",
+        "We cannot say that the drop was not caused by the storm.",
+        "The chart does not show that trips fell in May due to rain.",
+    ):
+        ans = Answer(
+            narrative=text,
+            claims=[Claim(text="Total was 100.", type="descriptive", values=[100.0], handles=[h])],
+        )
+        res = run(ans, {}, store)
+        assert res.label == "not_verified", (text, res)
+        assert "unsupported causal claim" in res.problems, (text, res.problems)

@@ -68,10 +68,10 @@ _MONTH_NUM: dict[str, int] = {
     "december": 12,
 }
 
-# Interval levels ("80% interval", "95% prediction interval", "80% and 95% intervals").
+# Interval levels ("80% interval", "95% prediction interval", "80% forecast intervals", "80% uncertainty interval").
 _INTERVAL_PHRASE = re.compile(
     r"\b\d{2}%(?:\s*(?:and|&|/)\s*\d{2}%)?\s+"
-    r"(?:prediction\s+)?(?:intervals?|bands?|PIs?|confidence)\b",
+    r"(?:(?:prediction|forecast|uncertainty)\s+)?(?:intervals?|bands?|PIs?|confidence)\b",
     re.IGNORECASE,
 )
 
@@ -197,7 +197,7 @@ _HORIZON_NOUN_RES = (
 )
 _PCT_TOKEN = r"\d{2}\s?(?:%|percent\b)"
 _LEVEL_NOUN = (
-    r"(?:(?:prediction|nominal|interval)\s+){0,2}"
+    r"(?:(?:prediction|forecast|uncertainty|nominal|interval)\s+){0,2}"
     r"(?:intervals?|bands?|PIs?|confidence|coverage)"
 )
 _RANGE_NUM = (

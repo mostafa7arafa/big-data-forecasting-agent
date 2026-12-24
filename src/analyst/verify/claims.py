@@ -74,6 +74,22 @@ NO_CLAIMS = "no claims (decline or acknowledgement)"
 _HEDGE_RE = _words(HEDGES)
 _CUE_RE = _words(CAUSAL_CUES)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+|\n+")
+_DISCLAIMER_RE = re.compile(
+    r"\b(?:(?:does|do|did)\s+not|(?:doesn|don|didn)['\u2019]t|cannot|can['\u2019]t|can\s+not)\s+"
+    r"(?:establish|prove|show|demonstrate|determine|tell|say)\s+"
+    r"(?:that|whether|if|what|why|how\s+much)\b",
+    re.IGNORECASE,
+)
+_DISCLAIMER_BREAK_RE = re.compile(
+    r"""[,;:.()/\u2013\u2014\u2026"'`\u2018\u2019\u201c\u201d]|(?<!\w)-|-(?!\w)"""
+    r"|\b(?:but|and|because|since|so|yet|although|though|however|while|whereas"
+    r"|when|as|given|thus|until|that|which|who)\b",
+    re.IGNORECASE,
+)
+_COPULA_END_RE = re.compile(
+    r"\b(?:is|are|was|were|be|been)\s+(?:\w+ly\s+)?$", re.IGNORECASE
+)
+_FACT_ONLY_CLAIM_TYPES = frozenset({"descriptive", "causal"})
 
 
 def is_hedged(text: str) -> bool:
@@ -85,20 +101,40 @@ def causal_sentences(text: str) -> list[str]:
     return [s for s in _SENTENCE_END.split(text) if _CUE_RE.search(s)]
 
 
+def _cue_disclaimed(sentence: str, cue: re.Match[str]) -> bool:
+    """Whether ``cue`` is the first causal cue after an in-clause epistemic disclaimer."""
+    for d in _DISCLAIMER_RE.finditer(sentence, 0, cue.start()):
+        between = sentence[d.end() : cue.start()]
+        if _DISCLAIMER_BREAK_RE.search(between) or _CUE_RE.search(between):
+            continue
+        active = cue.group(0).lower() in ("caused", "led to", "resulted in") and not re.match(
+            r"\s+by\b", sentence[cue.end() :], re.IGNORECASE
+        )
+        if active or _COPULA_END_RE.search(between):
+            return True
+    return False
+
+
+def _has_undisclaimed_cue(sentence: str) -> bool:
+    return any(not _cue_disclaimed(sentence, m) for m in _CUE_RE.finditer(sentence))
+
+
 def unsupported_causes(
     texts: list[str], cited_ids: set[str], allowed_ids: set[str]
 ) -> list[str]:
     """Causal sentences that are not hedged, or that no allowed cited id licenses.
 
     A sentence with a causal cue needs a hedge, and the answer must cite (in
-    some claim's ``fact_ids``) at least one id from ``allowed_ids``.
+    some claim's ``fact_ids``) at least one id from ``allowed_ids``. A narrow
+    exception allows a causal cue that follows an in-clause epistemic disclaimer
+    (e.g. "does not establish that ... caused ...").
     """
     licensed = bool(cited_ids & allowed_ids)
     return [
         sentence
         for text in texts
         for sentence in causal_sentences(text)
-        if not (licensed and is_hedged(sentence))
+        if _has_undisclaimed_cue(sentence) and not (licensed and is_hedged(sentence))
     ]
 
 
@@ -432,6 +468,9 @@ def verify_answer(
             known[handle_id] = info
         return info
 
+    fact_texts = _allowed_fact_texts(memory, cutoff)
+    fact_ids = set(fact_texts)
+
     claim_handles: list[list[HandleInfo]] = []
     for claim in answer.claims:
         cited = []
@@ -441,8 +480,13 @@ def verify_answer(
                 problems.append(f"unknown handle {handle_id}")
             else:
                 cited.append(info)
-        if not cited:
-            problems.append("claim cites no evidence")
+        has_fact = (
+            claim.type in _FACT_ONLY_CLAIM_TYPES
+            and bool(fact_ids & set(claim.fact_ids))
+        )
+        if not cited and not has_fact:
+            snippet = " ".join(claim.text.split())[:80]
+            problems.append(f'claim cites no evidence: "{snippet}"')
         claim_handles.append(cited)
     for chart_id in answer.charts:
         stored = None
@@ -457,8 +501,6 @@ def verify_answer(
         for handle_id in chart_handles(stored.spec):
             resolve(handle_id)
 
-    fact_texts = _allowed_fact_texts(memory, cutoff)
-    fact_ids = set(fact_texts)
     for claim in answer.claims:
         if claim.type != "causal":
             continue

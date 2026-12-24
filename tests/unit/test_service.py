@@ -24,6 +24,81 @@ def test_run_sql_not_governed(synthetic_dataset, tmp_path):
     assert card.rows == 1
 
 
+def test_run_sql_card_notes_named_filters_and_caps_at_600(synthetic_dataset, tmp_path):
+    """Task 11 Part D (+ fix 1): run_sql card notes named filters in words, skips if none, caps <= 600, renders cleanly."""
+    from analyst.semantic.model import Filter
+
+    svc = DataService(synthetic_dataset, store_root=tmp_path / "store")
+    card = svc.run_sql("SELECT count(*) AS n FROM events")
+    assert len(card.notes) == 1
+    assert card.notes[0].startswith("named filters are not applied automatically")
+    assert "positive_qty = qty > 0" in card.notes[0]
+    assert "in words" in card.notes[0].lower() and "codes or thresholds" in card.notes[0].lower()
+    # Rendered card includes the full note.
+    rendered = card.render()
+    assert card.notes[0] in rendered
+
+    # Skip when dataset has no approved filters.
+    svc_none = DataService(synthetic_dataset, store_root=tmp_path / "store_none")
+    svc_none.memory = svc_none.memory.model_copy(
+        update={
+            "semantic": svc_none.memory.semantic.model_copy(
+                update={"filters": [Filter(name="draft_f", expr="qty > 1", status="proposed")]}
+            )
+        }
+    )
+    card_none = svc_none.run_sql("SELECT count(*) AS n FROM events")
+    assert card_none.notes == []
+
+    # Cap at 600 chars without cutting any filter expression in half; overflow points to read_knowledge('metrics').
+    many = [
+        Filter(name=f"flt_{i:02d}", expr=f"col_{i:02d} > {i} AND col_{i:02d} < {i + 1000}")
+        for i in range(25)
+    ]
+    svc_many = DataService(synthetic_dataset, store_root=tmp_path / "store_many")
+    svc_many.memory = svc_many.memory.model_copy(
+        update={"semantic": svc_many.memory.semantic.model_copy(update={"filters": many})}
+    )
+    card_many = svc_many.run_sql("SELECT count(*) AS n FROM events")
+    assert len(card_many.notes) == 1
+    note = card_many.notes[0]
+    assert note.startswith("named filters are not applied automatically")
+    assert len(note) <= 600
+    assert "read_knowledge('metrics')" in note
+    assert note in card_many.render()
+    body = note.split(": ", 1)[1]
+    parts = [p.strip() for p in body.split(";")]
+    full_entries = {f"{f.name} = {f.expr}" for f in many}
+    assert any(p in full_entries for p in parts)
+    assert all(
+        p in full_entries or p.startswith(("…", "see read_knowledge"))
+        for p in parts
+    )
+
+    # Single filter > 600 chars does not cut its expression in half either.
+    huge = [Filter(name="huge_filter", expr=" AND ".join(f"col_{i} > 0" for i in range(60)))]
+    svc_huge = DataService(synthetic_dataset, store_root=tmp_path / "store_huge")
+    svc_huge.memory = svc_huge.memory.model_copy(
+        update={"semantic": svc_huge.memory.semantic.model_copy(update={"filters": huge})}
+    )
+    card_huge = svc_huge.run_sql("SELECT count(*) AS n FROM events")
+    assert len(card_huge.notes) == 1
+    assert len(card_huge.notes[0]) <= 600
+    assert "read_knowledge('metrics')" in card_huge.notes[0]
+    assert "col_0 > 0" not in card_huge.notes[0]
+
+
+def test_run_sql_tool_description_mentions_named_filters():
+    """Task 11 Part D (+ fix 1): run_sql tool description points to read_knowledge('metrics') filters in words."""
+    from analyst.tools.run_sql import run_sql
+
+    desc = run_sql.description
+    assert 'read_knowledge("metrics")' in desc
+    assert "named filter" in desc.lower()
+    assert "in words" in desc.lower()
+    assert "codes or thresholds" in desc.lower()
+
+
 def test_run_sql_bad_sql_raises_query_error(synthetic_dataset, tmp_path):
     svc = DataService(synthetic_dataset, store_root=tmp_path / "store")
     with pytest.raises(QueryError):
