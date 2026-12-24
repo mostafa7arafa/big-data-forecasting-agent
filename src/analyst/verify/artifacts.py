@@ -8,7 +8,7 @@ from typing import Any
 
 from langchain_core.messages import BaseMessage, ToolMessage
 
-from analyst.background import is_background_notification
+from analyst.background import worker_report
 from analyst.charts.store import CHART_ID_RE, ChartStore
 
 __all__ = ["collect_artifacts"]
@@ -24,19 +24,6 @@ def _get(message: object, name: str) -> Any:
     if isinstance(message, Mapping):
         return message.get(name)
     return getattr(message, name, None)
-
-
-def _text(message: object) -> str:
-    content = _get(message, "content")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(
-            part if isinstance(part, str) else str(part.get("text", ""))
-            for part in content
-            if isinstance(part, str | dict)
-        )
-    return ""
 
 
 def _is_tool_message(message: object) -> bool:
@@ -68,8 +55,8 @@ def collect_artifacts(
             out.append(aid)
 
     for message in messages:
-        if _is_tool_message(message):
-            if _get(message, "name") != "make_chart" or _get(message, "status") == "error":
+        if _is_tool_message(message) and _get(message, "name") == "make_chart":
+            if _get(message, "status") == "error":
                 continue
             artifact = _get(message, "artifact")
             if not isinstance(artifact, Mapping):
@@ -78,8 +65,8 @@ def collect_artifacts(
             if isinstance(aid, str) and _valid_chart_id(aid, charts):
                 add(aid)
             continue
-        if charts is not None and is_background_notification(message):
-            lines = _CHARTS_LINE.findall(_text(message))
+        if charts is not None and (report := worker_report(message)) is not None:
+            lines = _CHARTS_LINE.findall(report)
             if lines:
                 for cid in _CHART_ID.findall(lines[-1]):
                     if _valid_chart_id(cid, charts):

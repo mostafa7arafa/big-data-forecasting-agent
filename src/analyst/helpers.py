@@ -10,6 +10,7 @@ hard guard.
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
@@ -35,6 +36,8 @@ from analyst.tools.read_knowledge import read_knowledge
 from analyst.tools.run_sql import run_sql
 from analyst.trace.build import model_step
 from analyst.trace.middleware import TraceMiddleware
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "HELPER",
@@ -185,8 +188,10 @@ def _committed(state: Mapping[str, Any] | None) -> tuple[int, int]:
 
 
 def _failure_message(request: ToolCallRequest, exc: BaseException) -> ToolMessage:
+    """The error result, with the type only: a provider's text can hold secrets."""
+    logger.warning("helper failed", exc_info=exc)
     return ToolMessage(
-        content=f"ERROR: helper failed: {exc}",
+        content=f"ERROR: helper failed: {type(exc).__name__}",
         tool_call_id=request.tool_call.get("id"),
         name="task",
         status="error",

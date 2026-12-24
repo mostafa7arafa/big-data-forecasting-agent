@@ -977,3 +977,33 @@ def test_model_cannot_claim_partial():
     assert out_retry["answer"].verification.label == "verified"
 
 
+
+
+@pytest.mark.parametrize("last", ["prose", "error"])
+def test_failed_partial_answer_in_a_retry_keeps_the_first_answer(last):
+    """The retry hits the guard and its partial answer fails: no canned text replaces the draft."""
+
+    def fail(messages):
+        raise ValueError("bad output")
+
+    batches = [
+        tool_turn(*(call("describe", {"target": "metrics"}, f"d{b}_{j}") for j in range(10)))
+        for b in range(14)
+    ]
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("query_metrics", COUNT, "c0")),
+            *batches,
+            _untraced_answer("a1"),
+            tool_turn(*(call("describe", {"target": "metrics"}, f"r_{j}") for j in range(10))),
+            *([AIMessage("No luck.")] if last == "prose" else [fail, fail]),
+        ]
+    )
+    out = run(model, [HumanMessage("how many events?")])
+    assert not model.script
+    answer = out["answer"]
+    assert out["retries"] == 1
+    assert answer.narrative == "There were 987654 events."
+    assert answer.partial is False
+    assert answer.verification.label == "not_verified"
+    assert_provider_shaped(out["messages"])

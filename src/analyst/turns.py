@@ -7,6 +7,8 @@ Two anchors govern a thread:
   summary or worker notification). ``turn_messages`` and ``exempt_text`` anchor
   here so handles fetched before a background wake-up, steer, or post-partial
   Continue stay citable and the original question's numbers stay exempt.
+  A woken run is the exception once its task has a recorded question:
+  :func:`answered_scopes` pairs the run with that question's messages instead.
 - **Run start** (:func:`run_start_index`, :func:`run_starts`): a question start,
   a ``continue`` message, or a background worker notification. Trace boundaries
   and interrupted-turn detection anchor here so each woken or continued run is
@@ -27,7 +29,7 @@ from langchain_core.messages import (
     get_notification_metadata,
 )
 
-from analyst.background import is_background_notification
+from analyst.background import is_background_notification, notification_task_id
 
 __all__ = [
     "ANSWER_KEY",
@@ -36,6 +38,8 @@ __all__ = [
     "NON_START_SOURCES",
     "SOURCE_KEY",
     "TURN_START_SOURCES",
+    "answered_question_ids",
+    "answered_scopes",
     "exempt_text",
     "is_compaction_summary",
     "is_rubric_feedback",
@@ -197,16 +201,20 @@ def is_run_start(message: BaseMessage) -> TypeGuard[HumanMessage]:
     )
 
 
+def _starts_question(messages: Sequence[BaseMessage], index: int) -> bool:
+    msg = messages[index]
+    prev_partial = (
+        _previous_answer_is_partial(messages, index)
+        if isinstance(msg, HumanMessage) and source_of(msg) == CONTINUE_SOURCE
+        else False
+    )
+    return is_turn_start(msg, previous_partial=prev_partial)
+
+
 def question_start_index(messages: Sequence[BaseMessage]) -> int | None:
     """Index of the latest real user question (not a worker note), or None."""
     for i in range(len(messages) - 1, -1, -1):
-        msg = messages[i]
-        prev_partial = (
-            _previous_answer_is_partial(messages, i)
-            if isinstance(msg, HumanMessage) and source_of(msg) == CONTINUE_SOURCE
-            else False
-        )
-        if is_turn_start(msg, previous_partial=prev_partial):
+        if _starts_question(messages, i):
             return i
     return None
 
@@ -238,6 +246,93 @@ def turn_messages(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
     if start is None:
         return list(messages)
     return list(messages[start + 1 :])
+
+
+def _owners(
+    messages: Sequence[BaseMessage], woken_runs: Mapping[str, Sequence[str]]
+) -> list[Sequence[str]]:
+    """For each message, the ids of the questions its run answered."""
+    owners: list[Sequence[str]] = []
+    current: Sequence[str] = ()
+    for i, message in enumerate(messages):
+        if _starts_question(messages, i):
+            current = (message.id,) if message.id else ()
+        elif message.id in woken_runs:
+            current = woken_runs[message.id]
+        owners.append(current)
+    return owners
+
+
+def _unanswered_notes(messages: Sequence[BaseMessage], start: int) -> list[BaseMessage]:
+    """Notifications before ``start`` whose own run failed: no answer came after them."""
+    notes: list[BaseMessage] = []
+    for message in reversed(messages[:start]):
+        if _answer_record(message) is not None:
+            break
+        if is_background_notification(message):
+            notes.insert(0, message)
+    return notes
+
+
+def answered_question_ids(
+    messages: Sequence[BaseMessage],
+    start: int | None,
+    contexts: Mapping[str, Any] | None,
+    woken_runs: Mapping[str, Sequence[str]] | None,
+) -> list[str] | None:
+    """Ids of the questions a background result's run (from ``start``) answers.
+
+    ``contexts`` are the thread's ``background_contexts``. Every notification
+    in the run adds its task's question, and so does an earlier one no run
+    answered. ``None`` means the run answers the latest question: a user's own
+    question, or tasks with no recorded question.
+    """
+    if start is None or _starts_question(messages, start):
+        return None
+    latest = question_start_index(messages[:start])
+    latest_id = messages[latest].id if latest is not None else None
+    ids: list[str | None] = []
+    if not is_background_notification(messages[start]):
+        # A Continue goes on with the questions of the run before it.
+        owners = _owners(messages[:start], woken_runs or {})
+        ids.extend(owners[-1] if owners else ())
+    for message in [*messages[start:], *_unanswered_notes(messages, start)]:
+        if is_background_notification(message):
+            context = (contexts or {}).get(notification_task_id(message) or "")
+            known = isinstance(context, Mapping)
+            ids.append(context.get("question_message_id") if known else None)
+    if not any(ids):
+        return None
+    return list(dict.fromkeys(q for i in ids if (q := i or latest_id)))
+
+
+def answered_scopes(
+    messages: Sequence[BaseMessage],
+    start: int | None,
+    contexts: Mapping[str, Any] | None,
+    woken_runs: Mapping[str, Sequence[str]] | None,
+) -> list[list[BaseMessage]]:
+    """The thread as each question answered by the run from ``start`` sees it.
+
+    One list per question: that question, the messages of its runs, and the
+    current run. A run that answers the latest question sees the whole thread.
+    Notifications left by failed runs count as part of the current run. Use
+    :func:`turn_messages` and :func:`exempt_text` on each.
+    """
+    if start is None:
+        return [list(messages)]
+    run = [messages[start], *_unanswered_notes(messages, start), *messages[start + 1 :]]
+    ids = answered_question_ids(messages, start, contexts, woken_runs)
+    if ids is None:
+        return [[*messages[:start], *run]]
+    owners = _owners(messages[:start], woken_runs or {})
+    return [
+        [
+            *(m for m, own in zip(messages, owners, strict=False) if question in own),
+            *run,
+        ]
+        for question in ids
+    ]
 
 
 def _ask_user_answer_values(message: BaseMessage) -> list[str]:

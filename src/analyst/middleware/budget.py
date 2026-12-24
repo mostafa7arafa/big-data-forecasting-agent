@@ -351,8 +351,12 @@ def _record_partial_error(started: datetime, ended: datetime) -> None:
 async def partial_answer(
     model: BaseChatModel,
     messages: Sequence[BaseMessage],
+    *,
+    fallback: Answer | None = None,
 ) -> Answer:
     """Make one tool-free structured model call returning an honest partial :class:`Answer`.
+
+    ``fallback`` is returned as it is when the call gives no structured answer.
 
     Always returns ``partial=True`` with a non-empty ``remaining`` list. Retries
     once on transient provider errors (via :func:`retry_model_error`); if the
@@ -398,7 +402,7 @@ async def partial_answer(
                 "partial_answer call failed; returning fallback partial answer",
                 exc_info=True,
             )
-            return Answer(
+            return fallback or Answer(
                 narrative=_FALLBACK_NARRATIVE,
                 claims=[],
                 partial=True,
@@ -416,6 +420,9 @@ async def partial_answer(
                 "remaining": _clean_remaining(parsed.remaining),
             }
         )
+
+    if fallback is not None:
+        return fallback
 
     prose = ""
     if raw_ai is not None and not raw_ai.tool_calls:

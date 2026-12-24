@@ -52,9 +52,11 @@ __all__ = [
     "WorkerContext",
     "format_context_header",
     "is_background_notification",
+    "notification_task_id",
     "parse_context_header",
     "resolve_worker_context",
     "task_context_for_notification",
+    "worker_report",
 ]
 
 WORKER = AsyncSubAgent(
@@ -111,6 +113,45 @@ def is_background_notification(message: object) -> bool:
         ):
             return True
     return False
+
+
+def _text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            part if isinstance(part, str) else str(part.get("text", ""))
+            for part in content
+            if isinstance(part, str | dict)
+        )
+    return ""
+
+
+def worker_report(message: object) -> str | None:
+    """The report text a finished task gave the analyst, or ``None``.
+
+    It arrives as a notification, or as the result of a ``check_async_task``
+    call: JSON with the report in ``result``, or for a report with media the
+    status JSON followed by the report's own blocks.
+    """
+    content = _get(message, "content")
+    if is_background_notification(message):
+        return _text(content)
+    if (
+        _get(message, "type") != "tool"
+        or _get(message, "name") != _CHECK_TOOL
+        or _get(message, "status") == "error"
+    ):
+        return None
+    blocks = content if isinstance(content, list) else [content]
+    try:
+        data = json.loads(_text(blocks[:1]))
+    except ValueError:
+        return None
+    if not isinstance(data, Mapping) or data.get("status") != "success":
+        return None
+    result = data.get("result")
+    return result if isinstance(result, str) else _text(blocks[1:])
 
 
 # --- context header ----------------------------------------------------------
@@ -213,11 +254,15 @@ def _merge_contexts(
 
 
 class GuardState(AgentState):
-    #: task id -> {"dataset", "cutoff"} the task was started under.
+    #: task id -> {"dataset", "cutoff"} the task was started under, plus the
+    #: "question_message_id" it was started for.
     background_contexts: NotRequired[Annotated[dict[str, Any], _merge_contexts]]
+    #: message id of the question this run answers.
+    run_question_id: NotRequired[str | None]
 
 
-def _event_task_id(message: object) -> str | None:
+def notification_task_id(message: object) -> str | None:
+    """The id of the task a notification reports on."""
     meta = _get(message, "additional_kwargs")
     if not isinstance(meta, Mapping):
         return None
@@ -239,7 +284,7 @@ def task_context_for_notification(
     contexts = {k: v for k, v in (contexts or {}).items() if isinstance(v, Mapping)}
     if not contexts:
         return None
-    task_id = _event_task_id(message)
+    task_id = notification_task_id(message)
     if task_id in contexts:
         return dict(contexts[task_id])
     return dict(
@@ -262,8 +307,8 @@ class BackgroundGuard(AgentMiddleware):
       thread's newest run ended and the thread is idle. A failed check holds
       the slot.
     - Otherwise the run's context header is prepended to the task description
-      (any header the model wrote is removed first), and the task's dataset and
-      cutoff are recorded in state ``background_contexts``.
+      (any header the model wrote is removed first), and the task's dataset,
+      cutoff and question are recorded in state ``background_contexts``.
     """
 
     state_schema = GuardState
@@ -388,20 +433,21 @@ class BackgroundGuard(AgentMiddleware):
 
     @staticmethod
     def _record(request: ToolCallRequest, result: Any) -> Any:
-        """Add the started task's dataset and cutoff to the tool's state update."""
+        """Add the started task's dataset, cutoff and question to the state update."""
         if not isinstance(result, Command) or not isinstance(result.update, Mapping):
             return result
         started = result.update.get("async_tasks")
         if not isinstance(started, Mapping) or not started:
             return result
         ctx = request.runtime.context
-        recorded = {
-            task_id: {
-                "dataset": ctx.dataset,
-                "cutoff": ctx.cutoff.isoformat() if ctx.cutoff else None,
-            }
-            for task_id in started
+        state = request.state if isinstance(request.state, Mapping) else {}
+        record: dict[str, Any] = {
+            "dataset": ctx.dataset,
+            "cutoff": ctx.cutoff.isoformat() if ctx.cutoff else None,
         }
+        if question_id := state.get("run_question_id"):
+            record["question_message_id"] = question_id
+        recorded = {task_id: dict(record) for task_id in started}
         return replace(
             result, update={**result.update, "background_contexts": recorded}
         )

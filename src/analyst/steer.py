@@ -7,6 +7,13 @@ turns anything still there at the end of the run into one queued run each.
 
 Claiming is an atomic delete-if-present so a drain and a leftover conversion
 cannot both take the same item.
+
+A drained steer reaches the thread only when the analyst node's update is
+saved. Until then its item is held here, by run: :func:`put_back` returns it to
+the inbox when the node fails or is stopped, and :func:`settle` forgets it once
+the thread has it. A run paused by ``ask_user`` keeps holding it: the resumed
+run already has the message. Holding is per process, like the claim lock
+(Ruling H1-R3).
 """
 
 from __future__ import annotations
@@ -15,14 +22,16 @@ import asyncio
 import logging
 import weakref
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from functools import partial
+from typing import Any, NotRequired
 
-from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware import AgentMiddleware, AgentState
 from langchain_core.messages import BaseMessage, HumanMessage
 from langgraph.config import get_config, get_stream_writer
 from langgraph.runtime import Runtime
 from langgraph.store.base import BaseStore, Item
 
+from analyst.context import AnalystContext
 from analyst.turns import turn_start_index
 
 logger = logging.getLogger(__name__)
@@ -34,35 +43,28 @@ __all__ = [
     "claim",
     "inbox_namespace",
     "open_turn_id",
+    "put_back",
     "queue_client",
     "queue_foreign",
     "queue_remaining",
+    "settle",
 ]
 
 INBOX = "inbox"
 QUEUE_NOTE = "arrived after the answer"
 
-#: Configurable keys the Agent Server owns. A queued run gets fresh ones.
-_SERVER_KEYS = frozenset(
-    {
-        "thread_id",
-        "checkpoint_ns",
-        "checkpoint_id",
-        "checkpoint_map",
-        "run_id",
-        "graph_id",
-        "assistant_id",
-        "langgraph_auth_user",
-        "langgraph_auth_permissions",
-        "langgraph_request_id",
-        "resumable",
-    }
-)
-
 # Weak values: a lock stays alive while a claim holds it, and is dropped once
 # nothing else references it. Get and set are synchronous, so two tasks cannot
 # both observe a miss and install different locks.
 _LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+#: (thread id, id of the run's first message) -> inbox key -> the item as
+#: :func:`put_back` writes it, for drained steers the thread may not have yet.
+_HELD: dict[tuple[str, str | None], dict[str, dict]] = {}
+
+#: Item key marking a steer an earlier run gave back; its value is the context
+#: to run it under.
+_RETURNED = "returned"
 
 _PAGE = 100
 
@@ -91,8 +93,17 @@ def _thread_lock(thread_id: str) -> asyncio.Lock:
     return lock
 
 
-async def claim(store: BaseStore, thread_id: str, steer_id: str) -> dict | None:
+async def claim(
+    store: BaseStore,
+    thread_id: str,
+    steer_id: str,
+    *,
+    before_delete: Callable[[dict], None] | None = None,
+) -> dict | None:
     """Delete the inbox item if it is still there and return it to one caller.
+
+    ``before_delete`` gets the item first, so a cancellation during the delete
+    cannot lose it.
 
     A module-level ``asyncio.Lock`` per thread id wraps ``aget`` + ``adelete``,
     so two drains in this process cannot both observe the item. This matches
@@ -104,12 +115,64 @@ async def claim(store: BaseStore, thread_id: str, steer_id: str) -> dict | None:
         found = await store.aget(namespace, steer_id)
         if found is None:
             return None
-        await store.adelete(namespace, steer_id)
         value = found.value
+        if before_delete is not None and isinstance(value, dict):
+            before_delete(dict(value))
+        await store.adelete(namespace, steer_id)
         if not isinstance(value, dict):
             logger.warning("deleted inbox item %s whose value is not a dict", steer_id)
             return None
         return dict(value)
+
+
+async def put_back(store: BaseStore, thread_id: str, run: str | None) -> set[str]:
+    """Return the run's held steers to the inbox; the message ids it wrote.
+
+    A returned item carries the context it was sent under, and only ever
+    becomes a run of its own (:func:`_belongs_to_turn`). An item that can't be
+    written stays held. Shielded: a cancelled caller doesn't stop the write.
+    """
+    items = _HELD.pop((thread_id, run), {})
+    written: set[str] = set()
+
+    async def write() -> None:
+        for key, value in items.items():
+            try:
+                await store.aput(inbox_namespace(thread_id), key, value)
+            except Exception:
+                logger.exception("failed to restore steer %s to the inbox", key)
+                _HELD.setdefault((thread_id, run), {})[key] = value
+            else:
+                written.add(str(value.get("id") or key))
+
+    if items:
+        await asyncio.shield(write())
+    return written
+
+
+async def settle(
+    store: BaseStore,
+    thread_id: str,
+    run: str | None,
+    messages: Sequence[BaseMessage],
+) -> None:
+    """Sort out what is held for the thread, given its saved ``messages``.
+
+    A steer that reached the thread is no longer held. Any other steer of an
+    earlier run (stopped before its messages were saved, or left at an ask
+    nobody answered) goes back to the inbox. ``run`` keeps its own.
+    """
+    in_thread = {message.id for message in messages}
+    for held_thread, held_run in list(_HELD):
+        if held_thread != thread_id:
+            continue
+        held = _HELD.get((held_thread, held_run), {})
+        for key in [k for k, v in held.items() if str(v.get("id") or k) in in_thread]:
+            del held[key]
+        if not held:
+            _HELD.pop((held_thread, held_run), None)
+        elif held_run != run:
+            await put_back(store, thread_id, held_run)
 
 
 def _thread_id() -> str | None:
@@ -170,8 +233,12 @@ def _item_turn_id(value: Mapping[str, Any] | Any) -> str | None:
 
 
 def _belongs_to_turn(value: Mapping[str, Any] | Any, turn_id: str | None) -> bool:
-    """True only for an item explicitly tagged with this turn's question id."""
-    return turn_id is not None and _item_turn_id(value) == turn_id
+    """True only for an item tagged with this turn's question id and never returned."""
+    return (
+        turn_id is not None
+        and _item_turn_id(value) == turn_id
+        and _RETURNED not in value
+    )
 
 
 def _steer_message(value: Mapping[str, Any], steer_id: str) -> HumanMessage:
@@ -181,6 +248,11 @@ def _steer_message(value: Mapping[str, Any], steer_id: str) -> HumanMessage:
         id=str(value.get("id") or steer_id),
         additional_kwargs={"source": "steer"},
     )
+
+
+class SteerState(AgentState):
+    #: id of the message that started this run.
+    run_start_id: NotRequired[str | None]
 
 
 class SteerInbox(AgentMiddleware):
@@ -194,6 +266,8 @@ class SteerInbox(AgentMiddleware):
     ``{"type": "steer", "id", "status": "delivered"}``.
     """
 
+    state_schema = SteerState
+
     async def abefore_model(self, state: Any, runtime: Runtime) -> dict[str, Any] | None:
         store = runtime.store
         thread_id = _thread_id()
@@ -201,15 +275,20 @@ class SteerInbox(AgentMiddleware):
             return None
         messages_in = state.get("messages") if isinstance(state, Mapping) else None
         turn_id = open_turn_id(list(messages_in or ()))
+        run = state.get("run_start_id")
+        context = _run_context(runtime.context)
+
+        def hold(key: str, value: dict) -> None:
+            _HELD.setdefault((thread_id, run), {})[key] = {**value, _RETURNED: context}
+
         messages: list[HumanMessage] = []
         for item in await _pending(store, thread_id):
             if not _belongs_to_turn(item.value, turn_id):
                 continue
-            value = await claim(store, thread_id, item.key)
+            value = await claim(
+                store, thread_id, item.key, before_delete=partial(hold, item.key)
+            )
             if not value:
-                continue
-            if not _belongs_to_turn(value, turn_id):
-                await store.aput(inbox_namespace(thread_id), item.key, value)
                 continue
             message = _steer_message(value, item.key)
             messages.append(message)
@@ -219,13 +298,71 @@ class SteerInbox(AgentMiddleware):
         return {"messages": messages}
 
 
-def _run_configurable(configurable: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: value for key, value in configurable.items() if key not in _SERVER_KEYS}
+def _run_context(ctx: AnalystContext) -> dict[str, Any]:
+    """The run's context as JSON for a queued run.
+
+    ``question_id`` is empty because it names this run's question, and the
+    dashboard sends none with a new one.
+    """
+    return {
+        "dataset": ctx.dataset,
+        "cutoff": ctx.cutoff.isoformat() if ctx.cutoff else None,
+        "model": ctx.model,
+        "background": ctx.background,
+        "question_id": None,
+    }
 
 
 def _assistant_id(configurable: Mapping[str, Any]) -> str:
     assistant = configurable.get("assistant_id") or configurable.get("graph_id") or "analyst"
     return str(assistant)
+
+
+async def _enqueue_one(
+    client: Any,
+    store: BaseStore,
+    thread_id: str,
+    key: str,
+    *,
+    assistant_id: str,
+    context: dict[str, Any],
+    writer: Callable[[Any], None] | None,
+) -> None:
+    value = await claim(store, thread_id, key)
+    if not value:
+        return
+    steer_id = str(value.get("id") or key)
+    text = value.get("text")
+    payload = {
+        "messages": [
+            {
+                "role": "user",
+                "content": text if isinstance(text, str) else "",
+                "id": steer_id,
+                "additional_kwargs": {"source": "queue", "note": QUEUE_NOTE},
+            }
+        ]
+    }
+    context = value.get(_RETURNED) or context
+    try:
+        # The server rejects a run that sets both context and configurable.
+        await client.runs.create(
+            thread_id,
+            assistant_id,
+            input=payload,
+            context=context,
+            multitask_strategy="enqueue",
+        )
+    except Exception:
+        logger.exception("failed to queue steer %s", steer_id)
+        try:
+            await store.aput(
+                inbox_namespace(thread_id), key, {**value, _RETURNED: context}
+            )
+        except Exception:
+            logger.exception("failed to restore steer %s to the inbox", steer_id)
+        return
+    _emit({"type": "steer", "id": steer_id, "status": "queued"}, writer)
 
 
 async def _enqueue(
@@ -234,50 +371,29 @@ async def _enqueue(
     items: Sequence[Item],
     *,
     configurable: Mapping[str, Any],
+    context: AnalystContext,
     writer: Callable[[Any], None] | None = None,
 ) -> None:
-    """Claim each item and start one enqueued run. A failed create puts it back."""
+    """Claim each item and start one enqueued run. A failed create puts it back.
+
+    Each item is shielded from cancellation, so a Stop leaves it either in the
+    inbox or queued, never neither or both.
+    """
     if not items:
         return
     client = queue_client()
-    assistant_id = _assistant_id(configurable)
-    forwarded = _run_configurable(configurable)
-    namespace = inbox_namespace(thread_id)
     for item in items:
-        value = await claim(store, thread_id, item.key)
-        if not value:
-            continue
-        steer_id = str(value.get("id") or item.key)
-        text = value.get("text")
-        payload = {
-            "messages": [
-                {
-                    "role": "user",
-                    "content": text if isinstance(text, str) else "",
-                    "id": steer_id,
-                    "additional_kwargs": {
-                        "source": "queue",
-                        "note": QUEUE_NOTE,
-                    },
-                }
-            ]
-        }
-        try:
-            await client.runs.create(
+        await asyncio.shield(
+            _enqueue_one(
+                client,
+                store,
                 thread_id,
-                assistant_id,
-                input=payload,
-                config={"configurable": forwarded},
-                multitask_strategy="enqueue",
+                item.key,
+                assistant_id=_assistant_id(configurable),
+                context=_run_context(context),
+                writer=writer,
             )
-        except Exception:
-            logger.exception("failed to queue steer %s", steer_id)
-            try:
-                await store.aput(namespace, item.key, value)
-            except Exception:
-                logger.exception("failed to restore steer %s to the inbox", steer_id)
-            continue
-        _emit({"type": "steer", "id": steer_id, "status": "queued"}, writer)
+        )
 
 
 async def queue_foreign(
@@ -286,6 +402,7 @@ async def queue_foreign(
     turn_id: str | None,
     *,
     configurable: Mapping[str, Any],
+    context: AnalystContext,
     writer: Callable[[Any], None] | None = None,
 ) -> None:
     """Queue inbox items that do not belong to ``turn_id``.
@@ -298,7 +415,12 @@ async def queue_foreign(
     pending = await _pending(store, thread_id)
     foreign = [item for item in pending if not _belongs_to_turn(item.value, turn_id)]
     await _enqueue(
-        store, thread_id, foreign, configurable=configurable, writer=writer
+        store,
+        thread_id,
+        foreign,
+        configurable=configurable,
+        context=context,
+        writer=writer,
     )
 
 
@@ -307,6 +429,7 @@ async def queue_remaining(
     thread_id: str,
     *,
     configurable: Mapping[str, Any],
+    context: AnalystContext,
     writer: Callable[[Any], None] | None = None,
 ) -> None:
     """Claim every leftover steer and start one enqueued run per item.
@@ -319,5 +442,6 @@ async def queue_remaining(
         thread_id,
         await _pending(store, thread_id),
         configurable=configurable,
+        context=context,
         writer=writer,
     )

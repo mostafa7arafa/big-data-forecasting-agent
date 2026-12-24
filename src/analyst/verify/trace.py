@@ -11,7 +11,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.types as pat
 
-from analyst.background import is_background_notification
+from analyst.background import worker_report
 from analyst.data.results import ResultStore
 from analyst.errors import UnknownNameError
 from analyst.verify.numbers import StatedNumber, _round, intervals, matches
@@ -222,19 +222,6 @@ def _get(message: object, name: str):
     return getattr(message, name, None)
 
 
-def _text(message: object) -> str:
-    content = _get(message, "content")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(
-            part if isinstance(part, str) else str(part.get("text", ""))
-            for part in content
-            if isinstance(part, str | dict)
-        )
-    return ""
-
-
 def collect_handles(messages, store: ResultStore) -> dict[str, HandleInfo]:
     """Handles produced by tools in ``messages``, plus those reported by workers.
 
@@ -261,8 +248,8 @@ def collect_handles(messages, store: ResultStore) -> dict[str, HandleInfo]:
                 if loaded is not None:
                     found[hid] = loaded
             continue
-        if is_background_notification(message):
-            lines = _HANDLES_LINE.findall(_text(message))
+        if (report := worker_report(message)) is not None:
+            lines = _HANDLES_LINE.findall(report)
             if lines:
                 for hid in _HANDLE_ID.findall(lines[-1]):
                     if hid in found:

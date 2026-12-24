@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from analyst.verify.artifacts import collect_artifacts
@@ -254,3 +256,51 @@ def test_worker_charts_line_last_and_markdown_forms():
         additional_kwargs={"source": "async_subagent"},
     )
     assert collect_artifacts([none_note], charts=service.charts) == []
+
+
+def _check(content, status="success"):
+    return ToolMessage(content, name="check_async_task", tool_call_id="k1", status=status)
+
+
+def test_check_async_task_result_counts_like_a_notification():
+    """The report read with check_async_task gives its charts and handles too."""
+    from analyst.charts.spec import KpiChart
+    from analyst.data import registry
+    from analyst.semantic.compiler import MetricQuery
+    from analyst.verify import collect_handles
+
+    service = registry.get_service("events", None)
+    hid = service.query_metrics(MetricQuery(metrics=["event_count"])).handle_id
+    cid = service.charts.save(
+        KpiChart(kind="kpi", title="W", handle=hid, value="event_count", label="Events"),
+        dataset="events",
+        cutoff=None,
+    ).chart_id
+    report = (
+        "charts: c_1111111111\nReport.\n"
+        f"handles: {hid}, r_deadbeef00\ncharts: {cid}, c_deadbeef00, bad_id"
+    )
+
+    def found(message):
+        return (
+            collect_artifacts([message], service.charts),
+            list(collect_handles([message], service.store)),
+        )
+
+    done = {"status": "success", "thread_id": "t1", "result": report}
+    assert found(_check(json.dumps(done))) == ([cid], [hid])
+    # an answer with media: the status JSON, then the report's own blocks
+    blocks = [
+        {"type": "text", "text": json.dumps({"status": "success", "thread_id": "t1"})},
+        {"type": "text", "text": report},
+    ]
+    assert found(_check(blocks)) == ([cid], [hid])
+
+    nothing = ([], [])
+    assert found(_check(json.dumps(done), status="error")) == nothing
+    assert found(_check(json.dumps({**done, "status": "error"}))) == nothing
+    assert found(_check(report)) == nothing  # not a check result
+    assert found(_check(json.dumps({"status": "success", "result": 5}))) == nothing
+    other = ToolMessage(json.dumps(done), name="run_sql", tool_call_id="k2")
+    assert found(other) == nothing
+    assert collect_artifacts([_check(json.dumps(done))]) == []  # no chart store

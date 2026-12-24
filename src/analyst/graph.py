@@ -32,6 +32,7 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from langchain_core.runnables import Runnable, RunnableConfig
+from langgraph.errors import GraphBubbleUp, NodeCancelledError
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.graph.state import CompiledStateGraph
@@ -67,6 +68,8 @@ from analyst.trace import build_trace, run_id_of
 from analyst.turns import (
     ANSWER_KEY,
     SOURCE_KEY,
+    answered_question_ids,
+    answered_scopes,
     exempt_text,
     is_compaction_summary,
     message_text,
@@ -166,9 +169,39 @@ def _question(messages: Sequence[BaseMessage]) -> HumanMessage | None:
     return message if isinstance(message, HumanMessage) else None
 
 
-def _turn(messages: Sequence[BaseMessage]) -> Sequence[BaseMessage]:
-    """This turn's messages: those after the question start, inclusive of steers/continues/notes."""
-    return turn_messages(messages)
+def _run_start(
+    messages: Sequence[BaseMessage], run_start_id: str | None
+) -> int | None:
+    """Index of the message that started this run.
+
+    A notification can arrive in the middle of a run, so the latest
+    run-starting message is only a fallback for a run with no recorded id.
+    """
+    if run_start_id is not None:
+        for i in range(len(messages) - 1, -1, -1):
+            if messages[i].id == run_start_id:
+                return i
+    return run_start_index(messages)
+
+
+def _scopes(state: AnalystState) -> list[list[BaseMessage]]:
+    """The thread as each question this run answers sees it (usually just one)."""
+    messages = state["messages"]
+    return answered_scopes(
+        messages,
+        _run_start(messages, state.get("run_start_id")),
+        state.get("background_contexts"),
+        state.get("woken_runs"),
+    )
+
+
+def _turn(scopes: Sequence[Sequence[BaseMessage]]) -> list[BaseMessage]:
+    """This turn's messages, over every question the run answers.
+
+    Each scope ends with the current run, so with two questions its messages
+    repeat; the collectors keep each id once.
+    """
+    return [message for scope in scopes for message in turn_messages(scope)]
 
 
 _ANSWER_TOOL = Answer.__name__
@@ -327,12 +360,12 @@ def _context(runtime: Runtime[AnalystContext], wake: Any = None) -> AnalystConte
 def _run_messages(state: AnalystState) -> list[BaseMessage]:
     """This run's messages for the trace, plus the AI messages the thread dropped.
 
-    A run starts after the latest real question or background notification
-    (a woken run must not count the earlier run's steps again). Pre-H1 runs
-    that compacted the thread start from the compaction summary.
+    A run starts after the message recorded at its first node entry (a woken
+    run must not count the earlier run's steps again). Pre-H1 runs that
+    compacted the thread start from the compaction summary.
     """
     messages = list(state["messages"])
-    start = run_start_index(messages)
+    start = _run_start(messages, state.get("run_start_id"))
     run = messages[start + 1 :] if start is not None else messages
     if state.get("compacted") and messages and is_compaction_summary(messages[0]):
         run = [messages[0], *run]
@@ -383,23 +416,63 @@ def build_graph(
         )
         return factory(resolve_model(spec), ctx, list(extra))
 
+    # Runs paused by ask_user, by thread: the run's first message id and its
+    # summary calls so far, which the paused node can't put in the state.
+    paused_runs: dict[str, tuple[str | None, list[AIMessage]]] = {}
+
     async def analyst(
         state: AnalystState, runtime: Runtime[AnalystContext], config: RunnableConfig
     ) -> dict:
-        raw_messages = list(state["messages"])
+        store = runtime.store
+        messages = list(state["messages"])
+        thread_id = str((config.get("configurable") or {}).get("thread_id") or "")
         is_retry = (
             bool(state.get("retries"))
-            and bool(raw_messages)
-            and _source(raw_messages[-1]) == _VERIFY_SOURCE
+            and bool(messages)
+            and _source(messages[-1]) == _VERIFY_SOURCE
         )
-        if is_retry:
-            wake = state.get("wake_context")
-        elif raw_messages and is_background_notification(raw_messages[-1]):
+        start = (
+            _run_start(messages, state.get("run_start_id"))
+            if is_retry
+            else run_start_index(messages)
+        )
+        run_start_id = messages[start].id if start is not None else None
+        if store is not None:
+            await steer_mod.settle(store, thread_id, run_start_id, messages)
+        try:
+            return await run_analyst(
+                state, runtime, config, is_retry=is_retry, start=start
+            )
+        except GraphBubbleUp:
+            raise  # paused by ask_user: the resumed run still has its steers
+        except BaseException:
+            if store is not None:
+                await steer_mod.put_back(store, thread_id, run_start_id)
+            raise
+
+    async def run_analyst(
+        state: AnalystState,
+        runtime: Runtime[AnalystContext],
+        config: RunnableConfig,
+        *,
+        is_retry: bool,
+        start: int | None,
+    ) -> dict:
+        raw_messages = list(state["messages"])
+        run_start_id = raw_messages[start].id if start is not None else None
+        is_question = start == question_start_index(raw_messages)
+        if raw_messages and is_background_notification(raw_messages[-1]):
             wake = task_context_for_notification(
                 raw_messages[-1], state.get("background_contexts")
             )
+        elif is_retry or not is_question:
+            wake = state.get("wake_context")  # a Continue goes on under it
         else:
             wake = None
+
+        contexts = state.get("background_contexts")
+        woken_runs = state.get("woken_runs")
+        answering = answered_question_ids(raw_messages, start, contexts, woken_runs)
 
         ctx = await asyncio.to_thread(_context, runtime, wake)
         agent = await asyncio.to_thread(
@@ -438,13 +511,20 @@ def build_graph(
         # runs, so they cannot be drained into this question. The inner agent
         # reads the same store from the run config.
         configurable = dict((config or {}).get("configurable") or {})
-        thread_id = configurable.get("thread_id")
+        thread_id = str(configurable.get("thread_id") or "")
+        paused_id, paused_steps = paused_runs.pop(thread_id, (None, []))
+        resumed = run_start_id is not None and paused_id == run_start_id
+        turn_id = steer_mod.open_turn_id(raw_messages)
         if runtime.store is not None and thread_id:
+            # What waits when a woken run starts was sent to an earlier run,
+            # even if that run's question is still the latest one.
+            own_turn = is_question or is_retry or resumed
             await steer_mod.queue_foreign(
                 runtime.store,
-                str(thread_id),
-                steer_mod.open_turn_id(raw_messages),
+                thread_id,
+                turn_id if own_turn else None,
                 configurable=configurable,
+                context=ctx,
                 writer=runtime.stream_writer,
             )
         inner_input: dict[str, Any] = {
@@ -454,9 +534,13 @@ def build_graph(
             "run_tool_call_count": {"__all__": seed_tool_calls},
             "run_model_call_count": seed_model_calls,
             "budget_state": seed_budget,
+            "run_question_id": answering[0] if answering else turn_id,
+            "run_start_id": run_start_id,
         }
         last: dict[str, Any] = {"messages": messages}
         with collect_summary_steps() as summary_steps:
+            if resumed:
+                summary_steps.extend(paused_steps)
             try:
                 # Custom events (trace steps, tool progress) are re-emitted on the
                 # outer graph's stream; a nested astream keeps them to itself.
@@ -473,7 +557,20 @@ def build_graph(
             except (StructuredOutputError, ValidationError, ValueError):
                 logger.warning("analyst gave no valid structured answer", exc_info=True)
                 last = {**last, "structured_response": None}
+            except GraphBubbleUp:
+                if thread_id:
+                    paused_runs[thread_id] = (run_start_id, list(summary_steps))
+                raise
+            except NodeCancelledError:
+                raise
+            except Exception:
+                if not is_retry:
+                    raise
+                logger.warning("verify retry failed; keeping the draft", exc_info=True)
+                last = {**last, "structured_response": None}
 
+        # A retry that gives no answer keeps the first one, with its verification.
+        first_draft = state.get("draft") if is_retry else None
         draft = last.get("structured_response")
         if not isinstance(draft, Answer):
             draft = None
@@ -493,14 +590,34 @@ def build_graph(
                 [*prefix, *produced], last.get("_summarization_event")
             )
             with collect_partial_steps() as partial_steps:
-                draft = await partial_answer(resolved_model, partial_input)
+                draft = await partial_answer(
+                    resolved_model, partial_input, fallback=first_draft
+                )
         elif draft is not None:
             # The graph owns partial/remaining: only partial_answer may mark a turn partial.
             draft = draft.model_copy(update={"partial": False, "remaining": []})
 
+        keeps_first = first_draft is not None and (draft is None or draft is first_draft)
+        if keeps_first:
+            draft = first_draft
+
         new = _drop_structured_response(
-            produced, structured=draft is not None and not guard_exit
+            produced, structured=keeps_first or (draft is not None and not guard_exit)
         )
+        if keeps_first and runtime.store is not None:
+            # The kept answer never saw the steers this pass drained: they go back
+            # to the inbox and deliver_leftovers queues them.
+            returned = await steer_mod.put_back(
+                runtime.store, thread_id, run_start_id
+            )
+            new = [m for m in new if m.id not in returned]
+            event = last.get("_summarization_event")
+            if returned and isinstance(event, dict):
+                # The summary's cutoff counts messages, so it moves with them.
+                cutoff = event["cutoff_index"]
+                gone = sum(m.id in returned for m in out_messages[:cutoff])
+                moved = {**event, "cutoff_index": cutoff - gone}
+                last = {**last, "_summarization_event": moved}
         if _prefix_repaired(messages, prefix):
             by_id = {m.id: m for m in raw_messages if m.id is not None}
             repaired = [by_id.get(m.id, m) for m in prefix]
@@ -544,7 +661,18 @@ def build_graph(
             "run_tool_calls": run_tool_calls,
             "run_model_calls": run_model_calls,
             "budget_state": budget_state,
+            "run_start_id": run_start_id,
         }
+        if not keeps_first:
+            update["verification"] = None
+        answered = answered_question_ids(
+            [*raw_messages, *new],
+            start,
+            last.get("background_contexts") or contexts,
+            woken_runs,
+        )
+        if answered is not None and run_start_id is not None:
+            update["woken_runs"] = {run_start_id: answered}
         # Model calls whose message the thread drops (and summarisation / partial
         # calls that run outside the thread) still cost tokens: keep them for the
         # run trace (stripped copies keep their id and usage).
@@ -558,7 +686,6 @@ def build_graph(
             # Every new turn starts clean: a checkpointed thread keeps the last
             # turn's retry count, verification, wake context and hidden messages.
             update["retries"] = 0
-            update["verification"] = None
             update["wake_context"] = wake
             update["compacted"] = bool(summary_steps)
             update["trace_hidden"] = hidden
@@ -587,20 +714,20 @@ def build_graph(
         state: AnalystState, runtime: Runtime[AnalystContext]
     ) -> Command[Literal["analyst", "answer"]]:
         draft = state.get("draft")
-        if draft is None:
-            return Command(goto="answer")
+        if draft is None or state.get("verification") is not None:
+            return Command(goto="answer")  # nothing to check, or a kept first answer
         ctx = await asyncio.to_thread(_context, runtime, state.get("wake_context"))
-        messages = state["messages"]
+        scopes = _scopes(state)
 
         def check() -> Verification:  # reads the result store: off the loop
             service = get_service(ctx.dataset, ctx.cutoff)
-            turn = _turn(messages)
+            turn = _turn(scopes)
             checked_draft = draft.model_copy(
                 update={"charts": collect_artifacts(turn, service.charts)}
             )
             return verify_answer(
                 checked_draft,
-                question=exempt_text(messages),
+                question="\n".join(exempt_text(scope) for scope in scopes),
                 handles=collect_handles(turn, service.store),
                 memory=service.memory,
                 cutoff=ctx.cutoff,
@@ -635,7 +762,7 @@ def build_graph(
     async def answer(state: AnalystState, runtime: Runtime[AnalystContext]) -> dict:
         draft = state.get("draft")
         verification = state.get("verification")
-        turn = _turn(state["messages"])
+        turn = _turn(_scopes(state))
 
         def resolve_charts() -> list[str]:
             ctx = _context(runtime, state.get("wake_context"))
@@ -695,16 +822,18 @@ def build_graph(
         state: AnalystState, runtime: Runtime[AnalystContext], config: RunnableConfig
     ) -> dict:
         """Queue inbox items that arrived after the last model call."""
-        del state
         store = runtime.store
         configurable = dict((config or {}).get("configurable") or {})
         thread_id = configurable.get("thread_id")
         if store is None or not thread_id:
             return {}
+        thread_id = str(thread_id)
+        await steer_mod.settle(store, thread_id, None, state["messages"])
         await steer_mod.queue_remaining(
             store,
-            str(thread_id),
+            thread_id,
             configurable=configurable,
+            context=await asyncio.to_thread(_context, runtime, state.get("wake_context")),
             writer=runtime.stream_writer,
         )
         return {}

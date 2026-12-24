@@ -345,7 +345,7 @@ def test_helper_cost_in_trace():
     assert helper_steps[0]["kind"] == "model"
 
 
-def test_failing_helper_does_not_end_turn():
+def test_failing_helper_does_not_end_turn(caplog):
     def respond(messages: list[BaseMessage]) -> AIMessage:
         task = _helper_task(messages)
         if task == "helper:explode":
@@ -370,7 +370,9 @@ def test_failing_helper_does_not_end_turn():
         m for m in out["messages"] if isinstance(m, ToolMessage) and m.name == "task"
     ]
     assert len(tasks) == 2
-    assert any(m.status == "error" and "helper blew up" in m.content for m in tasks)
+    failed = [m for m in tasks if m.status == "error"]
+    assert [m.content for m in failed] == ["ERROR: helper failed: RuntimeError"]
+    assert "helper blew up" in caplog.text
     assert any(m.status != "error" for m in tasks)
     assert out["answer"].verification.label == "verified", out["answer"].verification
     hid = out["answer"].claims[0].handles[0]
@@ -521,7 +523,7 @@ def test_failing_helper_still_counts():
     tasks = [m for m in out["messages"] if isinstance(m, ToolMessage) and m.name == "task"]
     assert len(tasks) == 1
     assert tasks[0].status == "error"
-    assert "helper blew up" in tasks[0].content
+    assert tasks[0].content == "ERROR: helper failed: RuntimeError"
     # Parent launch and answer, plus the two helper model calls that succeeded.
     assert out["run_model_calls"] == 2 + made
     # The task call plus the two lookups. Answer is not counted.

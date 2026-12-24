@@ -3,24 +3,37 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import time
+from datetime import date
 
-from langchain_core.messages import HumanMessage, ToolMessage
+import httpx
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command
+from langgraph_sdk.client import LangGraphClient
 
+from analyst import steer
+from analyst.config import get_settings
+from analyst.context import AnalystContext
 from analyst.data.service import DataService
 from analyst.graph import build_graph
-from analyst.steer import claim, inbox_namespace
+from analyst.steer import claim, inbox_namespace, queue_remaining
 from tests.unit.test_graph import (  # noqa: F401 - autouse events service
     COUNT,
     CTX,
+    ProviderDown,
     ScriptedModel,
     answer_turn,
     call,
     events_service,
+    provider_down,
     tool_turn,
+    untraced,
 )
 
 CHOICE_QUESTION = {
@@ -56,29 +69,22 @@ def _put(
     )
 
 
-class _Runs:
-    def __init__(self, calls: list[dict], *, fail: bool = False) -> None:
-        self._calls = calls
-        self._fail = fail
-
-    async def create(self, thread_id, assistant_id, **kwargs):
-        if self._fail:
-            raise RuntimeError("sdk down")
-        self._calls.append({"thread_id": thread_id, "assistant_id": assistant_id, **kwargs})
-        return {"run_id": "queued-1"}
-
-
-class _Client:
-    def __init__(self, calls: list[dict], *, fail: bool = False) -> None:
-        self.runs = _Runs(calls, fail=fail)
-
-
 def _patch_client(monkeypatch, *, fail: bool = False) -> list[dict]:
+    """The real SDK client over a fake transport: a payload it can't encode fails."""
     calls: list[dict] = []
-    monkeypatch.setattr(
-        "analyst.steer.queue_client",
-        lambda: _Client(calls, fail=fail),
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if fail:
+            raise RuntimeError("sdk down")
+        assert request.method == "POST"
+        thread_id = request.url.path.split("/")[2]
+        calls.append({"thread_id": thread_id, **json.loads(request.content)})
+        return httpx.Response(200, json={"run_id": "queued-1"})
+
+    client = LangGraphClient(
+        httpx.AsyncClient(base_url="http://server", transport=httpx.MockTransport(handle))
     )
+    monkeypatch.setattr("analyst.steer.queue_client", lambda: client)
     return calls
 
 
@@ -188,11 +194,14 @@ def test_steer_after_last_model_call_queues_once(monkeypatch):
         "source": "queue",
         "note": "arrived after the answer",
     }
-    forwarded = run["config"]["configurable"]
-    assert forwarded["dataset"] == "events"
-    assert forwarded["model"] == "scripted"
-    assert "thread_id" not in forwarded
-    assert "checkpoint_id" not in forwarded
+    assert run["context"] == {
+        "dataset": "events",
+        "cutoff": None,
+        "model": None,
+        "background": False,
+        "question_id": None,
+    }
+    assert "config" not in run
     assert store.search(inbox_namespace(thread_id)) == []
     assert not any(isinstance(m, HumanMessage) and m.additional_kwargs.get("source") == "steer" for seen in model.seen for m in seen)
     assert {"type": "steer", "id": "s-late", "status": "queued"} in custom
@@ -463,3 +472,503 @@ def test_untagged_item_is_queued(monkeypatch):
     assert len(calls) == 1
     assert calls[0]["input"]["messages"][0]["id"] == "bare"
     assert calls[0]["input"]["messages"][0]["additional_kwargs"]["source"] == "queue"
+
+
+def test_queued_run_gets_the_runs_context(monkeypatch):
+    """With a checkpointer the node's config holds live objects; none may be sent."""
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+
+    def leave_it(messages):
+        del messages
+        _put(store, "t-ctx", "late", "add a chart", "2026-11-25T00:00:02+00:00", "q-ctx")
+        return answer_turn("Hello.", [])
+
+    graph = _graph(ScriptedModel(script=[leave_it]), store, checkpointer=InMemorySaver())
+    asyncio.run(
+        graph.ainvoke(
+            {"messages": [HumanMessage("how many events?", id="q-ctx")]},
+            {"configurable": {"thread_id": "t-ctx"}},
+            context=AnalystContext(
+                dataset="events",
+                cutoff=date(2024, 1, 31),
+                model="openai:gpt-6-luna",
+                background=True,
+                question_id="this-run",
+            ),
+        )
+    )
+    assert len(calls) == 1
+    assert calls[0]["multitask_strategy"] == "enqueue"
+    assert "config" not in calls[0]
+    assert calls[0]["context"] == {
+        "dataset": "events",
+        "cutoff": "2024-01-31",
+        "model": "openai:gpt-6-luna",
+        "background": True,
+        "question_id": None,
+    }
+    assert store.search(inbox_namespace("t-ctx")) == []
+
+
+# --- a drained steer survives a run that fails or is stopped ---------------------
+
+
+STEER = _item("s1", "only Manhattan", "2026-11-25T00:00:01+00:00", "q")
+#: the same item once a failed or stopped run has put it back
+RETURNED = {
+    **STEER,
+    "returned": {
+        "dataset": "events",
+        "cutoff": None,
+        "model": None,
+        "background": False,
+        "question_id": None,
+    },
+}
+CFG = {"configurable": {"thread_id": "t-drain"}}
+
+
+def _steer_during_query(monkeypatch, store) -> None:
+    """The user steers while the first data call runs, under a key of its own."""
+    real = DataService.query_metrics
+
+    def plant(self, query):
+        store.put(inbox_namespace("t-drain"), "key-1", STEER)
+        return real(self, query)
+
+    monkeypatch.setattr(DataService, "query_metrics", plant)
+
+
+def _inbox(store) -> dict[str, dict]:
+    return {i.key: i.value for i in store.search(inbox_namespace("t-drain"))}
+
+
+def _ask_turn():
+    return tool_turn(call("ask_user", {"questions": [CHOICE_QUESTION]}, "ask1"))
+
+
+def _start(graph, text="how many events?", message_id="q"):
+    return graph.ainvoke(
+        {"messages": [HumanMessage(text, id=message_id)]}, CFG, context=CTX
+    )
+
+
+def _steers(messages) -> list[str]:
+    return [m.id for m in messages if m.id == "s1"]
+
+
+def test_drained_steer_returns_when_the_model_fails(monkeypatch):
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+    _steer_during_query(monkeypatch, store)
+    model = ScriptedModel(script=[tool_turn(call("query_metrics", COUNT, "c1")), provider_down])
+    graph = _graph(model, store, checkpointer=InMemorySaver())
+
+    async def go():
+        with pytest.raises(ProviderDown):
+            await _start(graph)
+        return (await graph.aget_state(CFG)).values["messages"]
+
+    thread = asyncio.run(go())
+    assert _steers(model.seen[1]) == ["s1"]
+    assert _steers(thread) == []
+    assert _inbox(store) == {"key-1": RETURNED}
+    assert calls == []
+
+    # the next question queues it as its own run, once
+    model.script = [answer_turn("Second.", [])]
+    asyncio.run(_start(graph, "next", "q2"))
+    assert [c["input"]["messages"][0]["id"] for c in calls] == ["s1"]
+    assert _inbox(store) == {}
+
+
+def test_drained_steer_returns_on_stop(monkeypatch):
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+    _steer_during_query(monkeypatch, store)
+
+    class Slow(ScriptedModel):
+        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+            if _steers(messages):
+                reached.set()
+                await asyncio.sleep(30)
+            return self._generate(messages)
+
+    model = Slow(script=[tool_turn(call("query_metrics", COUNT, "c1"))])
+    graph = _graph(model, store, checkpointer=InMemorySaver())
+    reached = asyncio.Event()
+
+    async def go():
+        task = asyncio.create_task(_start(graph))
+        await reached.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(go())
+    assert _inbox(store) == {"key-1": RETURNED}
+    assert calls == []
+
+
+def test_drained_steer_stays_with_a_paused_run(monkeypatch):
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+    _steer_during_query(monkeypatch, store)
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("query_metrics", COUNT, "c1")),
+            _ask_turn(),
+            answer_turn("Revenue it is.", []),
+        ]
+    )
+    graph = _graph(model, store, checkpointer=InMemorySaver())
+    paused = asyncio.run(_start(graph))
+    assert paused.get("__interrupt__")
+    assert _inbox(store) == {}
+    out = asyncio.run(
+        graph.ainvoke(Command(resume={"answers": {"q1": "revenue"}}), CFG, context=CTX)
+    )
+    assert _steers(out["messages"]) == ["s1"]
+    assert _steers(model.seen[2]) == ["s1"]
+    assert _inbox(store) == {}
+    assert calls == []
+
+
+def test_steer_drained_before_an_ask_returns_when_the_resumed_run_fails(monkeypatch):
+    _patch_client(monkeypatch)
+    store = InMemoryStore()
+    _steer_during_query(monkeypatch, store)
+    model = ScriptedModel(
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), _ask_turn(), provider_down]
+    )
+    graph = _graph(model, store, checkpointer=InMemorySaver())
+    asyncio.run(_start(graph))
+    with pytest.raises(ProviderDown):
+        asyncio.run(
+            graph.ainvoke(
+                Command(resume={"answers": {"q1": "revenue"}}), CFG, context=CTX
+            )
+        )
+    assert _inbox(store) == {"key-1": RETURNED}
+
+
+def test_steer_drained_before_an_unanswered_ask_is_queued(monkeypatch):
+    """A new question abandons the ask, and with it the paused run's messages."""
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+    _steer_during_query(monkeypatch, store)
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("query_metrics", COUNT, "c1")),
+            _ask_turn(),
+            answer_turn("Second.", []),
+        ]
+    )
+    graph = _graph(model, store, checkpointer=InMemorySaver())
+    asyncio.run(_start(graph))
+    out = asyncio.run(_start(graph, "never mind", "q2"))
+    assert _steers(out["messages"]) == []
+    assert [c["input"]["messages"][0]["id"] for c in calls] == ["s1"]
+    assert _inbox(store) == {}
+
+
+def test_drained_steer_is_delivered_once_on_a_normal_finish(monkeypatch):
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+    _steer_during_query(monkeypatch, store)
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("query_metrics", COUNT, "c1")),
+            answer_turn("Only Manhattan.", []),
+            provider_down,
+        ]
+    )
+    graph = _graph(model, store, checkpointer=InMemorySaver())
+    out = asyncio.run(_start(graph))
+    assert _steers(out["messages"]) == ["s1"]
+    # a later failure must not bring back a steer the thread already has
+    with pytest.raises(ProviderDown):
+        asyncio.run(_start(graph, "next", "q2"))
+    assert _inbox(store) == {}
+    assert calls == []
+
+
+def test_steer_drained_by_a_failed_verify_retry_is_queued(monkeypatch):
+    """The kept first answer never saw the steer, so it becomes the next run."""
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+
+    def steer_then_query(messages):
+        del messages
+        store.put(inbox_namespace("t-drain"), "key-1", STEER)
+        return tool_turn(call("query_metrics", COUNT, "c2"))
+
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("query_metrics", COUNT, "c1")),
+            untraced("a1"),
+            steer_then_query,
+            provider_down,
+        ]
+    )
+    graph = _graph(model, store, checkpointer=InMemorySaver())
+    out = asyncio.run(_start(graph))
+    assert _steers(model.seen[3]) == ["s1"]
+    assert out["answer"].narrative == "There were 987654 events."
+    assert _steers(out["messages"]) == []
+    assert [c["input"]["messages"][0]["id"] for c in calls] == ["s1"]
+    assert _inbox(store) == {}
+
+
+def test_stop_while_queueing_neither_loses_nor_doubles_the_steer(monkeypatch):
+    calls: list[str] = []
+    store = InMemoryStore()
+    store.put(inbox_namespace("t-drain"), "key-1", STEER)
+    sending = asyncio.Event()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        sending.set()
+        await asyncio.sleep(0.05)
+        calls.append(json.loads(request.content)["input"]["messages"][0]["id"])
+        return httpx.Response(200, json={"run_id": "r"})
+
+    client = LangGraphClient(
+        httpx.AsyncClient(base_url="http://server", transport=httpx.MockTransport(handle))
+    )
+    monkeypatch.setattr("analyst.steer.queue_client", lambda: client)
+
+    async def go():
+        task = asyncio.create_task(
+            queue_remaining(store, "t-drain", configurable={}, context=CTX)
+        )
+        await sending.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0.2)
+
+    asyncio.run(go())
+    assert calls == ["s1"]
+    assert _inbox(store) == {}
+
+
+def test_ask_during_a_verify_retry_that_then_fails_keeps_the_first_answer(monkeypatch):
+    _patch_client(monkeypatch)
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("query_metrics", COUNT, "c1")),
+            untraced("a1"),
+            _ask_turn(),
+            provider_down,
+        ]
+    )
+    graph = _graph(model, InMemoryStore(), checkpointer=InMemorySaver())
+    assert asyncio.run(_start(graph)).get("__interrupt__")
+    out = asyncio.run(
+        graph.ainvoke(Command(resume={"answers": {"q1": "revenue"}}), CFG, context=CTX)
+    )
+    assert out["answer"].narrative == "There were 987654 events."
+    assert any("987654" in p for p in out["answer"].verification.problems)
+
+
+def _values(graph) -> dict:
+    return asyncio.run(graph.aget_state(CFG)).values
+
+
+def _queued_ids(calls) -> list[str]:
+    return [c["input"]["messages"][0]["id"] for c in calls]
+
+
+@pytest.mark.parametrize("durability", ["async", "sync", "exit"])
+@pytest.mark.parametrize("where", ["at-return", "in-verify"])
+def test_stop_after_the_analyst_leaves_the_steer_in_one_place(
+    monkeypatch, durability, where
+):
+    """The thread or the next queued run gets it, depending on what was saved."""
+    import analyst.graph as graph_mod
+
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+    _steer_during_query(monkeypatch, store)
+    model = ScriptedModel(
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), answer_turn("5 events.", [])]
+    )
+    graph = _graph(model, store, checkpointer=InMemorySaver())
+    running: dict[str, asyncio.Task] = {}
+
+    async def stopped():
+        loop = asyncio.get_running_loop()
+        # the last step inside the analyst node, or the first one after it
+        name = "pending_helper_counts" if where == "at-return" else "verify_answer"
+        real = getattr(graph_mod, name)
+
+        def stop(*args, **kwargs):
+            if where == "at-return":
+                running["task"].cancel()
+            else:
+                loop.call_soon_threadsafe(running["task"].cancel)
+                time.sleep(0.2)
+            return real(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(graph_mod, name, stop)
+            running["task"] = asyncio.create_task(
+                graph.ainvoke(
+                    {"messages": [HumanMessage("how many?", id="q")]},
+                    CFG,
+                    context=CTX,
+                    durability=durability,
+                )
+            )
+            with pytest.raises(asyncio.CancelledError):
+                await running["task"]
+
+    asyncio.run(stopped())
+    model.script = [answer_turn("Second.", [])]
+    out = asyncio.run(_start(graph, "next", "q2"))
+    assert sorted([*_steers(out["messages"]), *_queued_ids(calls)]) == ["s1"]
+    assert _inbox(store) == {}
+
+
+def test_another_run_of_the_same_turn_cannot_release_a_held_steer(monkeypatch):
+    """Two runs can share a turn, so what they hold is kept apart."""
+    _patch_client(monkeypatch)
+    store = InMemoryStore()
+
+    async def go():
+        steer._HELD.clear()
+        for run in ("run-a", "run-b"):
+            steer._HELD[("t-drain", run)] = {run: {**STEER, "id": run}}
+        assert await steer.put_back(store, "t-drain", "run-a") == {"run-a"}
+        assert list(_inbox(store)) == ["run-a"]
+        in_thread = [HumanMessage("x", id="run-b")]
+        await steer.settle(store, "t-drain", "run-c", in_thread)
+        assert steer._HELD == {}
+
+    asyncio.run(go())
+    assert list(_inbox(store)) == ["run-a"]
+
+
+def test_steer_that_cannot_be_returned_stays_in_the_thread(monkeypatch):
+    calls = _patch_client(monkeypatch)
+
+    class Failing(InMemoryStore):
+        down = False
+
+        async def aput(self, *args, **kwargs):
+            if self.down:
+                raise RuntimeError("store down")
+            return await super().aput(*args, **kwargs)
+
+    store = Failing()
+
+    def steer_then_query(messages):
+        del messages
+        store.put(inbox_namespace("t-drain"), "key-1", STEER)
+        store.down = True
+        return tool_turn(call("query_metrics", COUNT, "c2"))
+
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("query_metrics", COUNT, "c1")),
+            untraced("a1"),
+            steer_then_query,
+            provider_down,
+            answer_turn("Second.", []),
+        ]
+    )
+    graph = _graph(model, store, checkpointer=InMemorySaver())
+    assert _steers(asyncio.run(_start(graph))["messages"]) == ["s1"]
+    store.down = False
+    assert _steers(asyncio.run(_start(graph, "next", "q2"))["messages"]) == ["s1"]
+    assert calls == []
+    assert _inbox(store) == {}
+
+
+def test_returned_steer_runs_under_the_context_it_was_sent_under(monkeypatch):
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+    _steer_during_query(monkeypatch, store)
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("query_metrics", COUNT, "c1")),
+            provider_down,
+            answer_turn("Second.", []),
+        ]
+    )
+    graph = _graph(model, store, checkpointer=InMemorySaver())
+    sent = AnalystContext(
+        dataset="events", cutoff=date(2024, 1, 31), model="m:one", background=False
+    )
+
+    def start(message_id, context):
+        message = HumanMessage("how many?", id=message_id)
+        return asyncio.run(graph.ainvoke({"messages": [message]}, CFG, context=context))
+
+    with pytest.raises(ProviderDown):
+        start("q", sent)
+    start("q2", AnalystContext(dataset="events", model="m:two"))
+    assert [c["context"] for c in calls] == [
+        {
+            "dataset": "events",
+            "cutoff": "2024-01-31",
+            "model": "m:one",
+            "background": False,
+            "question_id": None,
+        }
+    ]
+
+
+def test_item_that_failed_to_queue_keeps_its_context(monkeypatch):
+    store = InMemoryStore()
+    store.put(inbox_namespace("t-drain"), "key-1", STEER)
+    narrow = AnalystContext(dataset="events", cutoff=date(2024, 1, 31), background=False)
+
+    def queue(context):
+        asyncio.run(queue_remaining(store, "t-drain", configurable={}, context=context))
+
+    _patch_client(monkeypatch, fail=True)
+    queue(narrow)
+    calls = _patch_client(monkeypatch)
+    queue(CTX)
+    assert [c["context"]["cutoff"] for c in calls] == ["2024-01-31"]
+
+
+def test_dropping_a_returned_steer_keeps_the_summary_cutoff_on_its_message(monkeypatch):
+    """The summary's cutoff is an index: it must still skip exactly what was summarised."""
+    monkeypatch.setenv("ANALYST_COMPACTION_TRIGGER_TOKENS", "12000")
+    get_settings.cache_clear()
+    calls = _patch_client(monkeypatch)
+    store = InMemoryStore()
+
+    class Summarizing(ScriptedModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            if "Context Extraction Assistant" in str(messages[0].content):
+                done = ChatGeneration(message=AIMessage("Summary."))
+                return ChatResult(generations=[done])
+            return super()._generate(messages, stop, run_manager, **kwargs)
+
+    def steer_then_query(messages):
+        del messages
+        store.put(inbox_namespace("t-drain"), "key-1", STEER)
+        return tool_turn(call("query_metrics", COUNT, "c2"))
+
+    describes = [
+        tool_turn(call("describe", {"target": "metrics"}, f"d{i}")) for i in range(12)
+    ]
+    model = Summarizing(
+        script=[
+            tool_turn(call("query_metrics", COUNT, "c1")),
+            untraced("a1"),
+            steer_then_query,
+            *describes,
+            provider_down,
+        ]
+    )
+    graph = _graph(model, store, checkpointer=InMemorySaver())
+    out = asyncio.run(_start(graph, "how many events? " + "early_context " * 3000))
+    assert _queued_ids(calls) == ["s1"]
+    event = out["_summarization_event"]
+    first_kept = out["messages"][event["cutoff_index"]]
+    assert isinstance(first_kept, AIMessage) and first_kept.tool_calls

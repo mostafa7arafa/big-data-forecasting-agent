@@ -109,12 +109,18 @@ class AnalystState(TypedDict):
     retries: int
     #: background tasks started with ``start_async_task`` (deepagents records).
     async_tasks: NotRequired[Annotated[dict[str, Any], _merge_tasks]]
-    #: task id -> {"dataset", "cutoff"} each background task started under.
+    #: task id -> {"dataset", "cutoff", "question_message_id"} each background
+    #: task started under (older tasks have no question id).
     background_contexts: NotRequired[Annotated[dict[str, Any], _merge_tasks]]
     #: per-turn read-call dedupe cache: {"turn": <question msg id>, "calls": {...}}.
     dedupe_cache: NotRequired[Annotated[dict[str, Any], merge_dedupe_cache]]
     #: this turn's woken task context (a run started by a notification), or None.
     wake_context: NotRequired[dict[str, Any] | None]
+    #: id of the message that started this run.
+    run_start_id: NotRequired[str | None]
+    #: first message id of a run a background result started (or of its
+    #: Continue) -> ids of the questions that run answered.
+    woken_runs: NotRequired[Annotated[dict[str, list[str]], _merge_tasks]]
     #: one RunTrace dict per answered run (analyst.trace), appended by ``answer``.
     trace: NotRequired[Annotated[list[dict], operator.add]]
     #: this turn's AI messages the thread drops (the raw structured answer),

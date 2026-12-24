@@ -15,6 +15,7 @@ from typing import Any
 
 import pyarrow as pa
 import pytest
+from langchain_core.exceptions import ModelError
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
@@ -27,6 +28,7 @@ from analyst.data.service import DataService
 from analyst.graph import build_graph
 from analyst.memory.knowledge import TOPICS
 from analyst.prompts import build_system_prompt
+from analyst.semantic.compiler import MetricQuery
 from analyst.state import Answer, Claim
 from analyst.turns import message_text
 
@@ -790,7 +792,7 @@ def test_start_async_task_through_the_graph(monkeypatch):
     graph = build_graph(model=model)
     out = asyncio.run(
         graph.ainvoke(
-            {"messages": [HumanMessage("forecast daily events")]},
+            {"messages": [HumanMessage("forecast daily events", id="q1")]},
             context=AnalystContext(dataset="events", cutoff=cutoff, background=True),
         )
     )
@@ -806,6 +808,7 @@ def test_start_async_task_through_the_graph(monkeypatch):
     assert out["background_contexts"]["task-1"] == {
         "dataset": "events",
         "cutoff": "2024-01-31",
+        "question_message_id": "q1",
     }
 
 
@@ -1026,3 +1029,108 @@ def test_retry_text_covers_handles_causes_and_evidenceless_claims():
         "give a claim without evidence the handle or the fact or quirk id it rests on, "
         "never an unrelated one; otherwise remove it or state it in the narrative."
     ) in RETRY_TEXT
+
+
+# --- a failed verify retry keeps the first answer ---------------------------------
+
+
+class ProviderDown(ModelError):
+    """A provider error the retry middleware does not retry."""
+
+    is_retryable = False
+
+
+def provider_down(messages: list[BaseMessage]) -> AIMessage:
+    raise ProviderDown("provider down: key sk-123")
+
+
+@pytest.mark.parametrize(
+    "retry",
+    [
+        pytest.param([AIMessage("")], id="empty"),
+        pytest.param([AIMessage("Sorry, I could not fix it.")], id="prose"),
+        pytest.param([answer_turn("x", "bad"), AIMessage("")], id="invalid"),  # type: ignore[arg-type]
+        pytest.param([provider_down], id="model-error"),
+        pytest.param(
+            [tool_turn(call("query_metrics", COUNT, "c2")), provider_down],
+            id="error-after-tool",
+        ),
+    ],
+)
+def test_failed_retry_keeps_the_first_answer(retry):
+    def kpi(messages):
+        spec = {
+            "kind": "kpi",
+            "title": "Events",
+            "handle": handles_in(messages)[-1],
+            "value": "event_count",
+            "label": "Events",
+        }
+        return tool_turn(call("make_chart", {"spec": spec}, "k1"))
+
+    model = ScriptedModel(
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), kpi, untraced("a1"), *retry]
+    )
+    out = run(model, [HumanMessage("how many events?")])
+    assert not model.script
+    answer = out["answer"]
+    assert out["retries"] == 1
+    assert answer.narrative == "There were 987654 events."
+    assert [c.values for c in answer.claims] == [[987654.0]]
+    assert answer.verification.label == "not_verified"
+    assert any("987654" in p for p in answer.verification.problems)
+    assert len(answer.charts) == 1
+    assert out["messages"][-1].content.startswith("There were 987654 events.")
+    assert not any("could not fix it" in str(m.content) for m in out["messages"])
+    assert "sk-123" not in str(out["messages"])
+
+
+def test_failed_retry_keeps_the_first_verification():
+    """Evidence the failed retry fetched must not upgrade the answer it was not in."""
+    n = int(total(registry.get_service("events", None).query_metrics(
+        MetricQuery(metrics=["event_count"])
+    ).handle_id))
+
+    def early(messages):
+        text = f"There were {n:,} events."
+        claim = {"text": text, "type": "descriptive", "values": [n], "handles": []}
+        return answer_turn(text, [claim])
+
+    model = ScriptedModel(
+        script=[early, tool_turn(call("query_metrics", COUNT, "c1")), provider_down]
+    )
+    out = run(model, [HumanMessage("how many events?")])
+    assert out["answer"].verification.label == "not_verified"
+    assert out["answer"].verification.problems
+
+
+def test_stop_during_the_retry_still_stops():
+    reached = asyncio.Event()
+
+    class Slow(ScriptedModel):
+        async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+            if not self.script:
+                reached.set()
+                await asyncio.sleep(30)
+            return self._generate(messages)
+
+    model = Slow(script=[tool_turn(call("query_metrics", COUNT, "c1")), untraced("a1")])
+
+    async def go():
+        task = asyncio.create_task(
+            build_graph(model=model).ainvoke(
+                {"messages": [HumanMessage("how many events?")]}, context=CTX
+            )
+        )
+        await reached.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(go())
+
+
+def test_model_error_on_the_first_pass_still_fails_the_run():
+    model = ScriptedModel(script=[tool_turn(call("query_metrics", COUNT, "c1")), provider_down])
+    with pytest.raises(ProviderDown):
+        run(model, [HumanMessage("how many events?")])

@@ -835,13 +835,6 @@ A: Full available history, monthly
 
 - **Final answer excerpt:** `"The chart compares monthly pickup-trip counts across boroughs through the available-data cutoff of September 30, 2026. A documented imputed gap could affect interpretation of the corresponding monthly pattern, so treat that segment cautiously."` (No further interrupts; answer directly used all three choices. Note: the verifier flagged `"2026"`/`"9"`/`"30"` as untraced — the known year/date label false alarm tracked for Task 10.)
 
-### Deferred item (Task 5)
-
-- **Pre-interrupt summary and rubric grader trace steps:** `collect_summary_steps()` and `collect_rubric_steps()` in `analyst.graph`'s `analyst` node accumulate stamped AI messages in node-local lists that unwind if `ask_user` raises `GraphInterrupt`. On resume, the inner agent continues from its checkpoint after any pre-interrupt summarization or rubric grading, so those pre-interrupt steps are not re-collected and are omitted from `RunTrace` (cost under-reported on that path only). Deferred because `ask_user` normally runs during `understand` before compaction or grading; persisting them would require storing them in checkpointed inner state.
-
-
-
-
 ## H1-R1 re-check after Task 5, and the cost trim (Task 6b)
 
 Same 10 ids, live, cost summed from each run's trace (so grader and summariser calls count; `evals/target.py` usage does not include them — Task 11 must read cost from the trace).
@@ -864,6 +857,20 @@ Task 8 fix round 1. An inbox item is `{id, text, created_at, turn_id}`. `turn_id
 A `runs.create` that succeeded but whose client call timed out, followed by the put-back, can enqueue the same text twice (at-least-once). The claim still lets only one owner delete the item; the duplicate is the timeout, not a second claim.
 
 A settled steer's text is not shown on the turn yet. While the steer is pending, the dashboard appends it to the open question. Once the message id lands, `source: "steer"` stays internal. Tagging that text in the turn is W3.
+
+## Ruling H1-R6: nothing the user sends or gets is lost
+
+Final fixes, wave A.
+
+- **Late steers** are queued with `context` only (dataset, cutoff, model, background). The Agent Server rejects a run that sets both `context` and `configurable`.
+- **A drained steer** goes back to the inbox when its run fails or is stopped. It then runs as its own question, under the context it was sent under, and never joins another run. A run paused by `ask_user` keeps its steers.
+- **A failed verify retry** keeps the first answer with its own verification.
+- **A woken run** is scoped to the question that started the task: its charts, evidence and exempt numbers. A result whose own wake-up run failed is answered by the next run. An answer that explicitly cites another question's handle may still verify, and an `update_async_task` follow-up stays with the starting question.
+
+Known limits:
+
+- A task started by a run that answers two questions is recorded under the first one only.
+- Held steers live in process memory, like the claim lock (H1-R3). A server restart loses a steer that was drained and had not reached the thread, unless its run is paused at an ask and is resumed.
 
 ## Task 8 live check
 
