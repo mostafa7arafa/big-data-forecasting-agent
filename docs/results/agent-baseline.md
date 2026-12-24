@@ -177,3 +177,25 @@ One run is noisy, so this is three runs of `make eval-agent` on 2026-12-24 with 
 - Rows that failed in all three runs: a003, a009 and a012 (right value, but these rows allow an error of one in a million, so "$19.82" or "87.98%" fails), a037 (three-month forecast; the agent gives two and says why), a047, and a061 (did not ask).
 - a010 fails when the agent is more precise than the expected answer: the row expects 7.99, already rounded, and run 3 said 7.995 (7.9948 unrounded). The graders were left alone so the numbers stay comparable with W1.
 - a044 in run 3 is a real mistake: the drop on 21–24 September 2023 was reported without the known data gap.
+
+## DeepSeek V4.1 Flash 1214 against GPT-6 Luna
+
+The same 55 + 6 questions on 2026-12-24, through OpenRouter, once without thinking and once with low thinking (the model's own default is high). Luna's column is run 3 above. The DeepSeek runs used later code (after the final H1 fixes, which only made the verifier stricter), and each column is a single run, so differences of up to about 5 rows can be noise.
+
+| | GPT-6 Luna | DeepSeek, low thinking | DeepSeek, no thinking |
+|---|---:|---:|---:|
+| Correct, of 55 | **45** | 39 | 29 |
+| Right numbers (`answer_values` gate) | 84% | **88%** | 79% |
+| Label as expected | **95%** | 58% | 32% |
+| Asked on a vague question, of 6 | **4** | 3 | 1 |
+| Median time | 19.1 s | **14.8 s** | 17.4 s |
+| p95 time | **56.6 s** | 61.2 s | 88.7 s |
+| Tokens per question, mean | **48,779** | 109,977 | 222,173 |
+| Cost per question | **$0.0015** | $0.0027 | $0.0045 |
+| Answer length, median characters | **163** | 549 | 715 |
+
+Experiments: `openrouter-deepseek-deepseek-v4-1-flash-1214-low-a6697e5-51ff4d08`, `openrouter-deepseek-deepseek-v4-1-flash-1214-none-000d880-236a0d1d`.
+
+- **Half of the low-thinking misses are only the label** (8 of 16). The numbers match, but the claims cite no result, or the longer text adds numbers that trace to nothing, so the verifier refuses them.
+- **Cheaper per token, dearer per question.** It uses more than twice Luna's tokens, and its cached input costs almost as much as fresh input.
+- The prompts were written and tested with Luna only. Nothing was tuned for DeepSeek.
