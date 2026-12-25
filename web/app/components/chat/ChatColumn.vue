@@ -83,6 +83,16 @@ watch(
   },
 );
 
+/** What streamed for a turn that has no answer. After a reload the server replays earlier
+ * runs too, and one can pass for the live run: text that begins another saved answer is
+ * that answer's, not this turn's. */
+function partialOf(t: Turn): string | null {
+  const text = partials.value.get(t.id);
+  if (!text) return null;
+  const saved = props.turns.flatMap((x) => [...x.earlier.map((p) => p.answer), ...(x.answer ? [x.answer] : [])]);
+  return saved.some((a) => a.narrative.startsWith(text.trim())) ? null : text;
+}
+
 // For screen readers: the run's state changes (working, answered, stopped), not every
 // step it runs. The visible "working · step" label sits outside this region.
 const announcement = ref("");
@@ -222,7 +232,7 @@ watch(
         :api-url="apiUrl"
         :streaming="i === streamingIndex"
         :live="i === streamingIndex ? live : null"
-        :partial="partials.get(t.id) ?? null"
+        :partial="partialOf(t)"
         :events="i === streamingIndex ? events : undefined"
         :revealable="revealable"
         :selected="selected === i || (selected == null && i === lastIndex)"

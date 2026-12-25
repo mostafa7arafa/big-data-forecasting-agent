@@ -46,7 +46,7 @@ export function customPayload(data: unknown): unknown {
   return data;
 }
 
-type ProtocolEvent = { method?: string; params?: { namespace?: string[]; data?: unknown } };
+type ProtocolEvent = { seq?: number; method?: string; params?: { namespace?: string[]; data?: unknown } };
 const isRoot = (e: ProtocolEvent) => (e.params?.namespace ?? []).length === 0;
 
 export type UseAgentOptions = {
@@ -89,6 +89,7 @@ export function useAgent(opts: UseAgentOptions) {
   watch(
     opts.threadId,
     (id, old) => {
+      runSeq = 0;
       if (old && id !== old && !sendState.hasUnsettledDispatch()) void stream.disconnect?.();
     },
     { flush: "sync" },
@@ -97,6 +98,10 @@ export function useAgent(opts: UseAgentOptions) {
   /** Every custom stream chunk of the current run, in order (Tasks 8 and 9). */
   const customEvents = shallowRef<unknown[]>([]);
   const live = shallowRef<LiveState>(emptyLive());
+  /** Where the current run starts in the thread's event log. After a reload the server
+   * replays every run, and all the starts arrive before the text of any of them. */
+  let runSeq = 0;
+  const isEarlierRuns = (e: ProtocolEvent) => typeof e.seq === "number" && e.seq < runSeq;
   /** The last root run failure, from the lifecycle channel. */
   const runError = shallowRef<string | null>(null);
   const localError = shallowRef<string | null>(null);
@@ -433,6 +438,7 @@ export function useAgent(opts: UseAgentOptions) {
       if (e.method === "lifecycle") {
         const d = (e.params?.data ?? {}) as { event?: string; error?: string };
         if (d.event === "running" || d.event === "started") {
+          runSeq = e.seq ?? 0;
           resetRun();
           runError.value = null;
           sendState.markStarted();
@@ -450,7 +456,7 @@ export function useAgent(opts: UseAgentOptions) {
       if (e.method === "custom") {
         runStatus.follow.onEvent();
         const payload = customPayload(e.params?.data);
-        customEvents.value = [...customEvents.value, payload];
+        if (!isEarlierRuns(e)) customEvents.value = [...customEvents.value, payload];
         if (payload && typeof payload === "object" && (payload as { type?: unknown }).type === "steer") {
           const { id, status } = payload as { id?: unknown; status?: unknown };
           if (typeof id === "string") {
@@ -468,6 +474,7 @@ export function useAgent(opts: UseAgentOptions) {
   useChannelEffect(stream, ["messages"], {
     replay: true,
     onEvent(event) {
+      if (isEarlierRuns(event as ProtocolEvent)) return;
       const next = foldLive(live.value, event);
       if (next !== live.value) live.value = next;
     },

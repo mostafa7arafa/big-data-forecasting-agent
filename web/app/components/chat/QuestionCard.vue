@@ -278,7 +278,7 @@ function formatAnswer(val: string | string[] | undefined): string {
 }
 .qcard__form { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .qcard__field { display: flex; flex-direction: column; gap: 8px; border: 0; padding: 0; margin: 0; min-width: 0; }
-.qcard__legend { font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.qcard__legend { padding: 0; margin-bottom: 6px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
 .qcard__optional { font-weight: 400; color: var(--ink-2); font-size: 12.5px; margin-left: 4px; }
 .qcard__options { display: flex; flex-wrap: wrap; gap: 6px; }
 .qcard__choice {

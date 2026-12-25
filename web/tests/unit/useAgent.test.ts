@@ -195,6 +195,37 @@ describe("useAgent", () => {
     expect(agent.customEvents.value).toEqual([{ n: 1 }]);
   });
 
+  it("a replayed earlier run's text and steps are not the current run's (reload)", () => {
+    const { agent } = setup();
+    const at = (seq: number, e: object) => ({ ...e, seq });
+    const delta = (seq: number, text: string) => {
+      const event = (data: unknown) => at(seq, { method: "messages", params: { namespace: ["analyst:x"], data } });
+      emit("messages", event({ event: "message-start", role: "ai", id: `m${seq}` }));
+      emit("messages", event({ event: "content-block-delta", delta: { type: "text-delta", text } }));
+    };
+    // The server replays the whole thread, and every run's start arrives before the text.
+    emit("custom", at(1, lifecycle("running")));
+    emit("custom", at(313, lifecycle("completed")));
+    emit("custom", at(314, lifecycle("running")));
+    delta(304, '{"narrative": "The earlier answer');
+    emit("custom", at(200, custom({ type: "trace", event: "earlier" })));
+    expect(agent.live.value).toBeNull();
+    expect(agent.customEvents.value).toEqual([]);
+    delta(400, '{"narrative": "This answer');
+    emit("custom", at(401, custom({ n: 1 })));
+    expect(agent.live.value).toEqual({ kind: "narrative", text: "This answer" });
+    expect(agent.customEvents.value).toEqual([{ n: 1 }]);
+  });
+
+  it("another thread's events are not measured against the last one's run", async () => {
+    const { agent, threadId } = setup();
+    emit("custom", { ...lifecycle("running"), seq: 500 });
+    threadId.value = "t2";
+    await nextTick();
+    emit("custom", { ...custom({ n: 1 }), seq: 7 });
+    expect(agent.customEvents.value).toEqual([{ n: 1 }]);
+  });
+
   it("a new question starts without the last run's text and events", async () => {
     const { agent } = setup();
     emit("custom", lifecycle("running"));

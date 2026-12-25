@@ -61,6 +61,17 @@ describe("ChatColumn", () => {
     expect(w.find(".answer__partial").text()).toBe("Partial b");
   });
 
+  it("an earlier answer replayed after a reload is not the stopped turn's text", async () => {
+    const stopped = turn("b", { answer: null, runId: null });
+    const w = mountColumn({ turns: [turn("a", { answer: answer("4.1M trips in May.") }), stopped], busy: true });
+    // The replayed run looks like the live one until its successor's start arrives.
+    await w.setProps({ live: { kind: "narrative", text: "4.1M trips" } });
+    await w.setProps({ live: { kind: "narrative", text: "4.1M trips in May." } });
+    await w.setProps({ busy: false, turns: [w.props("turns")[0]!, { ...stopped, interrupted: true }] });
+    expect(w.find(".answer__partial").exists()).toBe(false);
+    expect(w.text()).toContain("The run stopped before it answered.");
+  });
+
   it("a new question never takes over the text the previous run streamed", async () => {
     const live = { kind: "narrative" as const, text: "Answer a" };
     const running = turn("b", { answer: null, runId: null });
