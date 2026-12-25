@@ -22,6 +22,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import zipfile
@@ -79,8 +80,7 @@ Q4_IDS = ["a001", "a002", "a021", "a022", "a035", "a036", "a029", "a030", "a043"
 SCRATCH = Path(
     os.environ.get(
         "H1_SPIKE_SCRATCH",
-        "/tmp/claude-1000/-home-arafa-Projects-Big-data-agent/"
-        "365a3941-5ab6-4593-be1e-c8acbe844522/scratchpad",
+        Path(tempfile.gettempdir()) / "h1-spike",
     )
 )
 _HANDLE_ID = re.compile(r"r_[0-9a-f]{10}")

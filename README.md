@@ -204,7 +204,9 @@ Three full runs on 2026-12-24 with a small, cheap model (`gpt-6-luna`). The code
 | Median time | 33.9 s | 18.8 s | 18.5 s | 19.1 s |
 | Cost per question | n/a | $0.0016 | $0.0015 | $0.0015 |
 
-By the strict rule, the last run is no better than before the harness. The target of asking on 5 of the 6 vague questions was met once. Every category, every row that always fails and why: [`agent-baseline.md`](docs/results/agent-baseline.md).
+**These runs graded the structured claims, not the text the user reads.** Later the same model turned out to leave its figures out of the text in 74 of 156 answers that had some, so some "correct" answers here may not have shown them. The prompt now requires them. One run with the current code, on 2026-12-25: 46 of 55 correct, figures in the text of 52 of the 52 answers that claim any, and it asked first on 5 of 6 vague questions.
+
+By the strict rule, the last of the three runs is no better than before the harness. They met the target of asking on 5 of the 6 vague questions once. Every category, every row that always fails and why: [`agent-baseline.md`](docs/results/agent-baseline.md).
 
 ## The dashboard
 
@@ -229,7 +231,7 @@ What it shows, all from the server and never invented: a verification mark with 
 ```bash
 git clone https://github.com/mostafa7arafa/big-data-forecasting-agent && cd big-data-forecasting-agent
 uv sync                          # Python 3.12, everything pinned in uv.lock
-make test                        # 1,480+ unit tests on synthetic data
+make test                        # 1,600+ unit tests on synthetic data
 
 scripts/download_data.sh         # 45 monthly NYC TLC files (2023-01..2026-09), ~2.6 GB, resumable
 make test-taxi                   # integration tests on the real 162M rows
@@ -241,6 +243,8 @@ make web-install                 # the dashboard's pinned deps (pnpm, in web/)
 make web-test web-typecheck      # dashboard unit tests and types
 make web-e2e                     # Playwright: perf budgets, scroll, chart goldens (needs: cd web && pnpm exec playwright install chromium)
 ```
+
+**For local use, by one person.** The Agent Server has no login: anyone who can reach it can use your model keys, read and delete threads, and run Python in the sandbox. Both servers listen on localhost by default; do not expose ports 2024 or 3000.
 
 ```python
 import datetime as dt
@@ -292,7 +296,7 @@ docs/              spec, plans, research, results
 
 ## How it's built
 
-Spec first, then a plan, then implementation by agents with independent review. Each task was built by a delegated coding agent (Cursor, or Pi running a Codex model). A separate model reviewed each task for spec compliance and code quality, and an opus-level review and CodeRabbit covered the whole branch before merge. The CodeAct sandbox is a security boundary of its own: the container never sees raw data, only result files the cutoff-enforcing engine already produced, so a forecast replay can't leak the future through Python. Every judgment call is recorded with its cost if wrong in [`docs/superpowers/plans/2026-11-08-plan-a-followups.md`](docs/superpowers/plans/2026-11-08-plan-a-followups.md).
+Spec first, then a plan, then implementation by agents with independent review. Each task was built by a delegated coding agent (Cursor, Pi or Gemini). A separate model reviewed each task for spec compliance and code quality, and an opus-level review covered the whole branch before merge. Pull requests #1, #3, #4 and #5 also had a CodeRabbit round. The CodeAct sandbox is a security boundary of its own: the container never sees raw data, only result files the cutoff-enforcing engine already produced, so a forecast replay can't leak the future through Python. Every judgment call is recorded with its cost if wrong in [`docs/superpowers/plans/2026-11-08-plan-a-followups.md`](docs/superpowers/plans/2026-11-08-plan-a-followups.md).
 
 The dashboard backend (Plan W1) lives in the Agent Server itself. **Chart service:** a typed chart catalogue (`make_chart` validates a spec against the result handles it cites), M4 downsampling so a chart of millions of points ships as a few thousand, and a reveal route that re-runs the full-history query on demand. **Run trace:** every run saves a per-step record of timings, tokens, cost from `config/models.yaml` and reasoning summaries, streamed live and kept in the thread.
 

@@ -30,6 +30,8 @@ And a third, fixed afterwards and rerun: after the steer to Manhattan, "How many
 - **`useSend.ts` is hard to follow:** `startRun` and `continueTurn` repeat the same block. Move it into one `dispatchRun`, as its own change.
 - **Trace of a stopped run:** the server saves none, so its cost stays unknown.
 
+- **Small leftovers from the merge review:** `Hairline.vue`, two functions in `_ask_user_types.py` and five web exports are unused. Nothing sets `RunTrace.interrupted` any more, though the W1 rulings R10 and R11 describe it. The README screenshots are from before H1.
+
 ## For the owner's review
 - Plain Enter queues while the agent works, and only the Steer button changes the running answer. The page does not say so.
 
