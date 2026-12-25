@@ -197,5 +197,41 @@ The same 55 + 6 questions on 2026-12-24, through OpenRouter, once without thinki
 Experiments: `openrouter-deepseek-deepseek-v4-1-flash-1214-low-a6697e5-51ff4d08`, `openrouter-deepseek-deepseek-v4-1-flash-1214-none-000d880-236a0d1d`.
 
 - **Half of the low-thinking misses are only the label** (8 of 16). The numbers match, but the claims cite no result, or the longer text adds numbers that trace to nothing, so the verifier refuses them.
-- **Cheaper per token, dearer per question.** It uses more than twice Luna's tokens, and its cached input costs almost as much as fresh input.
+- **Correction, 2026-12-25:** the two DeepSeek costs above are estimates from catalogue prices, not what OpenRouter charged. The app read the charge from the wrong field (fixed in `aef71e0`). The next section has real charges.
 - The prompts were written and tested with Luna only. Nothing was tuned for DeepSeek.
+
+## Three models under the same conditions
+
+GPT-6 Luna, DeepSeek V4.1 Flash 1214 and Claude Haiku 5.5 on the same 55 + 6 questions, on 2026-12-25. All ran through OpenRouter with low thinking and working prompt caching, on commit `aef71e0`, three rounds each. The three models ran at the same time in every round, each with an empty results cache. Costs are what OpenRouter charged. Cells show the mean, then the three rounds.
+
+| | GPT-6 Luna | DeepSeek V4.1 Flash | Claude Haiku 5.5 |
+|---|---:|---:|---:|
+| Correct, of 55 | **42.3** (42, 44, 41) | 36 (36, 40, 32) | 36 (35, 37, 36) |
+| Asked on a vague question, of 6 | **4.3** (4, 4, 5) | 2.7 (2, 4, 2) | 0 (0, 0, 0) |
+| Asked without need, of 55 | 1 (1, 2, 0) | **0** (0, 0, 0) | 3.7 (4, 3, 4) |
+| Median time | **10.0 s** | 17.7 s | 13.1 s |
+| p95 time | 72.9 s | 139.7 s | **72.1 s** |
+| Tokens per question, mean | **42,405** | 119,986 | 138,389 |
+| Cost per question | **$0.0010** | $0.0033 | $0.0044 |
+| Answer length, median characters | **191** | 594 | 442 |
+
+| Correct over three rounds | GPT-6 Luna | DeepSeek V4.1 Flash | Claude Haiku 5.5 |
+|---|---:|---:|---:|
+| Lookup | 43/60 | **45/60** | 40/60 |
+| Comparison | 20/24 | 13/24 | **22/24** |
+| Forecast | **20/24** | 17/24 | 13/24 |
+| Off-model (`run_sql`) | **18/18** | 11/18 | 15/18 |
+| Python (`run_python`) | **8/15** | 5/15 | **8/15** |
+| Grounding trap | **13/15** | 10/15 | 9/15 |
+| Safe handling | 5/9 | **7/9** | 1/9 |
+
+**Luna stays the default.** It had the best score in all three rounds, at about a third of the others' cost or less.
+
+- **DeepSeek mostly loses on the label:** 26 of its 57 misses are only the label, with the right numbers. Its longer answers add claims that cite no result.
+- **Haiku never asks on a vague question,** and asks on about 4 clear ones.
+- **Four questions fail for every model in every round:** a003, a009, a037, a055. That points at the questions or the app, not at a model.
+- **The prompts were written and tested with Luna.** This shows which model fits the app as it is, not which model is better in general.
+- **Times were measured on a laptop with other work running,** and it ran out of memory during round 3. No question ended in an error, but that round is the least reliable.
+- Luna scores lower here than in the H1 runs (44 to 49), which went to OpenAI directly at the default (medium) thinking. The code changed in between too, so this does not show which of the two is the reason.
+
+Run locally without LangSmith, so there is no experiment link.
