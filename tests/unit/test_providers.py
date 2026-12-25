@@ -146,3 +146,18 @@ def test_a_thinking_effort_that_cannot_be_applied_is_refused(monkeypatch, spec):
     settings = _settings(monkeypatch, OPENROUTER_API_KEY="k", OPENAI_API_KEY="k")
     with pytest.raises(InvalidRequestError, match="effort"):
         get_model(spec, settings=settings)
+
+
+def test_claude_through_openrouter_asks_for_prompt_caching(monkeypatch):
+    """Anthropic caches only on request; the marker must reach the request body."""
+    settings = _settings(monkeypatch, OPENROUTER_API_KEY="or-test")
+    claude = get_model("openrouter:anthropic/claude-haiku-5.5@low", settings=settings)
+    assert claude._default_params["cache_control"] == {"type": "ephemeral"}
+
+
+@pytest.mark.parametrize(
+    "spec", ["openrouter:openai/gpt-6-luna@low", "openrouter:deepseek/deepseek-v4.1-flash-1214@low"]
+)
+def test_models_that_cache_by_themselves_get_no_marker(monkeypatch, spec):
+    settings = _settings(monkeypatch, OPENROUTER_API_KEY="or-test")
+    assert "cache_control" not in get_model(spec, settings=settings)._default_params

@@ -25,21 +25,44 @@
 
 # openrouter:deepseek/deepseek-v4.1-flash-1214
 #   context_window and prices: https://openrouter.ai/api/v1/models, read
-#     2026-12-24. A trace uses the cost OpenRouter reports for each call when it
-#     has one; these prices are the fallback.
+#     2026-12-25; they differ by upstream host and change often. A trace uses the
+#     cost OpenRouter reports for each call when it has one; these prices are
+#     the fallback.
 #   "@none" and "@low" set the thinking effort. Without either, the model's own
 #     default is "high", so only these two are listed.
 - spec: openrouter:deepseek/deepseek-v4.1-flash-1214@none
   label: DeepSeek V4.1 Flash (no thinking)
   context_window: 1048576
   prices:
-    input: 0.02
-    cached_input: 0.018
-    output: 0.10
+    input: 0.013
+    cached_input: 0.006
+    output: 0.21
 - spec: openrouter:deepseek/deepseek-v4.1-flash-1214@low
   label: DeepSeek V4.1 Flash (low thinking)
   context_window: 1048576
   prices:
-    input: 0.02
-    cached_input: 0.018
-    output: 0.10
+    input: 0.013
+    cached_input: 0.006
+    output: 0.21
+
+# openrouter:openai/gpt-6-luna and openrouter:anthropic/claude-haiku-5.5
+#   context_window and prices: https://openrouter.ai/api/v1/models, read
+#     2026-12-25. A trace uses the cost OpenRouter reports for each call when it
+#     has one; these prices are the fallback.
+#   Not modelled by this flat table: cache writes cost $0.125 for both, and long
+#     prompts cost more. Luna from 272K input tokens: $0.20 / $0.02 / $0.75.
+#     Haiku from 100K input tokens: $0.50 / $0.05 / $2.50, five times as much.
+- spec: openrouter:openai/gpt-6-luna@low
+  label: GPT-6 Luna (OpenRouter, low thinking)
+  context_window: 1050000
+  prices:
+    input: 0.10
+    cached_input: 0.01
+    output: 0.50
+- spec: openrouter:anthropic/claude-haiku-5.5@low
+  label: Claude Haiku 5.5 (low thinking)
+  context_window: 1000000
+  prices:
+    input: 0.10
+    cached_input: 0.01
+    output: 0.50

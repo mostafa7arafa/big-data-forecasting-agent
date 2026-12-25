@@ -95,6 +95,10 @@ def get_model(
             model=model_id,
             api_key=api_key,
             reasoning={"effort": effort} if effort else None,
+            # Claude caches a prompt only when asked; the others do it by themselves.
+            model_kwargs={"cache_control": {"type": "ephemeral"}}
+            if model_id.startswith("anthropic/")
+            else {},
             metadata=meta,
         )
     if provider == "nanogpt":

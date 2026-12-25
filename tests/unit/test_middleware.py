@@ -115,6 +115,24 @@ def test_openrouter_cost_copied():
     assert "total_cost" not in (ai.usage_metadata or {})
 
 
+def test_the_cost_langchain_openrouter_really_reports_is_copied():
+    """The installed client puts the charge at response_metadata["cost"]."""
+    from langchain_openrouter.chat_models import ChatOpenRouter
+
+    from analyst.middleware.cost import _with_cost
+
+    model = ChatOpenRouter(model="x/y", api_key="k")
+    ai = model._create_chat_result(
+        {
+            "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.0012},
+        }
+    ).generations[0].message
+    out = _with_cost(ai)
+    assert out.usage_metadata["total_cost"] == 0.0012
+    assert out.usage_metadata["input_tokens"] == 10
+
+
 def test_openrouter_cost_without_usage_is_noop():
     ai = AIMessage(content="answer", usage_metadata=None)
 
