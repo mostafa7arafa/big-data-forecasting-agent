@@ -905,6 +905,17 @@ def grade_trajectory(outputs: dict, reference: dict) -> Result:
     return _result(key, bool(found["score"]), f"called {tools}, expected superset of {expected}")
 
 
+def grade_figures_shown(outputs: dict, reference: dict) -> Result:
+    """Whether the narrative states a figure of its claims. The user sees the
+    narrative and the charts, never the claims. A score, not a gate."""
+    values = [v for c in _claims(outputs) for v in c.get("values") or []]
+    if not values:
+        return _result("figures_shown", None, "no figures claimed")
+    stated = extract_numbers(str(_answer(outputs).get("narrative") or ""))
+    shown = any(matches(s, v) or matches(s, -v) for s in stated for v in values)
+    return _result("figures_shown", shown, "shown" if shown else "the text states none of its figures")
+
+
 def grade_forecast_skill(outputs: dict, reference: dict) -> Result:
     """Score only: WAPE of the forecast vs real actuals, with 80/95 coverage."""
     key = "forecast_skill"
@@ -962,6 +973,7 @@ GRADERS: tuple[Callable[[dict, dict], Result], ...] = (
     grade_asked,
     grade_trajectory,
     grade_forecast_skill,
+    grade_figures_shown,
 )
 
 

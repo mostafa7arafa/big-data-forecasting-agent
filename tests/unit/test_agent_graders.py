@@ -10,6 +10,7 @@ from evals.graders.agent import (
     GRADERS,
     grade_answer_values,
     grade_checks,
+    grade_figures_shown,
     grade_forecast_skill,
     grade_grounding,
     grade_label,
@@ -321,6 +322,20 @@ def test_trajectory_is_score_not_gate():
     assert good["score"] is True
     assert grade_trajectory(outputs_with(tools=["run_sql"]), ref)["score"] is False
     assert grade_trajectory(outputs_with(tools=[]), {"expected_tools": []})["score"] is True
+
+
+def test_figures_shown_needs_a_claimed_figure_in_the_text():
+    assert "figures_shown" not in GATES
+    claims = [{"text": "3.58M trips, up 11.88%.", "type": "comparative", "values": [3580123.0, 0.1188]}]
+
+    def score(narrative, claims=claims):
+        out = {"answer": {"narrative": narrative, "claims": claims}}
+        return grade_figures_shown(out, {})["score"]
+
+    assert score("Trips rose to 3.58M in March 2026.") is True
+    assert score("Trips rose 11.9%.") is True
+    assert score("The top 5 zones in 2025 were:") is False
+    assert score("No figures here.", claims=[]) is None
 
 
 def test_forecast_skill_scores_error_and_coverage():

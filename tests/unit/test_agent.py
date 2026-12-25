@@ -293,9 +293,9 @@ def test_handles_survive_summarization(monkeypatch):
 
 
 def test_summary_persists_across_turns(monkeypatch):
-    # System prompt + tool schemas + 20 short messages sit well below 12,000 tokens,
+    # System prompt + tool schemas + 20 short messages sit well below 13,000 tokens,
     # while one ~47k-char early message pushes Turn 1 past the trigger once.
-    monkeypatch.setenv("ANALYST_COMPACTION_TRIGGER_TOKENS", "12000")
+    monkeypatch.setenv("ANALYST_COMPACTION_TRIGGER_TOKENS", "13000")
     get_settings.cache_clear()
 
     heavy_pad = "early_turn_context " * 2500  # ~47.5k chars (~12k tokens)

@@ -225,7 +225,16 @@ GPT-6 Luna, DeepSeek V4.1 Flash 1214 and Claude Haiku 5.5 on the same 55 + 6 que
 | Grounding trap | **13/15** | 10/15 | 9/15 |
 | Safe handling | 5/9 | **7/9** | 1/9 |
 
-**Luna stays the default.** It had the best score in all three rounds, at about a third of the others' cost or less.
+**Correction, same day: "correct" here did not mean the user could see the answer.** The checks grade the structured claims, which the app never shows. In 74 of Luna's 156 answers with figures, the text contained none of them ("The top 5 pickup zones in 2025 were:", and nothing after). About a third of those had a chart.
+
+| | GPT-6 Luna | DeepSeek V4.1 Flash | Claude Haiku 5.5 |
+|---|---:|---:|---:|
+| Correct, and the text shows a figure, of 55 | 23.7 (23, 24, 24) | 31.3 (31, 36, 27) | **32.7** (32, 34, 32) |
+| Answers that hide all their figures, three rounds | 74 | 22 | 13 |
+
+So as the app was on `aef71e0`, Luna was the worst of the three to use, not the best. The prompt never said that the user reads only the text and the charts. With that rule added, Luna hides its figures in 0 of 51 answers and gets 41 of 55 correct with the figures shown (one round, 2026-12-25; median 10.8 s, $0.0015 per question). DeepSeek and Haiku have not been rerun with the new prompt, so there is no fair ranking under it yet. The eval now reports "Figures shown in the text".
+
+**Luna stays the default** for its cost and its score after the fix.
 
 - **DeepSeek mostly loses on the label:** 26 of its 57 misses are only the label, with the right numbers. Its longer answers add claims that cite no result.
 - **Haiku never asks on a vague question,** and asks on about 4 clear ones.

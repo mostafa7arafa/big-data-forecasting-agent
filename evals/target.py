@@ -352,6 +352,7 @@ def summarize(results: list[dict]) -> dict:
     by_gate: dict[str, list[bool]] = defaultdict(list)
     skill: list[float] = []
     traj: list[float] = []
+    shown: list[bool] = []
     cover: dict[str, list[float]] = {"80": [], "95": []}
     latency: list[float] = []
     cost: list[float] = []
@@ -368,6 +369,8 @@ def summarize(results: list[dict]) -> dict:
                 by_gate[res["key"]].append(score is True)
             if res["key"] == "trajectory" and score is not None:
                 traj.append(float(score))
+            if res["key"] == "figures_shown" and score is not None:
+                shown.append(score is True)
             if res["key"] == "forecast_skill" and isinstance(score, float):
                 skill.append(score)
                 for level, value in _COVERAGE.findall(res.get("comment") or ""):
@@ -405,6 +408,8 @@ def summarize(results: list[dict]) -> dict:
         "by_category": {k: rate(v) for k, v in sorted(by_cat.items())},
         "by_gate": {g: rate(by_gate[g]) for g in GATES if g in by_gate},
         "mean_trajectory": _mean(traj),
+        "figures_shown": sum(shown),
+        "figures_shown_of": len(shown),
         "mean_forecast_wape": _mean(skill),
         "mean_coverage_80": _mean(cover["80"]),
         "mean_coverage_95": _mean(cover["95"]),
@@ -458,6 +463,10 @@ def format_summary(summary: dict, *, experiment: str | None = None, url: str | N
         f"Ask rate: original {orig_asked}/{n} ({pct(summary.get('original_ask_rate'))}), {amb_part}"
     )
     lines.append(f"Mean trajectory score: {num(summary['mean_trajectory'])}")
+    lines.append(
+        f"Figures shown in the text: {summary.get('figures_shown', 0)}/{summary.get('figures_shown_of', 0)} "
+        "answers that claim figures"
+    )
     lines.append(
         f"Forecast skill: mean WAPE {num(summary['mean_forecast_wape'], '.3f')}, "
         f"coverage 80% {num(summary['mean_coverage_80'])}, 95% {num(summary['mean_coverage_95'])}"
