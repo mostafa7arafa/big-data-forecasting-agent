@@ -32,10 +32,10 @@ export type Pending = {
   id: string;
   text: string;
   seen: string[];
-  source?: "steer" | "queue";
+  source?: "steer" | "queue" | "continue";
   note?: string;
   steerStatus?: SteerStatus;
-  /** A steer's question: the turn it was sent to, wherever later ones start. */
+  /** For a steer: the turn it was sent to. For a continue: the turn it continues. */
   turnId?: string;
 };
 

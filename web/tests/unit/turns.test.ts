@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { RunTrace } from "../../app/lib/trace";
-import { compactedIn, isNothingToCheck, questionTagOf, type Message, turnsFrom } from "../../app/lib/turns";
+import { compactedIn, isNothingToCheck, openTurnId, questionTagOf, type Message, turnsFrom } from "../../app/lib/turns";
 
 const human = (content: string, id = "h"): Message => ({ type: "human", content, id });
 const tool = (id = "t"): Message => ({ type: "tool", content: "{}", id });
 const ai = (content: string, extra: Partial<Message> = {}): Message => ({ type: "ai", content, id: "a", ...extra });
-const answer = { narrative: "N", claims: [], charts: ["c_1"], sql: [], verification: null, background_tasks: [] };
+const answer = { narrative: "N", claims: [], charts: ["c_1"], sql: [], verification: null, background_tasks: [], partial: false, remaining: [] };
 const trace = (over: Partial<RunTrace>): RunTrace =>
   ({ run_id: "r1", model: "m", steps: [], interrupted: false, ...over }) as RunTrace;
 
@@ -396,5 +396,170 @@ describe("turnsFrom steers, origins and tags (W3a Task 2)", () => {
       },
     ]);
     expect(turns[1]!.asked).toEqual([]);
+  });
+});
+
+describe("turnsFrom partial answers and Continue (W3a Task 5)", () => {
+  const verified = { label: "verified" as const, reason: "Every figure traces to a result.", off_model_tools: [], problems: [] };
+  const notVerified = { label: "not_verified" as const, reason: "An untraced figure.", off_model_tools: [], problems: ["untraced"] };
+
+  it("normalizes absent partial and remaining on old answer records to false and []", () => {
+    const oldRecord = { narrative: "Old.", claims: [], charts: [], sql: [], verification: null, background_tasks: [] };
+    const turns = turnsFrom(
+      [human("q1", "h1"), ai("Old.", { additional_kwargs: { analyst_answer: oldRecord, analyst_run_id: "r1" } })],
+      [],
+    );
+    expect(turns[0]!.answer).toMatchObject({ narrative: "Old.", partial: false, remaining: [] });
+    expect(turns[0]!.earlier).toEqual([]);
+  });
+
+  it("merges partial -> continue -> final into one turn with earlier part, separate labels, traces, and deduplicated charts", () => {
+    const part1 = {
+      ...answer,
+      narrative: "Part one.",
+      charts: ["c_1"],
+      verification: notVerified,
+      partial: true,
+      remaining: ["Compare Q4", "Forecast next quarter"],
+    };
+    const part2 = {
+      ...answer,
+      narrative: "Part two.",
+      // Server collect_artifacts includes the whole turn's charts; c_1 belongs to part 1.
+      charts: ["c_1", "c_2"],
+      verification: verified,
+      partial: false,
+      remaining: [],
+    };
+    const tr1 = trace({ run_id: "r1", total_s: 5 });
+    const tr2 = trace({ run_id: "r2", total_s: 4 });
+    const turns = turnsFrom(
+      [
+        human("Full analysis", "h1"),
+        ai("Part one.", { id: "a1", additional_kwargs: { analyst_answer: part1, analyst_run_id: "r1" } }),
+        { type: "human", content: "Continue", id: "c1", additional_kwargs: { source: "continue" } },
+        ai("Part two.", { id: "a2", additional_kwargs: { analyst_answer: part2, analyst_run_id: "r2" } }),
+      ],
+      [tr1, tr2],
+    );
+    expect(turns).toHaveLength(1);
+    const t = turns[0]!;
+    expect(t.id).toBe("h1");
+    expect(t.question).toBe("Full analysis");
+    expect(t.origin).toBe("asked");
+    expect(t.interrupted).toBe(false);
+    expect(t.earlier).toHaveLength(1);
+    expect(t.earlier[0]).toEqual({
+      answer: part1,
+      runId: "r1",
+      trace: tr1,
+    });
+    expect(t.answer).toEqual({ ...part2, charts: ["c_2"] });
+    expect(t.runId).toBe("r2");
+    expect(t.trace).toBe(tr2);
+  });
+
+  it("partial twice gives two earlier entries and keeps each part's trace and run id", () => {
+    const p1 = { ...answer, narrative: "P1", charts: ["c_1"], partial: true, remaining: ["Step 2", "Step 3"] };
+    const p2 = { ...answer, narrative: "P2", charts: ["c_1", "c_2"], partial: true, remaining: ["Step 3"] };
+    const p3 = { ...answer, narrative: "P3", charts: ["c_1", "c_2", "c_3"], partial: false, remaining: [] };
+    const tr1 = trace({ run_id: "r1" });
+    const tr2 = trace({ run_id: "r2" });
+    const tr3 = trace({ run_id: "r3" });
+    const turns = turnsFrom(
+      [
+        human("Big question", "h1"),
+        ai("P1", { id: "a1", additional_kwargs: { analyst_answer: p1, analyst_run_id: "r1" } }),
+        { type: "human", content: "Continue", id: "c1", additional_kwargs: { source: "continue" } },
+        ai("P2", { id: "a2", additional_kwargs: { analyst_answer: p2, analyst_run_id: "r2" } }),
+        { type: "human", content: "Continue", id: "c2", additional_kwargs: { source: "continue" } },
+        ai("P3", { id: "a3", additional_kwargs: { analyst_answer: p3, analyst_run_id: "r3" } }),
+      ],
+      [tr1, tr2, tr3],
+    );
+    expect(turns).toHaveLength(1);
+    expect(turns[0]!.earlier.map((e) => [e.answer.narrative, e.runId, e.trace, e.answer.charts])).toEqual([
+      ["P1", "r1", tr1, ["c_1"]],
+      ["P2", "r2", tr2, ["c_2"]],
+    ]);
+    expect(turns[0]!.answer!.narrative).toBe("P3");
+    expect(turns[0]!.answer!.charts).toEqual(["c_3"]);
+    expect(turns[0]!.runId).toBe("r3");
+    expect(turns[0]!.trace).toBe(tr3);
+  });
+
+  it("a continue after a complete answer starts its own turn tagged continue (matches analyst.turns.is_turn_start)", () => {
+    const complete = { ...answer, narrative: "Done.", partial: false, remaining: [] };
+    const turns = turnsFrom(
+      [
+        human("First", "h1"),
+        ai("Done.", { id: "a1", additional_kwargs: { analyst_answer: complete, analyst_run_id: "r1" } }),
+        { type: "human", content: "Continue", id: "c1", additional_kwargs: { source: "continue" } },
+        ai("More.", { id: "a2", additional_kwargs: { analyst_answer: { ...complete, narrative: "More." }, analyst_run_id: "r2" } }),
+      ],
+      [],
+    );
+    expect(turns).toHaveLength(2);
+    expect(turns[0]!.earlier).toEqual([]);
+    expect(turns[1]!.origin).toBe("continue");
+    expect(questionTagOf(turns[1]!)).toBe("continue");
+    expect(turns[1]!.question).toBe("Continue");
+  });
+
+  it("stopping a continued run and continuing again stays in one turn and openTurnId keeps the original question id", () => {
+    const p1 = { ...answer, narrative: "Part 1", partial: true, remaining: ["Finish it"] };
+    const messages: Message[] = [
+      human("Original", "h1"),
+      ai("Part 1", { id: "a1", additional_kwargs: { analyst_answer: p1, analyst_run_id: "r1" } }),
+      { type: "human", content: "Continue", id: "c1", additional_kwargs: { source: "continue" } },
+    ];
+    expect(openTurnId(messages)).toBe("h1");
+    const mid = turnsFrom(messages, [trace({ run_id: "r1" })]);
+    expect(mid).toHaveLength(1);
+    expect(mid[0]!.earlier).toHaveLength(1);
+    expect(mid[0]!.answer).toBeNull();
+    expect(mid[0]!.interrupted).toBe(true);
+
+    // Second Continue after the first was stopped stays in the same turn.
+    const retried: Message[] = [
+      ...messages,
+      { type: "human", content: "Continue", id: "c2", additional_kwargs: { source: "continue" } },
+      ai("Final", { id: "a2", additional_kwargs: { analyst_answer: { ...answer, narrative: "Final" }, analyst_run_id: "r2" } }),
+    ];
+    expect(openTurnId(retried)).toBe("h1");
+    const done = turnsFrom(retried, [trace({ run_id: "r1" }), trace({ run_id: "r2" })]);
+    expect(done).toHaveLength(1);
+    expect(done[0]!.earlier).toHaveLength(1);
+    expect(done[0]!.answer!.narrative).toBe("Final");
+    expect(done[0]!.runId).toBe("r2");
+    // I4: the stopped Continue attempt without an answer is recorded so TracePanel shows cost n/a.
+    expect(done[0]!.unrecordedRuns).toBe(1);
+  });
+
+  it("M5: keeps settled ask_user cards on the part in which they were answered", () => {
+    const ask1 = { questions: [{ id: "q1", text: "Which measure?", type: "choice", options: ["Trips", "Other"], required: true }] };
+    const ask2 = { questions: [{ id: "q2", text: "Which split?", type: "choice", options: ["North", "Other"], required: true }] };
+    const p1 = { ...answer, narrative: "Part 1", partial: true, remaining: ["Split by area"] };
+    const p2 = { ...answer, narrative: "Part 2", partial: false, remaining: [] };
+    const turns = turnsFrom(
+      [
+        human("Compare", "h1"),
+        ai("", { id: "ai1", tool_calls: [{ name: "ask_user", id: "c1", args: ask1 }] }),
+        { type: "tool", id: "tm1", name: "ask_user", tool_call_id: "c1", status: "success", content: "ok", artifact: { status: "answered", answers: { q1: "Trips" } } },
+        ai("Part 1", { id: "a1", additional_kwargs: { analyst_answer: p1, analyst_run_id: "r1" } }),
+        { type: "human", content: "Continue", id: "cont1", additional_kwargs: { source: "continue" } },
+        ai("", { id: "ai2", tool_calls: [{ name: "ask_user", id: "c2", args: ask2 }] }),
+        { type: "tool", id: "tm2", name: "ask_user", tool_call_id: "c2", status: "success", content: "ok", artifact: { status: "answered", answers: { q2: "North" } } },
+        ai("Part 2", { id: "a2", additional_kwargs: { analyst_answer: p2, analyst_run_id: "r2" } }),
+      ],
+      [],
+    );
+    expect(turns).toHaveLength(1);
+    expect(turns[0]!.earlier[0]!.asked).toEqual([
+      { questions: ask1.questions, answers: { q1: "Trips" } },
+    ]);
+    expect(turns[0]!.asked).toEqual([
+      { questions: ask2.questions, answers: { q2: "North" } },
+    ]);
   });
 });

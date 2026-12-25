@@ -1,12 +1,12 @@
 // Submitting questions, steers and queued items on one thread.
 import type { Client } from "@langchain/langgraph-sdk";
 import { nextTick, onScopeDispose, type ComputedRef, type Ref, type ShallowRef } from "vue";
-import type { NextQueued } from "../lib/api";
-import type { Turn } from "../lib/turns";
+import type { ClosedQuestion, NextQueued } from "../lib/api";
+import { turnsFrom, type Turn } from "../lib/turns";
 import { isConflict, messageOf } from "../lib/errors";
-import type { Resumed } from "./useAskUser";
+import { until, type Resumed } from "./useAskUser";
 import { NEW_THREAD, type Drafts } from "./useDrafts";
-import { holdsMessage, isActiveRun, readRunInputs, STOP_POLL_MS, type OpenInterrupt } from "./useStopReclaim";
+import { holdsMessage, isActiveRun, readRunInputs, readRuns, STOP_POLL_MS, STOP_WAIT_MS, type OpenInterrupt } from "./useStopReclaim";
 import { newMessageId, pendingOf, type Pending, type ThreadValues } from "./useThreadState";
 import type { RunContext } from "./useThreads";
 
@@ -33,7 +33,14 @@ export type Sending = {
 };
 
 type SubmitStreamFn = (
-  input: { messages: { type: "human"; content: string; id: string }[] },
+  input: {
+    messages: {
+      type: "human";
+      content: string;
+      id: string;
+      additional_kwargs?: Record<string, unknown>;
+    }[];
+  },
   options: {
     threadId: string;
     config: { configurable: { dataset: string; cutoff: string | null; model: string } };
@@ -48,6 +55,7 @@ export function useSend(opts: {
   threadState: {
     serverState: ShallowRef<ThreadValues | null>;
     pending: ShallowRef<Pending[]>;
+    pull: () => Promise<void>;
     steeredTurnId: () => string | undefined;
   };
   runStatus: {
@@ -62,8 +70,10 @@ export function useSend(opts: {
   ask: {
     steerWhileWaiting: (writeSteer: () => Promise<boolean>, rollbackSteer: () => Promise<void>) => Promise<Resumed>;
     rememberContext: (threadId: string, ctx: RunContext) => void;
+    resolveContext: (threadId: string) => Promise<RunContext | null>;
     clearLeftover: (threadId: string, gone: () => boolean) => Promise<"clear" | "waiting" | "gone" | { problem: string }>;
   };
+  closeQuestion: (threadId: string, leftover: boolean) => Promise<ClosedQuestion>;
   inboxQueue: {
     enqueue: (threadId: string, id: string, text: string, ctx: RunContext) => Promise<unknown>;
     kick: (threadId: string) => Promise<NextQueued["status"] | null>;
@@ -75,15 +85,22 @@ export function useSend(opts: {
   drafts: Pick<Drafts, "move" | "restore" | "settle">;
   stopped: ShallowRef<boolean>;
   stoppedTurnIds: ShallowRef<Set<string>>;
+  /** Thread id of the SDK's currently active stream.submit(), or null. */
+  activeDispatchThread: ShallowRef<string | null>;
   context: () => RunContext | null;
   ensureThread: (question: string) => Promise<string>;
   stopCount: () => number;
+  isWindingDown: (threadId: string, activeRunIds: string[]) => boolean;
   lastTurn: () => Turn | undefined;
   submitStream: SubmitStreamFn;
+  /** Client-only disconnect (never cancels server runs). */
+  disconnectStream: () => Promise<unknown>;
   resetRun: () => void;
   clearErrors: () => void;
   setLocalError: (message: string) => void;
   setLocalErrorIfEmpty: (message: string) => void;
+  setContinueError: (message: string) => void;
+  setContinueErrorIfEmpty: (message: string) => void;
   markErrorStale: () => void;
   recordSentSinceStop: (threadId: string, steerId: string) => void;
   markSteerSent: (steerId: string) => void;
@@ -93,11 +110,83 @@ export function useSend(opts: {
   /** Counts the questions sent, so a late failure of one leaves the next alone. */
   let starts = 0;
   let disposed = false;
+  /** Per-thread lock: one Continue send per press (I1: never blocks other threads and
+   * never outlives the send). */
+  const continuing = new Set<string>();
+  /** The SDK's single in-flight submit() (R1-1). `outcome` settles once the server has
+   * either created the run (onCreated / lifecycle running) or the submit ended (409,
+   * 422, network error, completion). We never disconnect while `settled` is false,
+   * so a refusal reaches onError. The SDK itself may still abort the request on a switch:
+   * then the text goes back to that thread's composer. */
+  type Dispatch = {
+    threadId: string;
+    settled: boolean;
+    running: boolean;
+    outcome: Promise<void>;
+    settleOutcome: () => void;
+    done: Promise<void>;
+    finish: () => void;
+  };
+  let activeDispatch: Dispatch | null = null;
   /** The SDK refuses a second one, but only once that too is on its way. */
   const sending = new Set<Sending>();
   onScopeDispose(() => {
     disposed = true;
+    activeDispatch?.settleOutcome();
+    activeDispatch?.finish();
   });
+
+  function beginDispatch(threadId: string): Dispatch {
+    // A second send on the same thread is refused by the SDK at once; the first one is
+    // still in flight then and must stay tracked.
+    const before = activeDispatch;
+    let settleOutcome!: () => void;
+    let finish!: () => void;
+    const outcome = new Promise<void>((r) => (settleOutcome = r));
+    const done = new Promise<void>((r) => (finish = r));
+    const d: Dispatch = {
+      threadId,
+      settled: false,
+      running: true,
+      outcome,
+      settleOutcome() {
+        if (d.settled) return;
+        d.settled = true;
+        settleOutcome();
+      },
+      done,
+      finish() {
+        d.running = false;
+        d.settleOutcome();
+        if (activeDispatch === d) {
+          activeDispatch = before?.running ? before : null;
+          opts.activeDispatchThread.value = activeDispatch?.threadId ?? null;
+        }
+        finish();
+      },
+    };
+    activeDispatch = d;
+    opts.activeDispatchThread.value = threadId;
+    return d;
+  }
+
+  /** Wait until any earlier thread's run.start outcome is known, then disconnect its
+   * client stream (without cancelling on the server) so the next submit on `threadId`
+   * is not rejected by the SDK's #runAbort. */
+  async function releaseOtherThread(threadId: string, deadline: number, gone: () => boolean): Promise<void> {
+    while (activeDispatch && activeDispatch.threadId !== threadId) {
+      const prev = activeDispatch;
+      while (!prev.settled) {
+        if (gone()) return;
+        if (Date.now() >= deadline) throw new Error("the server did not answer in time");
+        await until(Date.now() + STOP_POLL_MS, prev.outcome).catch(() => undefined);
+      }
+      if (activeDispatch === prev && prev.running) {
+        await opts.disconnectStream().catch(() => undefined);
+        await prev.done;
+      }
+    }
+  }
 
   /** Put text that was not stored anywhere back in the composer. */
   function giveBack(threadId: string, text: string) {
@@ -264,15 +353,35 @@ export function useSend(opts: {
       if (ready === "waiting") return notSent("The analyst is waiting for an answer to its question, so yours was not sent.");
       if (ready !== "clear") return notSent(`Your question was not sent: ${ready.problem}.`);
     }
+    // R1-1: if another thread still has a submit in flight, wait for its run.start
+    // outcome and disconnect it cleanly before dispatching on this thread.
+    const gone = () => opts.stopCount() !== stopsAtStart || opts.threadId.value !== threadId;
+    try {
+      await releaseOtherThread(threadId, Date.now() + STOP_WAIT_MS, gone);
+    } catch {
+      if (gone()) return notSent(null);
+      // The stream is still taken: the server can start this one from the queue.
+      drop();
+      return queueQuestion(threadId, question, ctx, entry.id);
+    }
+    if (gone()) return notSent(null);
+
     const sent: Sending = { threadId, id: entry.id, started: false, refused: false };
     sending.add(sent);
+    const dispatch = beginDispatch(threadId);
     let failed = false;
     let conflict = false;
     const onFailed = (e: unknown) => {
       failed = true;
       conflict = isConflict(e);
+      if (opts.threadId.value !== threadId) {
+        // User switched threads before the refusal arrived: suppress error bleed onto
+        // the new thread while still queuing (409) or restoring to this thread's draft.
+        opts.markErrorStale();
+        return;
+      }
       if (!conflict) opts.setLocalErrorIfEmpty(messageOf(e));
-      else if (opts.threadId.value === threadId) opts.markErrorStale();
+      else opts.markErrorStale();
     };
     try {
       await opts.submitStream(
@@ -288,9 +397,11 @@ export function useSend(opts: {
     } catch (e) {
       // Already reported through onError or stream.error; never an unhandled rejection.
       onFailed(e);
+    } finally {
+      dispatch.finish();
     }
     if (!failed) return void sending.delete(sent);
-    if (conflict && opts.threadId.value === threadId) opts.markErrorStale();
+    if (conflict) opts.markErrorStale();
     const found = await arrived(threadId, entry.id);
     sent.refused = found !== "yes";
     sending.delete(sent);
@@ -320,13 +431,267 @@ export function useSend(opts: {
     return "yes";
   }
 
+  /** Continue the last turn's partial answer (W3a Task 5). Never queues on conflict,
+   * never puts text in the composer, uses the turn's own context (remembered or from
+   * thread metadata), clears stoppedTurnIds so a retried Continue streams, waits bounded
+   * only for this page's own winding-down Stop (M1/M2), and blocks double-clicks and
+   * second-tab races. */
+  async function continueTurn(): Promise<void> {
+    const threadId = opts.threadId.value;
+    if (!threadId || continuing.has(threadId)) return;
+    if (runStatus.isLoading.value || runStatus.awaitingRun.value || runStatus.openInterrupt.value) return;
+    const last = opts.lastTurn();
+    const isContinuable = (t: Turn | undefined) =>
+      !!t &&
+      (t.answer?.partial === true ||
+        (t.answer === null && t.interrupted && t.earlier.at(-1)?.answer.partial === true));
+    if (!isContinuable(last)) return;
+
+    // Baseline from server state alone (I2: never compared against an unsaved pending entry).
+    const baseValues = threadState.serverState.value;
+    const baseLast = turnsFrom(
+      Array.isArray(baseValues?.messages) ? baseValues.messages : [],
+      Array.isArray(baseValues?.trace) ? baseValues.trace : [],
+    ).at(-1);
+    const baseline = isContinuable(baseLast) ? baseLast! : last!;
+    const answeredCount = (t: Turn) => t.earlier.length + (t.answer ? 1 : 0);
+    const latestAnswerRunId = (t: Turn) => (t.answer ? t.runId : (t.earlier.at(-1)?.runId ?? null));
+    const targetTurnId = baseline.id;
+    const expectedAnswered = answeredCount(baseline);
+    const expectedLatestRunId = latestAnswerRunId(baseline);
+
+    continuing.add(threadId);
+    const steeredId = threadState.steeredTurnId() ?? targetTurnId;
+    const hadStoppedTarget = opts.stoppedTurnIds.value.has(targetTurnId);
+    const hadStoppedSteered = opts.stoppedTurnIds.value.has(steeredId);
+    const stopsAtStart = opts.stopCount();
+    const mine = ++starts;
+    const deadline = Date.now() + STOP_WAIT_MS;
+
+    opts.clearErrors();
+    opts.stopped.value = false;
+    if (hadStoppedTarget || hadStoppedSteered) {
+      const nextStopped = new Set(opts.stoppedTurnIds.value);
+      nextStopped.delete(targetTurnId);
+      nextStopped.delete(steeredId);
+      opts.stoppedTurnIds.value = nextStopped;
+    }
+    opts.resetRun();
+    runStatus.forgetStatus();
+    opts.bumpRunChanges();
+
+    // Drop any leftover unsaved pending Continue before pushing the new one (I2).
+    const entry: Pending = {
+      ...pendingOf("Continue", threadState.serverState.value),
+      source: "continue",
+      turnId: steeredId,
+    };
+    threadState.pending.value = [...threadState.pending.value.filter((p) => p.source !== "continue"), entry];
+    runStatus.setAwaiting(true);
+
+    const drop = (restoreStopped: boolean) => {
+      if (opts.threadId.value !== threadId) return;
+      threadState.pending.value = threadState.pending.value.filter((p) => p.id !== entry.id);
+      if (restoreStopped) {
+        const nextStopped = new Set(opts.stoppedTurnIds.value);
+        if (hadStoppedTarget) nextStopped.add(targetTurnId);
+        else nextStopped.delete(targetTurnId);
+        if (hadStoppedSteered) nextStopped.add(steeredId);
+        else nextStopped.delete(steeredId);
+        opts.stoppedTurnIds.value = nextStopped;
+      }
+      if (starts !== mine) return;
+      opts.stopped.value = false;
+      runStatus.setAwaiting(false);
+    };
+
+    const notStarted = (message: string | null, refresh = false) => {
+      drop(true);
+      if (message && opts.threadId.value === threadId) opts.setContinueError(message);
+      if (refresh && opts.threadId.value === threadId) {
+        void threadState.pull();
+        void runStatus.readStatus();
+      }
+    };
+
+    const aborted = () => opts.stopCount() !== stopsAtStart || opts.threadId.value !== threadId;
+
+    try {
+      // M1/M2: bounded pre-check. Wait for wind-down ONLY if the busy run is what this
+      // page just stopped; another tab's run fails immediately without waiting.
+      for (;;) {
+        let closeStatus: ClosedQuestion;
+        try {
+          closeStatus = await until(deadline, opts.closeQuestion(threadId, true));
+        } catch (e) {
+          if (aborted()) return drop(true);
+          return notStarted(`Continue did not start: ${messageOf(e)}`);
+        }
+        if (aborted()) return drop(true);
+        if (closeStatus === "waiting") {
+          return notStarted("The analyst is waiting for an answer to its question, so Continue did not start.", true);
+        }
+        if (closeStatus !== "busy") break;
+
+        let activeIds: string[];
+        try {
+          const runs = await until(deadline, readRuns(opts.client.runs, threadId));
+          activeIds = runs.filter(isActiveRun).flatMap((r) => (r.run_id ? [r.run_id] : []));
+        } catch (e) {
+          if (aborted()) return drop(true);
+          return notStarted(`Continue did not start: ${messageOf(e)}`);
+        }
+        if (aborted()) return drop(true);
+        // R1-3: if runs.list is now empty, the busy run just finished; retry within the
+        // same deadline instead of falsely reporting another run in progress.
+        if (activeIds.length > 0 && !opts.isWindingDown(threadId, activeIds)) {
+          return notStarted("Could not continue: another run is already in progress on this thread.", true);
+        }
+        if (Date.now() >= deadline) {
+          return notStarted("Continue did not start: the previous run is still winding down.", true);
+        }
+        await new Promise<void>((resolve) =>
+          setTimeout(resolve, Math.min(STOP_POLL_MS, Math.max(0, deadline - Date.now()))),
+        );
+        if (aborted()) return drop(true);
+      }
+
+      // Confirm against server state that another tab hasn't already continued and finished.
+      try {
+        const state = await until(deadline, opts.client.threads.getState<ThreadValues>(threadId));
+        if (aborted()) return drop(true);
+        const values = (state.values ?? {}) as ThreadValues;
+        const held = Array.isArray(values.messages) ? values.messages : [];
+        const traces = Array.isArray(values.trace) ? values.trace : [];
+        const serverLast = turnsFrom(held, traces).at(-1);
+        const stillSame =
+          !!serverLast &&
+          serverLast.id === targetTurnId &&
+          answeredCount(serverLast) === expectedAnswered &&
+          latestAnswerRunId(serverLast) === expectedLatestRunId &&
+          isContinuable(serverLast);
+        if (!stillSame) {
+          const msg =
+            serverLast?.id === targetTurnId
+              ? "This answer was already continued."
+              : "The conversation has moved on, so Continue did not start.";
+          return notStarted(msg, true);
+        }
+      } catch (e) {
+        if (aborted()) return drop(true);
+        if ((e as { status?: number })?.status === 404) {
+          return notStarted("This thread no longer exists, so Continue did not start.");
+        }
+        return notStarted(`Continue did not start: ${messageOf(e)}`);
+      }
+
+      // Continue starts under the turn's own context, not whatever the pickers show now.
+      let ctx: RunContext | null;
+      try {
+        ctx = await until(deadline, ask.resolveContext(threadId));
+      } catch (e) {
+        if (aborted()) return drop(true);
+        return notStarted(`Continue did not start: ${messageOf(e)}`);
+      }
+      if (aborted()) return drop(true);
+      if (!ctx) return notStarted("No dataset and model for this thread yet.");
+
+      // R1-1: wait for any other thread's in-flight run.start outcome and disconnect it
+      // cleanly before dispatching Continue on this thread.
+      try {
+        await releaseOtherThread(threadId, deadline, aborted);
+      } catch (e) {
+        if (aborted()) return drop(true);
+        return notStarted(`Continue did not start: ${messageOf(e)}`);
+      }
+      if (aborted()) return drop(true);
+
+      const sent: Sending = { threadId, id: entry.id, started: false, refused: false };
+      sending.add(sent);
+      const dispatch = beginDispatch(threadId);
+      let failed = false;
+      let conflict = false;
+      const onFailed = (e: unknown) => {
+        failed = true;
+        conflict = isConflict(e);
+        if (opts.threadId.value !== threadId) {
+          opts.markErrorStale();
+          return;
+        }
+        if (!conflict) {
+          if (sent.started) opts.setLocalErrorIfEmpty(messageOf(e));
+          else opts.setContinueErrorIfEmpty(messageOf(e));
+        } else {
+          opts.markErrorStale();
+        }
+      };
+      try {
+        await opts.submitStream(
+          {
+            messages: [
+              {
+                type: "human",
+                content: "Continue",
+                id: entry.id,
+                additional_kwargs: { source: "continue" },
+              },
+            ],
+          },
+          {
+            threadId,
+            config: { configurable: { dataset: ctx.dataset, cutoff: ctx.cutoff, model: ctx.model } },
+            multitaskStrategy: "reject",
+            onError: onFailed,
+          },
+        );
+      } catch (e) {
+        onFailed(e);
+      } finally {
+        dispatch.finish();
+      }
+      if (!failed) return void sending.delete(sent);
+      if (conflict) opts.markErrorStale();
+      const found = await arrived(threadId, entry.id);
+      sent.refused = found !== "yes";
+      sending.delete(sent);
+      if (found === "yes") return;
+      if (found === "gone") return notStarted("This thread no longer exists, so Continue did not start.");
+      if (conflict) {
+        return notStarted("Could not continue: another run is already in progress on this thread.", true);
+      }
+      return notStarted(null);
+    } finally {
+      continuing.delete(threadId);
+    }
+  }
+
   return {
     submit,
+    continueTurn,
     /** The questions on their way from here on this thread. */
     sending: (threadId: string) => [...sending].filter((s) => s.threadId === threadId),
+    /** The server created the run for the active submit (useStream onCreated). */
+    markCreated() {
+      const d = activeDispatch;
+      if (!d) return;
+      d.settleOutcome();
+      // If the user already switched away while run.start was in flight, disconnect now
+      // that the run is safely created on the server (never cancels the server run).
+      if (d.threadId !== opts.threadId.value && d.running) {
+        void opts.disconnectStream().catch(() => undefined);
+      }
+    },
+    /** Another thread's question has no reply yet: ending the stream would swallow it. */
+    otherThreadUnsettled: () =>
+      !!activeDispatch && !activeDispatch.settled && activeDispatch.threadId !== opts.threadId.value,
+    /** True while a run.start command's outcome is still unknown (do not disconnect yet). */
+    hasUnsettledDispatch: () => !!activeDispatch && !activeDispatch.settled,
     /** A run on the thread on screen has started. */
     markStarted() {
-      for (const s of sending) if (s.threadId === opts.threadId.value) s.started = true;
+      const tid = opts.threadId.value;
+      if (tid) continuing.delete(tid);
+      if (activeDispatch && activeDispatch.threadId === tid) activeDispatch.settleOutcome();
+      for (const s of sending) if (s.threadId === tid) s.started = true;
     },
   };
 }

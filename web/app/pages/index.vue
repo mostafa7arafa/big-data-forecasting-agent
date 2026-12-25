@@ -136,23 +136,26 @@ const traceRunning = computed(
     !shown.value.interrupted &&
     !shown.value.waiting,
 );
-// Each streamed run's custom events, kept per turn in page memory: a run that is
-// steered or stopped saves a trace without its run id (and often without steps), so
-// its turn keeps showing what streamed. Gone on reload or thread change.
+// Each streamed run's custom events, kept per turn+part in page memory (I3: keying by
+// turn id and part number prevents part 1's events from being counted again as part 2).
+const partKey = (t: { id: string; earlier: readonly unknown[] } | null | undefined) =>
+  t ? `${t.id}:${t.earlier.length}` : "";
 const runEvents = shallowRef(new Map<string, unknown[]>());
 watch(threadId, () => (runEvents.value = new Map()));
 watch(
   () => agent.customEvents.value,
   (evs) => {
     const last = turns.value.at(-1);
-    if (!evs.length || !last || !agent.isLoading.value) return;
+    if (!last || !agent.isLoading.value) return;
+    const key = partKey(last);
     const next = new Map(runEvents.value);
-    next.set(last.id, evs);
+    if (evs.length) next.set(key, evs);
+    else next.delete(key);
     runEvents.value = next;
   },
 );
 const shownEvents = computed(() =>
-  traceRunning.value ? agent.customEvents.value : (runEvents.value.get(shown.value?.id ?? "") ?? []),
+  traceRunning.value ? agent.customEvents.value : (runEvents.value.get(partKey(shown.value)) ?? []),
 );
 const contextWindow = computed(() => models.value.find((m) => m.spec === ctx.value?.model)?.context_window ?? null);
 const compactionTrigger = computed(() => {
@@ -189,6 +192,17 @@ const composerDraft = agent.draft;
 function onSubmit(text: string, mode: SubmitMode) {
   selectedId.value = null;
   void agent.submit(text, mode);
+}
+function onContinue() {
+  selectedId.value = null;
+  const last = turns.value.at(-1);
+  if (last) {
+    const prefix = `${last.id}:`;
+    const next = new Map(runEvents.value);
+    for (const k of next.keys()) if (k.startsWith(prefix)) next.delete(k);
+    runEvents.value = next;
+  }
+  void agent.continueTurn();
 }
 function onNew() {
   threads.startNew();
@@ -235,6 +249,7 @@ function onNew() {
         :thread-loading="agent.isThreadLoading.value"
         :live="agent.live.value"
         :error="agent.error.value"
+        :error-head="agent.errorHead.value"
         :queued="queued"
         :dataset="ctx?.dataset ?? null"
         :segment="segment"
@@ -250,6 +265,7 @@ function onNew() {
         @select="selectTurn"
         @respond="agent.respond"
         @skip="agent.skipQuestion"
+        @continue="onContinue"
       />
     </template>
 
@@ -272,6 +288,8 @@ function onNew() {
         :events="shownEvents"
         :running="traceRunning"
         :trace="shown?.trace ?? null"
+        :earlier-traces="shown?.earlier.map((p) => p.trace) ?? []"
+        :unrecorded-runs="shown?.unrecordedRuns ?? 0"
         :context-window="contextWindow"
         :compaction-trigger="compactionTrigger"
         :interrupted="!!shown?.interrupted"

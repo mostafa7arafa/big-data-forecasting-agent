@@ -922,3 +922,80 @@ describe("useAgent W3a-R5: Stop returns undelivered steers to the composer", () 
     expect(agent.draft.value).toBe("");
   });
 });
+
+describe("useAgent W3a Task 5: continueTurn", () => {
+  const partialAnswer = {
+    narrative: "First part.",
+    claims: [],
+    charts: ["c_1"],
+    sql: [],
+    verification: { label: "verified", reason: "Checked.", off_model_tools: [], problems: [] },
+    background_tasks: [],
+    partial: true,
+    remaining: ["Finish step 2"],
+  };
+
+  beforeEach(() => {
+    globalThis.sessionStorage?.clear();
+    h.effects.length = 0;
+    h.stream = makeStream();
+    h.stream.client.runs.list.mockResolvedValue([]);
+    h.stream.client.threads.getState.mockResolvedValue({
+      values: {
+        messages: [
+          { type: "human", content: "Big question", id: "h1" },
+          {
+            type: "ai",
+            content: "First part.",
+            id: "a1",
+            additional_kwargs: { analyst_answer: partialAnswer, analyst_run_id: "r1" },
+          },
+        ],
+        trace: [],
+      },
+    });
+  });
+
+  it("sends one Continue message with additional_kwargs.source='continue', keeps one turn while pending, and blocks double click", async () => {
+    const { agent } = setup("t1");
+    await flushPromises();
+    expect(agent.turns.value).toHaveLength(1);
+    expect(agent.turns.value[0]!.answer?.partial).toBe(true);
+
+    // Double click in the same tick: only one submit.
+    await Promise.all([agent.continueTurn(), agent.continueTurn()]);
+    expect(h.stream.submit).toHaveBeenCalledTimes(1);
+    const [input, options] = h.stream.submit.mock.calls[0];
+    expect(input).toEqual({
+      messages: [
+        {
+          type: "human",
+          content: "Continue",
+          id: expect.any(String),
+          additional_kwargs: { source: "continue" },
+        },
+      ],
+    });
+    expect(options.multitaskStrategy).toBe("reject");
+    // While pending (before state lands), still ONE turn with Part 1 in earlier and no answer yet.
+    expect(agent.turns.value).toHaveLength(1);
+    expect(agent.turns.value[0]!.id).toBe("h1");
+    expect(agent.turns.value[0]!.earlier).toHaveLength(1);
+    expect(agent.turns.value[0]!.answer).toBeNull();
+    expect(agent.turns.value[0]!.interrupted).toBe(false);
+  });
+
+  it("on failure leaves the composer untouched and reports the error", async () => {
+    const { agent } = setup("t1");
+    await flushPromises();
+    h.stream.submit.mockImplementationOnce(async (_i: unknown, o: { onError: (e: unknown) => void }) => {
+      o.onError(new Error("server unavailable"));
+    });
+    await agent.continueTurn();
+    expect(agent.draft.value).toBe("");
+    expect(agent.error.value).toContain("server unavailable");
+    expect(agent.turns.value).toHaveLength(1);
+    expect(agent.turns.value[0]!.answer?.partial).toBe(true);
+    expect(h.stream.client.store.putItem).not.toHaveBeenCalled();
+  });
+});

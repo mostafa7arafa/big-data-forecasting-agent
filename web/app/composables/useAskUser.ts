@@ -316,6 +316,7 @@ export function useAskUser(opts: {
     /** The answer the server has taken and that is still locked. */
     taken: () => (answering.value && taken === answering.value ? taken : null),
     rememberContext,
+    resolveContext: resolveTurnContext,
     failure,
     fail,
     abandon,

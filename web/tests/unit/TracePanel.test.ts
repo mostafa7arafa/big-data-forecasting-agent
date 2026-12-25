@@ -261,3 +261,166 @@ describe("TracePanel, events as survey ticks", () => {
     }
   });
 });
+
+describe("TracePanel, continued turns (W3a Task 5)", () => {
+  it("shows both runs with a continued divider, sums counters, uses latest context tokens, and shows both reasonings", () => {
+    const run1 = saved({
+      run_id: "r1",
+      steps: [model1, fc],
+      tokens_in: 18_000,
+      tokens_cached: 12_000,
+      tokens_out: 400,
+      cost_usd: 0.02,
+      ttft_s: 1.5,
+      total_s: 8.0,
+      context_tokens: 18_000,
+    });
+    const run2Step = step({
+      id: "m2",
+      name: "gpt",
+      started_at: at(10),
+      ended_at: at(13),
+      tokens_in: 30_000,
+      tokens_out: 600,
+      tokens_cached: 15_000,
+      cost_usd: 0.015,
+      reasoning: "Continuing with the remaining breakdown.",
+    });
+    const run2 = saved({
+      run_id: "r2",
+      steps: [run2Step, qm],
+      tokens_in: 30_000,
+      tokens_cached: 15_000,
+      tokens_out: 600,
+      cost_usd: 0.015,
+      ttft_s: 0.9,
+      total_s: 4.0,
+      context_tokens: 30_000,
+    });
+
+    const w = mountPanel({ earlierTraces: [run1], trace: run2 });
+    expect(counter(w, "tokens_in")).toBe("48,000");
+    expect(counter(w, "tokens_cached")).toBe("27,000");
+    expect(counter(w, "tokens_out")).toBe("1,000");
+    expect(counter(w, "cost")).toBe("$0.035");
+    expect(counter(w, "ttft")).toBe("1.5 s");
+    expect(counter(w, "total")).toBe("12.0 s");
+    expect(w.find("[data-part=budget-head]").text()).toContain("30k of 1,050k");
+
+    const items = w.findAll(".profile > *").map((e) => e.attributes("data-step") ?? e.attributes("data-event"));
+    expect(items).toEqual(["m1", "t1", "continued", "m2", "t2"]);
+    expect(w.find('[data-event="continued"]').text()).toBe("continued");
+    expect(w.find("[data-part=reasoning]").text()).toContain("Monthly question, so a monthly model.");
+    expect(w.find("[data-part=reasoning]").text()).toContain("Continuing with the remaining breakdown.");
+  });
+
+  it("keeps cost n/a when any part has an unknown cost", () => {
+    const run1 = saved({ run_id: "r1", cost_usd: 0.02 });
+    const run2 = saved({ run_id: "r2", cost_usd: null });
+    const w = mountPanel({ earlierTraces: [run1], trace: run2 });
+    expect(counter(w, "cost")).toBe("cost n/a");
+
+    const rev = mountPanel({ earlierTraces: [run2], trace: run1 });
+    expect(counter(rev, "cost")).toBe("cost n/a");
+  });
+
+  it("shows earlier saved run, continued divider, and live steps while a continued run streams", async () => {
+    const run1 = saved({
+      run_id: "r1",
+      steps: [model1],
+      tokens_in: 18_000,
+      tokens_cached: 12_000,
+      tokens_out: 400,
+      cost_usd: 0.02,
+      total_s: 5.0,
+      context_tokens: 18_000,
+    });
+    const liveStep = step({ id: "t-live", kind: "tool", name: "run_sql", started_at: at(8), ended_at: null });
+    const w = mountPanel({ earlierTraces: [run1], trace: null, running: true, events: [started(liveStep)] });
+    expect(w.find(".trace-panel__status").text()).toBe("live");
+    const items = w.findAll(".profile > *").map((e) => e.attributes("data-step") ?? e.attributes("data-event"));
+    expect(items).toEqual(["m1", "continued", "t-live"]);
+    // Earlier 5s + 2s elapsed so far on liveStep (T0+8 -> T0+10).
+    expect(counter(w, "total")).toBe("7.0 s");
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(counter(w, "total")).toBe("9.0 s");
+  });
+
+  it("I4: a stopped Continue with no saved trace shows unknown cost, tokens and total (also after reload and after a later success)", () => {
+    const run1 = saved({
+      run_id: "r1",
+      steps: [model1],
+      tokens_in: 18_000,
+      tokens_cached: 12_000,
+      tokens_out: 400,
+      cost_usd: 0.02,
+      total_s: 5.0,
+      context_tokens: 18_000,
+    });
+    // Reload after a stopped Continue (no saved trace, no kept events).
+    const reloaded = mountPanel({ earlierTraces: [run1], trace: null, running: false, interrupted: true, events: [] });
+    expect(reloaded.find(".trace-panel__status").text()).toBe("interrupted");
+    expect(counter(reloaded, "cost")).toBe("cost n/a");
+    expect(counter(reloaded, "tokens_in")).toBe("—");
+    expect(counter(reloaded, "tokens_cached")).toBe("—");
+    expect(counter(reloaded, "tokens_out")).toBe("—");
+    expect(counter(reloaded, "total")).toBe("—");
+
+    // In-memory stopped Continue with kept live events still has unknown total cost/tokens/time.
+    const kept = mountPanel({ earlierTraces: [run1], trace: null, running: false, interrupted: true, events: [finished(model2)] });
+    expect(counter(kept, "cost")).toBe("cost n/a");
+    expect(counter(kept, "tokens_in")).toBe("—");
+    expect(counter(kept, "total")).toBe("—");
+
+    // Later Continue succeeded after a stopped Continue attempt (unrecordedRuns = 1): totals remain unknown.
+    const run2 = saved({
+      run_id: "r2",
+      steps: [model2],
+      tokens_in: 24_000,
+      tokens_cached: 0,
+      tokens_out: 800,
+      cost_usd: 0.01,
+      total_s: 3.0,
+      context_tokens: 24_000,
+    });
+    const afterRetry = mountPanel({ earlierTraces: [run1], trace: run2, unrecordedRuns: 1 });
+    expect(counter(afterRetry, "cost")).toBe("cost n/a");
+    expect(counter(afterRetry, "tokens_in")).toBe("—");
+    expect(counter(afterRetry, "tokens_cached")).toBe("—");
+    expect(counter(afterRetry, "tokens_out")).toBe("—");
+    expect(counter(afterRetry, "total")).toBe("—");
+  });
+
+  it("R1-4: a continued run waiting on a question after a reload shows unknown cost, tokens and total (consistent with a normal waiting turn)", () => {
+    const run1 = saved({
+      run_id: "r1",
+      steps: [model1],
+      tokens_in: 18_000,
+      tokens_cached: 12_000,
+      tokens_out: 400,
+      cost_usd: 0.02,
+      total_s: 5.0,
+      context_tokens: 18_000,
+    });
+    const normalWaiting = mountPanel({ trace: null, running: false, waiting: true, interrupted: false, events: [] });
+    expect(normalWaiting.find(".trace-panel__status").text()).toBe("waiting for you");
+    expect(counter(normalWaiting, "cost")).toBe("cost n/a");
+    expect(counter(normalWaiting, "tokens_in")).toBe("—");
+    expect(counter(normalWaiting, "total")).toBe("—");
+
+    const continuedWaiting = mountPanel({
+      earlierTraces: [run1],
+      trace: null,
+      running: false,
+      waiting: true,
+      interrupted: false,
+      events: [],
+    });
+    expect(continuedWaiting.find(".trace-panel__status").text()).toBe("waiting for you");
+    expect(counter(continuedWaiting, "cost")).toBe("cost n/a");
+    expect(counter(continuedWaiting, "tokens_in")).toBe("—");
+    expect(counter(continuedWaiting, "tokens_cached")).toBe("—");
+    expect(counter(continuedWaiting, "tokens_out")).toBe("—");
+    expect(counter(continuedWaiting, "total")).toBe("—");
+  });
+});

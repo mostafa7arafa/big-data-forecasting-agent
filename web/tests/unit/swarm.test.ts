@@ -56,11 +56,13 @@ const answer = (over: Partial<Answer> = {}): Answer => ({
   sql: [],
   verification: { label: "verified", reason: "Every figure traces to a result.", off_model_tools: [], problems: [] },
   background_tasks: [],
+  partial: false,
+  remaining: [],
   ...over,
 });
 const turn = (over: Partial<Turn> = {}): Turn => ({
   id: "turn-1",
-  question: "q", origin: "asked", steers: [], answer: null, trace: null, interrupted: false, runId: null, ...over,
+  question: "q", origin: "asked", steers: [], earlier: [], answer: null, trace: null, interrupted: false, runId: null, ...over,
 });
 
 describe("swarmStateFor", () => {

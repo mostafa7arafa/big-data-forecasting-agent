@@ -65,6 +65,7 @@ export function useAgent(opts: UseAgentOptions) {
     assistantId: "analyst",
     threadId: opts.threadId,
     onThreadId: (id) => void (opts.threadId.value !== id && (opts.threadId.value = id)),
+    onCreated: () => sendState.markCreated(),
     queue: "server",
     // The SDK's default backoff retries an unreachable server for 20-40 s before the
     // error surfaces; one retry keeps the inline error prompt.
@@ -72,6 +73,26 @@ export function useAgent(opts: UseAgentOptions) {
   });
   const queue = useSubmissionQueue(stream);
   const server = api(opts.apiUrl);
+  /** Thread id of the SDK's currently active submit(), so switching threads before a
+   * run.start refusal arrives neither disconnects early nor makes the new thread look busy. */
+  const activeDispatchThread = shallowRef<string | null>(null);
+  const currentStreamLoading = computed(
+    () =>
+      stream.isLoading.value &&
+      (!stream.threadId?.value || stream.threadId.value === opts.threadId.value) &&
+      (!activeDispatchThread.value || activeDispatchThread.value === opts.threadId.value),
+  );
+
+  // I1 / R1-1: Disconnect the client stream on thread switch ONLY when no run.start
+  // outcome is still unknown; an in-flight command must finish so 409/422 refusals are
+  // never swallowed. (Disconnecting before the next submit handles the in-flight case.)
+  watch(
+    opts.threadId,
+    (id, old) => {
+      if (old && id !== old && !sendState.hasUnsettledDispatch()) void stream.disconnect?.();
+    },
+    { flush: "sync" },
+  );
 
   /** Every custom stream chunk of the current run, in order (Tasks 8 and 9). */
   const customEvents = shallowRef<unknown[]>([]);
@@ -79,6 +100,8 @@ export function useAgent(opts: UseAgentOptions) {
   /** The last root run failure, from the lifecycle channel. */
   const runError = shallowRef<string | null>(null);
   const localError = shallowRef<string | null>(null);
+  /** True when `localError` reports a Continue that never started (no "The run did not finish." prefix). */
+  const localErrorNoRunHead = shallowRef(false);
   // The stream keeps its last error across thread changes; show it only if it is
   // newer than the last thread change or submit.
   const staleError = shallowRef<unknown>(undefined);
@@ -133,19 +156,25 @@ export function useAgent(opts: UseAgentOptions) {
       const settled = turn?.asked?.[askedBefore];
       if (!settled) return;
       // Another tab's answer can get in between this one's check and its arrival.
-      if (!sameAnswers(settled.answers, sent.answers)) localError.value = ALREADY_ANSWERED_MSG;
+      if (!sameAnswers(settled.answers, sent.answers)) {
+        localErrorNoRunHead.value = false;
+        localError.value = ALREADY_ANSWERED_MSG;
+      }
       sent = null;
       lockedCard.value = null;
       ask.clearAnswering(id);
     },
-    onError: (message) => void (localError.value = message),
+    onError(message) {
+      localErrorNoRunHead.value = false;
+      localError.value = message;
+    },
   });
 
   const runStatus = useRunStatus({
     threadId: opts.threadId,
     runs: stream.client.runs,
     threads: stream.client.threads,
-    streamIsLoading: stream.isLoading,
+    streamIsLoading: currentStreamLoading,
     streamIsThreadLoading: stream.isThreadLoading,
     failure,
     threadState,
@@ -174,6 +203,7 @@ export function useAgent(opts: UseAgentOptions) {
     close: server.closeQuestion,
     onResumed: () => runStatus.expectRun(),
     onStale() {
+      localErrorNoRunHead.value = false;
       localError.value = ALREADY_ANSWERED_MSG;
       void threadState.pull();
       void runStatus.readStatus();
@@ -202,10 +232,18 @@ export function useAgent(opts: UseAgentOptions) {
   const reclaim = useStopReclaim({
     client: stream.client,
     drafts,
-    // A question just sent may have no run on the server yet: its steers are not left over.
+    // A question or Continue just sent may have no run on the server yet: its steers are
+    // not left over. For a Continue, return the id of the turn it continues, not the
+    // Continue message's own id.
     liveTurns: (tid) =>
       tid === opts.threadId.value && (runStatus.awaitingRun.value || runStatus.isLoading.value)
-        ? threadState.pending.value.filter((p) => p.source !== "steer" && !stoppedTurnIds.value.has(p.id)).map((p) => p.id)
+        ? threadState.pending.value
+            .filter((p) => {
+              if (p.source === "steer") return false;
+              const turnId = p.source === "continue" ? (p.turnId ?? p.id) : p.id;
+              return !stoppedTurnIds.value.has(turnId);
+            })
+            .map((p) => (p.source === "continue" ? (p.turnId ?? p.id) : p.id))
         : [],
     sentSinceStop: (tid, id) => !!sentSinceStop.get(tid)?.has(id),
     following: (tid) => tid === opts.threadId.value && (runStatus.awaitingRun.value || runStatus.isLoading.value),
@@ -230,7 +268,7 @@ export function useAgent(opts: UseAgentOptions) {
     runs: stream.client.runs,
     sending: (tid) => sendState.sending(tid),
     runStatus, threadState, ask, reclaim, stopped, stoppedTurnIds,
-    stopStream: () => stream.stop(),
+    stopStream: () => (sendState.otherThreadUnsettled() ? Promise.resolve() : stream.stop()),
     runChanges: () => runChanges,
     lastTurn: () => turns.value.at(-1),
     hasWaitingError: () => !!waiting.value?.error,
@@ -243,19 +281,41 @@ export function useAgent(opts: UseAgentOptions) {
   const sendState = useSend({
     threadId: opts.threadId,
     client: stream.client,
-    threadState, runStatus, ask, inboxQueue, reclaim, drafts, stopped, stoppedTurnIds,
+    threadState, runStatus, ask, inboxQueue, reclaim, drafts, stopped, stoppedTurnIds, activeDispatchThread,
+    closeQuestion: server.closeQuestion,
     context: opts.context,
     ensureThread: opts.ensureThread,
     stopCount: stopState.stopCount,
+    isWindingDown: stopState.isWindingDown,
     lastTurn: () => turns.value.at(-1),
     submitStream: (input, options) => stream.submit(input, options),
+    disconnectStream: () => Promise.resolve(stream.disconnect?.()),
     resetRun,
     clearErrors() {
       localError.value = runError.value = steerProblem.value = queueProblem.value = null;
+      localErrorNoRunHead.value = false;
       staleError.value = stream.error.value;
     },
-    setLocalError: (message) => void (localError.value = message),
-    setLocalErrorIfEmpty: (message) => void (localError.value ??= message),
+    setLocalError(message) {
+      localErrorNoRunHead.value = false;
+      localError.value = message;
+    },
+    setLocalErrorIfEmpty(message) {
+      if (localError.value === null) {
+        localErrorNoRunHead.value = false;
+        localError.value = message;
+      }
+    },
+    setContinueError(message) {
+      localErrorNoRunHead.value = true;
+      localError.value = message;
+    },
+    setContinueErrorIfEmpty(message) {
+      if (localError.value === null) {
+        localErrorNoRunHead.value = true;
+        localError.value = message;
+      }
+    },
     markErrorStale: () => void (staleError.value = stream.error.value),
     recordSentSinceStop: (tid, id) => void sentSinceStop.set(tid, (sentSinceStop.get(tid) ?? new Set()).add(id)),
     markSteerSent: (id) => void (sentSteerIds.value = new Set(sentSteerIds.value).add(id)),
@@ -325,6 +385,7 @@ export function useAgent(opts: UseAgentOptions) {
     const w = waiting.value;
     if (!threadId || !w || lockedCard.value) return;
     localError.value = null;
+    localErrorNoRunHead.value = false;
     const card = { threadId, interruptId: w.interruptId, questions: w.questions, answers };
     lockedCard.value = card;
     const result = await (answers ? ask.respond(answers) : ask.skipQuestion());
@@ -350,6 +411,10 @@ export function useAgent(opts: UseAgentOptions) {
   const liveNow = computed<LiveText | null>(() => liveText(live.value));
   const error = computed<string | null>(
     () => failure.value ?? (runError.value && !runStatus.isLoading.value ? runError.value : null) ?? steerProblem.value ?? queueProblem.value ?? runStatus.statusProblem.value,
+  );
+  /** Prefix for `error`: null when a Continue never started a run. */
+  const errorHead = computed<string | null>(() =>
+    localError.value && localErrorNoRunHead.value ? null : "The run did not finish.",
   );
   /** Queued questions from the inbox (W3a-R4), in order, excluding ones already in state. */
   const queued = computed(() => {
@@ -450,6 +515,7 @@ export function useAgent(opts: UseAgentOptions) {
       if (id === old) return;
       resetRun();
       runError.value = localError.value = steerProblem.value = queueProblem.value = null;
+      localErrorNoRunHead.value = false;
       staleError.value = stream.error.value;
       stopped.value = false;
       stoppedTurnIds.value = new Set();
@@ -490,12 +556,12 @@ export function useAgent(opts: UseAgentOptions) {
     values: computed(() => threadState.serverState.value),
     /** Re-read the thread's state (a run the page did not start, such as a task's result). */
     refresh: () => void threadState.pull(),
-    live: liveNow, error, queue: queue.entries, queued, compacted, draft,
+    live: liveNow, error, errorHead, queue: queue.entries, queued, compacted, draft,
     /** The open ask_user question the thread waits on, parsed into Question[] (or null if unparseable). */
     waiting,
     /** The locked question card while a response/skip is being sent. */
     answering,
     threadStopped, respond, skipQuestion,
-    submit: sendState.submit, stop: stopState.stop,
+    submit: sendState.submit, continueTurn: sendState.continueTurn, stop: stopState.stop,
   };
 }

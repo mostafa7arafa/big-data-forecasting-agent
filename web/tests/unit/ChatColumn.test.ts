@@ -18,11 +18,11 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-const answer = (narrative: string): Answer => ({
-  narrative, claims: [], charts: [], sql: [], verification: null, background_tasks: [],
+const answer = (narrative: string, over: Partial<Answer> = {}): Answer => ({
+  narrative, claims: [], charts: [], sql: [], verification: null, background_tasks: [], partial: false, remaining: [], ...over,
 });
 const turn = (id: string, over: Partial<Turn> = {}): Turn => ({
-  id, question: `question ${id}`, origin: "asked", steers: [], answer: answer(`answer ${id}`), trace: null, interrupted: false, runId: `run-${id}`, ...over,
+  id, question: `question ${id}`, origin: "asked", steers: [], earlier: [], answer: answer(`answer ${id}`), trace: null, interrupted: false, runId: `run-${id}`, ...over,
 });
 
 function mountColumn(props: Partial<InstanceType<typeof ChatColumn>["$props"]> = {}) {
@@ -175,5 +175,74 @@ describe("ChatColumn", () => {
     expect(replayed.findAll(".plan-list")).toHaveLength(1);
     expect(replayed.find(".plan-list").text()).toContain("Latest snapshot");
     expect(replayed.find(".plan-list").text()).not.toContain("First snapshot");
+  });
+
+  it("shows Continue only on the last partial turn when idle and no question is open, and forwards continue", async () => {
+    const partialTurn = (id: string) =>
+      turn(id, { answer: answer(`partial ${id}`, { partial: true, remaining: ["More work"] }) });
+
+    const w = mountColumn({ turns: [partialTurn("a"), partialTurn("b")], busy: false });
+    const buttons = () => w.findAll("button").filter((b) => b.text() === "Continue");
+    expect(buttons()).toHaveLength(1);
+    await buttons()[0]!.trigger("click");
+    expect(w.emitted("continue")).toHaveLength(1);
+
+    // Hidden while anything runs.
+    await w.setProps({ busy: true });
+    expect(buttons()).toHaveLength(0);
+
+    // Hidden while a question is open.
+    await w.setProps({
+      busy: false,
+      waiting: { interruptId: "i1", questions: [{ id: "q1", text: "Which?", type: "text", options: [], required: true }] },
+    });
+    expect(buttons()).toHaveLength(0);
+
+    // Hidden on an earlier partial turn once a new turn follows.
+    await w.setProps({ waiting: null, turns: [partialTurn("a"), turn("c")] });
+    expect(buttons()).toHaveLength(0);
+  });
+
+  it("does not reuse Part 1's streamed narrative if Part 2 is stopped before streaming text", async () => {
+    const p1 = answer("Part 1 saved", { partial: true, remaining: ["More"] });
+    const w = mountColumn({ turns: [turn("a", { answer: null, runId: null })], busy: true });
+    await w.setProps({ live: { kind: "narrative", text: "Part 1 streamed" } });
+    // Part 1 finishes partial.
+    await w.setProps({ busy: false, live: null, turns: [turn("a", { answer: p1 })] });
+    // Continue starts, then stops before streaming narrative.
+    await w.setProps({
+      busy: true,
+      live: null,
+      turns: [turn("a", { earlier: [{ answer: p1, runId: "run-a", trace: null }], answer: null, runId: null })],
+    });
+    await w.setProps({
+      busy: false,
+      turns: [
+        turn("a", {
+          earlier: [{ answer: p1, runId: "run-a", trace: null }],
+          answer: null,
+          interrupted: true,
+          stopped: true,
+          runId: null,
+        }),
+      ],
+    });
+    expect(w.find(".answer__partial").exists()).toBe(false);
+    expect(w.find(".answer__quiet").text()).toBe("The run stopped before it answered.");
+  });
+
+  it("Wording: omits 'The run did not finish.' when errorHead is null, and keeps it by default", () => {
+    const refused = mountColumn({
+      error: "Could not continue: another run is already in progress on this thread.",
+      errorHead: null,
+    });
+    expect(refused.get(".chat__error").text()).toBe(
+      "Could not continue: another run is already in progress on this thread.",
+    );
+    expect(refused.text()).not.toContain("The run did not finish.");
+
+    const failed = mountColumn({ error: "Model timed out." });
+    expect(failed.get(".chat__error").text()).toContain("The run did not finish.");
+    expect(failed.get(".chat__error").text()).toContain("Model timed out.");
   });
 });

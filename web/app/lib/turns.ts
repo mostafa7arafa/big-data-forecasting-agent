@@ -23,6 +23,16 @@ export type Answer = {
   sql: string[];
   verification: Verification | null;
   background_tasks: string[];
+  partial: boolean;
+  remaining: string[];
+};
+
+export type TurnPart = {
+  answer: Answer;
+  runId: string | null;
+  trace: RunTrace | null;
+  /** Settled ask_user interactions that belonged to this part (M5). */
+  asked?: Asked[];
 };
 
 export type Message = {
@@ -75,6 +85,10 @@ export type Turn = {
   steers: Steer[];
   /** Settled ask_user interactions in this turn, in order (open ones are not included). */
   asked?: Asked[];
+  /** Earlier partial parts of this turn before a Continue (W3a-R3). */
+  earlier: TurnPart[];
+  /** Count of stopped/unanswered Continue attempts in this turn that saved no trace (I4). */
+  unrecordedRuns?: number;
   answer: Answer | null;
   trace: RunTrace | null;
   interrupted: boolean;
@@ -130,6 +144,7 @@ export function isInternalHuman(m: Message): boolean {
 function followsPartialAnswer(messages: Message[], index: number): boolean {
   for (let i = index - 1; i >= 0; i--) {
     const m = messages[i]!;
+    if (isCompactionSummary(m)) return false;
     const record = m.additional_kwargs?.analyst_answer as { partial?: unknown } | undefined;
     if (record && typeof record === "object") return record.partial === true;
     if (startsQuestion(messages, i) && m.additional_kwargs?.source !== "continue") return false;
@@ -181,10 +196,33 @@ export function textOf(content: Message["content"]): string {
 /** Old threads: the final content is "narrative\n\n<label chip>"; drop the chip paragraph. */
 const CHIP = /\n\n(?:Verified|Not verified)[^\n]*$/;
 
+function normalizeAnswer(raw: Record<string, unknown>, seenCharts: Set<string>): Answer {
+  const rawCharts = Array.isArray(raw.charts) ? raw.charts.filter((c): c is string => typeof c === "string") : [];
+  const charts = rawCharts.filter((c) => {
+    if (seenCharts.has(c)) return false;
+    seenCharts.add(c);
+    return true;
+  });
+  const remaining = Array.isArray(raw.remaining)
+    ? raw.remaining.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
+    : [];
+  return {
+    narrative: typeof raw.narrative === "string" ? raw.narrative : "",
+    claims: Array.isArray(raw.claims) ? (raw.claims as Claim[]) : [],
+    charts,
+    sql: Array.isArray(raw.sql) ? (raw.sql as string[]) : [],
+    verification: (raw.verification as Verification | null | undefined) ?? null,
+    background_tasks: Array.isArray(raw.background_tasks) ? (raw.background_tasks as string[]) : [],
+    partial: raw.partial === true,
+    remaining,
+  };
+}
+
 export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
   const turns: Turn[] = [];
   let cur: Turn | null = null;
   let pendingAsks = new Map<string, Question[]>();
+  let seenCharts = new Set<string>();
   // The backend (graph.py `compact`) saves one interrupted record (interrupted, no run id)
   // at the start of every run that follows an unanswered run, in thread order. A run
   // boundary after an unanswered turn consumes one; a notification that deepagents
@@ -205,6 +243,7 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
       if (isCompactionSummary(m)) {
         cur = null;
         pendingAsks = new Map();
+        seenCharts = new Set();
         continue;
       }
       // A background task's notification opens its result turn; its text is for the model.
@@ -221,8 +260,12 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
             continue;
           }
         }
-        cur = { id: idFor(m), question: "", origin: "asked", steers: [], asked: [], answer: null, trace: null, interrupted: false, runId: null, taskId };
+        cur = {
+          id: idFor(m), question: "", origin: "asked", steers: [], asked: [], earlier: [],
+          answer: null, trace: null, interrupted: false, runId: null, taskId,
+        };
         pendingAsks = new Map();
+        seenCharts = new Set();
         turns.push(cur);
         continue;
       }
@@ -243,6 +286,31 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
       }
       // Internal prompts the graph injects (plan, verification retry) are not questions.
       if (isInternalHuman(m)) continue;
+      // A Continue after a partial answer (or after a stopped Continue of one) stays in
+      // the same turn (W3a-R3), matching analyst.turns.is_turn_start.
+      if (
+        source === "continue" &&
+        cur !== null &&
+        (cur.answer?.partial === true ||
+          (cur.answer === null && cur.earlier.length > 0 && cur.earlier.at(-1)!.answer.partial))
+      ) {
+        if (cur.answer !== null) {
+          cur.earlier.push({
+            answer: cur.answer,
+            runId: cur.runId,
+            trace: null,
+            ...(cur.asked?.length ? { asked: cur.asked } : {}),
+          });
+          cur.answer = null;
+          cur.runId = null;
+          cur.asked = [];
+        } else {
+          boundaries += 1;
+          cur.unrecordedRuns = (cur.unrecordedRuns ?? 0) + 1;
+        }
+        pendingAsks = new Map();
+        continue;
+      }
       if (cur && cur.answer === null) boundaries += 1;
       const origin: TurnOrigin = source === "queue" ? "queued" : source === "continue" ? "continue" : "asked";
       const note = typeof m.additional_kwargs?.note === "string" ? m.additional_kwargs.note : undefined;
@@ -253,12 +321,14 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
         ...(note ? { note } : {}),
         steers: [],
         asked: [],
+        earlier: [],
         answer: null,
         trace: null,
         interrupted: false,
         runId: null,
       };
       pendingAsks = new Map();
+      seenCharts = new Set();
       turns.push(cur);
       continue;
     }
@@ -284,9 +354,9 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
       }
       continue;
     }
-    const record = m.additional_kwargs?.analyst_answer as Answer | undefined;
+    const record = m.additional_kwargs?.analyst_answer as Record<string, unknown> | undefined;
     if (record && typeof record === "object") {
-      cur.answer = record;
+      cur.answer = normalizeAnswer(record, seenCharts);
       const run = m.additional_kwargs?.analyst_run_id;
       cur.runId = typeof run === "string" ? run : null;
     } else {
@@ -295,12 +365,15 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
       cur.answer = {
         narrative: text.replace(CHIP, "").trimEnd(),
         claims: [], charts: [], sql: [], verification: null, background_tasks: [],
+        partial: false, remaining: [],
       };
       cur.runId = null;
     }
   }
+  const traceFor = (runId: string | null) => (runId ? (traces.find((r) => r.run_id === runId) ?? null) : null);
   for (const t of turns) {
-    t.trace = t.runId ? (traces.find((r) => r.run_id === t.runId) ?? null) : null;
+    for (const part of t.earlier) part.trace = traceFor(part.runId);
+    t.trace = traceFor(t.runId);
     t.interrupted = t.answer === null || t.trace?.interrupted === true;
   }
   return turns;

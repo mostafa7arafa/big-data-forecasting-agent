@@ -78,6 +78,7 @@ from analyst.turns import (
     run_start_index,
     source_of,
     turn_messages,
+    with_continue_notes,
     with_stopped_notes,
 )
 from analyst.verify import (
@@ -480,11 +481,13 @@ def build_graph(
         # Keep analyst_answer on inner state["messages"] so inner middleware
         # (e.g. DedupeReadCalls) resolves post-partial Continue turns cleanly;
         # _StripAnswerRecord strips it from every outgoing model request.
-        # An unanswered question is marked here, once, so the model, the summary
-        # call, the partial answer and helpers all read the same messages. Only new
-        # messages, or the saved copies by id, go back to the thread.
+        # An unanswered question is marked and a Continue gets its work list here,
+        # once, so the model, the summary call, the partial answer and helpers all
+        # read the same messages. Only new messages, or the saved copies by id,
+        # go back to the thread.
         current = {run_start_id: answering} if run_start_id and answering else {}
-        messages = with_stopped_notes(raw_messages, {**(woken_runs or {}), **current})
+        woken = {**(woken_runs or {}), **current}
+        messages = with_continue_notes(with_stopped_notes(raw_messages, woken), woken)
         # Background task records, in-state files, and deepagents' summarisation
         # cursor/session id ride through the inner agent and back.
         carried: dict[str, Any] = {}

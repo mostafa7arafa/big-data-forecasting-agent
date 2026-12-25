@@ -17,6 +17,7 @@ Two anchors govern a thread:
 
 from __future__ import annotations
 
+import html
 from collections.abc import Mapping, Sequence
 from typing import Any, TypeGuard
 
@@ -53,6 +54,7 @@ __all__ = [
     "source_of",
     "turn_messages",
     "turn_start_index",
+    "with_continue_notes",
     "with_stopped_notes",
     "without_answer_record",
 ]
@@ -79,6 +81,12 @@ STOPPED_NOTE = (
 REFINED_NOTE = (
     "<system-reminder>This question was not answered. The next message refines it."
     "</system-reminder>"
+)
+#: added to a Continue: the answer record that holds the list is not sent to the model.
+CONTINUE_NOTE = (
+    "<system-reminder>Your last answer was partial. Finish the work it left, using the "
+    "results you already have, and answer with only what is new: the user still sees "
+    "the partial answer. Still to do:\n{items}</system-reminder>"
 )
 
 
@@ -173,16 +181,18 @@ def _is_plain_or_queued_start(message: BaseMessage) -> bool:
     )
 
 
-def _previous_answer_is_partial(messages: Sequence[BaseMessage], index: int) -> bool:
-    """Whether the last answer message before ``index`` in the current turn was partial."""
+def _previous_partial(
+    messages: Sequence[BaseMessage], index: int
+) -> Mapping[str, Any] | None:
+    """The last answer record before ``index`` in the current turn, when it was partial."""
     for j in range(index - 1, -1, -1):
         msg = messages[j]
         record = _answer_record(msg)
         if record is not None:
-            return bool(record.get("partial"))
+            return record if record.get("partial") else None
         if _is_plain_or_queued_start(msg):
-            return False
-    return False
+            return None
+    return None
 
 
 def is_turn_start(
@@ -227,7 +237,7 @@ def is_run_start(message: BaseMessage) -> TypeGuard[HumanMessage]:
 def _starts_question(messages: Sequence[BaseMessage], index: int) -> bool:
     msg = messages[index]
     prev_partial = (
-        _previous_answer_is_partial(messages, index)
+        _previous_partial(messages, index) is not None
         if isinstance(msg, HumanMessage) and source_of(msg) == CONTINUE_SOURCE
         else False
     )
@@ -441,6 +451,48 @@ def with_stopped_notes(
                 pending = None
         elif isinstance(message, AIMessage) and not message.tool_calls:
             pending = None
+    return out
+
+
+def _continue_was_stopped(
+    messages: Sequence[BaseMessage], index: int, woken_runs: Mapping[str, Sequence[str]]
+) -> bool:
+    """Whether another question's run follows the Continue at ``index`` with no answer between."""
+    owners = _owners(messages[:index], woken_runs)
+    questions = set(owners[-1]) if owners else set()
+    for message in messages[index + 1 :]:
+        if isinstance(message, AIMessage) and not message.tool_calls:
+            return False
+        if _is_plain_or_queued_start(message):
+            return True
+        if message.id in woken_runs and questions.isdisjoint(woken_runs[message.id]):
+            return True
+    return False
+
+
+def with_continue_notes(
+    messages: Sequence[BaseMessage], woken_runs: Mapping[str, Sequence[str]] | None = None
+) -> list[BaseMessage]:
+    """``messages`` as the model is sent them: a Continue names the work left.
+
+    The list comes from the partial answer it follows. A Continue after a
+    complete answer is a plain message and gets no note. One stopped before
+    another question's run says so instead, like a stopped question.
+    """
+    out = list(messages)
+    for i, message in enumerate(messages):
+        if not isinstance(message, HumanMessage) or source_of(message) != CONTINUE_SOURCE:
+            continue
+        record = _previous_partial(messages, i)
+        if record is None:
+            continue
+        if _continue_was_stopped(messages, i, woken_runs or {}):
+            out[i] = _with_note(message, STOPPED_NOTE)
+            continue
+        left = [x for x in record.get("remaining") or () if isinstance(x, str) and x.strip()]
+        items = "".join(f"- {html.escape(' '.join(x.split()), quote=False)}\n" for x in left)
+        if items:
+            out[i] = _with_note(message, CONTINUE_NOTE.format(items=items))
     return out
 
 

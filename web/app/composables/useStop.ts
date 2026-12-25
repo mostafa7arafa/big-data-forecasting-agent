@@ -4,6 +4,7 @@ import { shallowRef, type ComputedRef, type Ref, type ShallowRef } from "vue";
 import type { Turn } from "../lib/turns";
 import { until } from "./useAskUser";
 import type { Sending } from "./useSend";
+import type { Pending } from "./useThreadState";
 import { holdsMessage, isActiveRun, readRunInputs, readRuns, STOP_POLL_MS, STOP_WAIT_MS, type OpenInterrupt, type RunInput } from "./useStopReclaim";
 
 /** Stop waits this long to learn which runs are running before it has the stream stop. */
@@ -21,7 +22,7 @@ export function useStop(opts: {
     readStatus: () => Promise<void>;
     follow: { begin: () => void; end: () => void };
   };
-  threadState: { pull: () => Promise<void>; steeredTurnId: () => string | undefined };
+  threadState: { pending: ShallowRef<Pending[]>; pull: () => Promise<void>; steeredTurnId: () => string | undefined };
   ask: {
     stopWait: (threadId: string) => Promise<string | null>;
     fail: (interruptId: string, message: string) => void;
@@ -50,6 +51,9 @@ export function useStop(opts: {
   /** The Stops at work on this thread. `ended`: a run has ended since the press, so what
    * runs now is a later one. */
   const presses = new Set<{ ended: boolean }>();
+  /** Run ids this page has cancelled per thread, so a Continue pressed during wind-down
+   * knows the busy run is its own stopped run and not another tab's (M1). */
+  const stoppedRuns = new Map<string, Set<string>>();
 
   /** The runs a Stop ends: those running now, or else the next one to start. A question
    * queued behind them goes on. None once the run it was pressed on has ended by itself.
@@ -100,9 +104,10 @@ export function useStop(opts: {
     const press = { ended: false };
     presses.add(press);
     let problem: string | null = null;
+    let droppedContinues: string[] | null = null;
     try {
       if (open) problem = await stopWaiting(threadId, open);
-      else await stopRun(threadId, press);
+      else droppedContinues = await stopRun(threadId, press);
     } finally {
       presses.delete(press);
       stopping.value -= 1;
@@ -110,6 +115,22 @@ export function useStop(opts: {
     }
     if (opts.threadId.value !== threadId) return;
     await threadState.pull();
+    // I2: if Stop settled and the server's state does not hold a Continue message we had
+    // pending, drop it so the card returns to the partial answer with its Continue button.
+    if (droppedContinues?.length && opts.threadId.value === threadId) {
+      const stillPending = droppedContinues.filter((id) => threadState.pending.value.some((p) => p.id === id));
+      if (stillPending.length) {
+        const dropSet = new Set(stillPending);
+        threadState.pending.value = threadState.pending.value.filter((p) => !dropSet.has(p.id));
+        const restored = opts.lastTurn();
+        if (restored && restored.answer !== null) {
+          const next = new Set(opts.stoppedTurnIds.value);
+          next.delete(restored.id);
+          opts.stoppedTurnIds.value = next;
+          if (!runStatus.isLoading.value && !runStatus.awaitingRun.value) opts.stopped.value = false;
+        }
+      }
+    }
     if (!runStatus.isLoading.value && !runStatus.awaitingRun.value) await runStatus.readStatus();
     // The card shows it, unless the question is no longer open.
     if (problem && opts.threadId.value === threadId && !opts.hasWaitingError()) opts.setProblem(problem);
@@ -140,9 +161,11 @@ export function useStop(opts: {
 
   /** Stop a run: cancel what is running now, and only that. The runs are listed before
    * the first cancel, which lets the next run start; the SDK may not know the running
-   * run's id either. */
-  async function stopRun(threadId: string, press: { ended: boolean }) {
+   * run's id either. Returns the pending Continue ids that were stopped (or null if
+   * stopping failed). */
+  async function stopRun(threadId: string, press: { ended: boolean }): Promise<string[] | null> {
     const last = opts.lastTurn();
+    const stoppedContinues = threadState.pending.value.filter((p) => p.source === "continue").map((p) => p.id);
     if (last && last.answer === null) opts.stoppedTurnIds.value = new Set(opts.stoppedTurnIds.value).add(last.id);
     const turnId = threadState.steeredTurnId();
     const sentNow = runStatus.awaitingRun.value;
@@ -170,13 +193,18 @@ export function useStop(opts: {
     if (!unborn()) running ??= await runsToStop(threadId, false, on, press, STOP_WAIT_MS);
     if (running) {
       const ids = running;
+      if (ids.length) {
+        const set = stoppedRuns.get(threadId) ?? new Set<string>();
+        ids.forEach((id) => set.add(id));
+        stoppedRuns.set(threadId, set);
+      }
       await Promise.all(ids.map((id) => opts.runs.cancel(threadId, id).catch(() => undefined)));
       await reclaim.afterStop(threadId, ids, turnId ? [turnId] : []);
-      if (!ids.length || press.ended) return;
+      if (!ids.length || press.ended) return stoppedContinues;
       const runs = await until(Date.now() + STOP_LIST_MS, readRuns(opts.runs, threadId)).catch(() => null);
-      if (press.ended || (runs && !runs.some((r) => isActiveRun(r) && ids.includes(r.run_id ?? "")))) return;
+      if (press.ended || (runs && !runs.some((r) => isActiveRun(r) && ids.includes(r.run_id ?? "")))) return stoppedContinues;
     }
-    if (opts.threadId.value !== threadId) return;
+    if (opts.threadId.value !== threadId) return null;
     // It goes on, as far as anyone knows: say so instead of "stopped".
     opts.stopped.value = false;
     const left = new Set(opts.stoppedTurnIds.value);
@@ -188,11 +216,18 @@ export function useStop(opts: {
         : "Could not stop the run: the server did not say which run is going. Press Stop to try again.",
     );
     runStatus.follow.begin();
+    return null;
   }
 
   return {
     stopping,
     stopCount: () => stops,
+    /** Whether the server's active run(s) are only what this page just stopped (M1). */
+    isWindingDown(threadId: string, activeRunIds: string[]): boolean {
+      const mine = stoppedRuns.get(threadId);
+      if (activeRunIds.length) return !!mine && activeRunIds.every((id) => mine.has(id));
+      return stopping.value > 0 && opts.threadId.value === threadId;
+    },
     markRunEnded() {
       for (const press of presses) press.ended = true;
     },

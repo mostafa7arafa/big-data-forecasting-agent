@@ -21,6 +21,8 @@ const props = defineProps<{
   threadLoading: boolean;
   live: LiveText | null;
   error: string | null;
+  /** Optional prefix before `error`. Omitted when null (e.g. Continue did not start). */
+  errorHead?: string | null;
   queued: string[];
   dataset: string | null;
   segment: string;
@@ -44,7 +46,7 @@ const props = defineProps<{
   /** Locked question card while a response/skip is in flight. */
   answering?: { interruptId: string; questions: Question[] | null; answers: QuestionAnswers | null } | null;
 }>();
-const emit = defineEmits<{ select: [index: number]; respond: [answers: QuestionAnswers]; skip: [] }>();
+const emit = defineEmits<{ select: [index: number]; respond: [answers: QuestionAnswers]; skip: []; continue: [] }>();
 
 const mark = (label: Verification["label"], reason: string): Verification => ({
   label, reason, off_model_tools: [], problems: [],
@@ -56,6 +58,7 @@ const MARKS = [
 ];
 
 const empty = computed(() => props.turns.length === 0 && !props.threadLoading && props.queued.length === 0);
+const shownErrorHead = computed(() => (props.errorHead === undefined ? "The run did not finish." : props.errorHead));
 // The creature waits on the start screen while no run is going.
 const introState = computed(() => swarmStateFor(props.events ?? [], null));
 const lastIndex = computed(() => props.turns.length - 1);
@@ -72,7 +75,9 @@ const streamingId = computed(() => (streamingIndex.value >= 0 ? (props.turns[str
 const partials = ref(new Map<string, string>());
 watch(
   () => [props.live, streamingId.value] as const,
-  ([live, id], [before]) => {
+  ([live, id], [before, beforeId]) => {
+    // A new run on the same turn (e.g. Continue) must not inherit the earlier part's streamed text.
+    if (id !== null && id !== beforeId) partials.value.delete(id);
     // Unchanged text under a new turn is what the previous run said.
     if (live !== before && id !== null && live?.kind === "narrative") partials.value.set(id, live.text);
   },
@@ -223,9 +228,11 @@ watch(
         :selected="selected === i || (selected == null && i === lastIndex)"
         :waiting="i === lastIndex ? waiting : null"
         :answering="i === lastIndex ? answering : null"
+        :can-continue="i === lastIndex && !busy && !waiting && !answering"
         @select="emit('select', i)"
         @respond="(a) => emit('respond', a)"
         @skip="emit('skip')"
+        @continue="emit('continue')"
       />
     </template>
 
@@ -234,7 +241,7 @@ watch(
     <p class="visually-hidden" role="status">{{ announcement }}</p>
 
     <p v-if="error" class="chat__error" role="alert">
-      <span class="chat__error-head">The run did not finish.</span>
+      <span v-if="shownErrorHead" class="chat__error-head">{{ shownErrorHead }}</span>
       {{ error }}
     </p>
   </div>

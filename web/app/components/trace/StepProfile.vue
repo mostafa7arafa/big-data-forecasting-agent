@@ -12,6 +12,12 @@ import PanelHeading from "../survey/PanelHeading.vue";
 import { stepSeconds, type StepTrace } from "../../lib/trace";
 import { formatDuration } from "../../lib/format";
 
+export type ProfileRun = {
+  steps: StepTrace[];
+  events: Record<string, unknown>[];
+  interrupted?: boolean;
+};
+
 const props = defineProps<{
   steps: StepTrace[];
   /** ms; running steps count up to it. Null outside a live run. */
@@ -19,6 +25,8 @@ const props = defineProps<{
   events: Record<string, unknown>[];
   interrupted?: boolean;
   taskResult?: boolean;
+  /** Multiple runs of a continued turn; when set, rendered with "continued" dividers. */
+  runs?: ProfileRun[];
 }>();
 
 const START_TOOL = "start_async_task";
@@ -26,36 +34,51 @@ const LABELS: Record<string, string> = {
   background_finished: "background task result",
   compaction: "context compacted",
   background_started: "background task started",
+  continued: "continued",
   interrupted: "interrupted",
 };
 
 type Row =
-  | { type: "step"; key: string; step: StepTrace; secs: number | null; width: number; colour: "ink" | "water" | "node" }
+  | { type: "step"; key: string; step: StepTrace; secs: number | null; width: number; colour: "ink" | "water" | "node"; live: boolean }
   | { type: "event"; key: string; event: string; label: string };
 
+const allSteps = computed(() => (props.runs?.length ? props.runs.flatMap((r) => r.steps) : props.steps));
+
 const rows = computed<Row[]>(() => {
-  const secs = props.steps.map((s) => stepSeconds(s, props.now));
-  const sum = secs.reduce<number>((a, b) => a + (b ?? 0), 0);
+  const runs: ProfileRun[] = props.runs?.length
+    ? props.runs
+    : [{ steps: props.steps, events: props.events, interrupted: props.interrupted }];
+  const lastRunIdx = runs.length - 1;
+  const runSecs = runs.map((r, rIdx) => r.steps.map((s) => stepSeconds(s, rIdx === lastRunIdx ? props.now : null)));
+  const sum = runSecs.flat().reduce<number>((a, b) => a + (b ?? 0), 0);
   const out: Row[] = [];
-  const tick = (event: string, n: number) => out.push({ type: "event", key: `${event}-${n}`, event, label: LABELS[event] ?? event });
-  if (props.taskResult) tick("background_finished", 0);
-  if (props.events.some((e) => e.type === "compaction")) tick("compaction", 0);
-  const starts = props.events.filter((e) => e.type === "background_started").length;
-  let placed = 0;
-  props.steps.forEach((s, i) => {
-    out.push({
-      type: "step",
-      key: s.id,
-      step: s,
-      secs: secs[i] ?? null,
-      width: sum > 0 && secs[i] !== null ? (secs[i]! / sum) * 100 : 0,
-      colour: s.kind === "model" ? "ink" : s.kind === "tool" ? "water" : "node",
+  const tick = (event: string, key: string) =>
+    out.push({ type: "event", key, event, label: LABELS[event] ?? event });
+  if (props.taskResult) tick("background_finished", "background_finished-0");
+  runs.forEach((run, rIdx) => {
+    if (rIdx > 0) tick("continued", `continued-${rIdx}`);
+    if (run.events.some((e) => e.type === "compaction")) tick("compaction", `compaction-${rIdx}`);
+    const starts = run.events.filter((e) => e.type === "background_started").length;
+    let placed = 0;
+    const secs = runSecs[rIdx]!;
+    run.steps.forEach((s, i) => {
+      out.push({
+        type: "step",
+        key: runs.length > 1 ? `${rIdx}-${s.id}` : s.id,
+        step: s,
+        secs: secs[i] ?? null,
+        width: sum > 0 && secs[i] !== null ? (secs[i]! / sum) * 100 : 0,
+        colour: s.kind === "model" ? "ink" : s.kind === "tool" ? "water" : "node",
+        live: rIdx === lastRunIdx,
+      });
+      if (s.kind === "tool" && s.name === START_TOOL && s.status === "ok" && placed < starts) {
+        tick("background_started", `background_started-${rIdx}-${placed++}`);
+      }
     });
-    if (s.kind === "tool" && s.name === START_TOOL && s.status === "ok" && placed < starts) tick("background_started", placed++);
+    // Starts the record lists without a matching step stay visible, after the steps.
+    while (placed < starts) tick("background_started", `background_started-${rIdx}-${placed++}`);
+    if (run.interrupted) tick("interrupted", `interrupted-${rIdx}`);
   });
-  // Starts the record lists without a matching step stay visible, after the steps.
-  while (placed < starts) tick("background_started", placed++);
-  if (props.interrupted) tick("interrupted", 0);
   return out;
 });
 </script>
@@ -63,7 +86,7 @@ const rows = computed<Row[]>(() => {
 <template>
   <div class="profile-group">
     <PanelHeading :level="3">Profile of the run</PanelHeading>
-    <p v-if="!steps.length && !rows.length" class="profile__quiet">No steps yet.</p>
+    <p v-if="!allSteps.length && !rows.length" class="profile__quiet">No steps yet.</p>
     <ol v-else class="profile" aria-label="Steps of the run">
       <template v-for="r in rows" :key="r.key">
         <li
@@ -72,7 +95,7 @@ const rows = computed<Row[]>(() => {
           :data-step="r.step.id"
           :data-kind="r.step.kind"
           :data-status="r.step.status"
-          :data-running="(r.step.ended_at === null && now !== null) || undefined"
+          :data-running="(r.live && r.step.ended_at === null && now !== null) || undefined"
         >
           <span class="profile__name" :title="r.step.name">{{ r.step.name }}</span>
           <span class="profile__track">
@@ -88,7 +111,7 @@ const rows = computed<Row[]>(() => {
         </li>
       </template>
     </ol>
-    <p v-if="!steps.length && rows.length" class="profile__quiet">No steps yet.</p>
+    <p v-if="!allSteps.length && rows.length" class="profile__quiet">No steps yet.</p>
   </div>
 </template>
 

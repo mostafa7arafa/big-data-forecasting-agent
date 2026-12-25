@@ -59,6 +59,8 @@ const answer = (over: Partial<Answer> = {}): Answer => ({
   sql: ["SELECT count(*) FROM trips WHERE month = '2026-09'"],
   verification: { label: "verified", reason: "Every figure traces to a governed metric result.", off_model_tools: [], problems: [] },
   background_tasks: [],
+  partial: false,
+  remaining: [],
   ...over,
 });
 const turn = (over: Partial<Turn> = {}): Turn => ({
@@ -66,6 +68,7 @@ const turn = (over: Partial<Turn> = {}): Turn => ({
   question: "How many trips should we expect next month?",
   origin: "asked",
   steers: [],
+  earlier: [],
   answer: answer(),
   trace: null,
   interrupted: false,
@@ -430,5 +433,220 @@ describe("AnswerCard", () => {
     expect(src).not.toMatch(/overflow(-y)?:\s*(auto|scroll)|max-height/);
     expect(src).not.toMatch(/var\(--red\)/);
     expect(src).toMatch(/prefers-reduced-motion:\s*reduce/);
+  });
+
+  it("partial answer shows narrative, Still to do plain-text items, and Continue when allowed", async () => {
+    const partialAns = answer({
+      narrative: "First half done.",
+      claims: [],
+      charts: [],
+      partial: true,
+      remaining: ["Compare segments", "<script>window.x=1</script>"],
+    });
+    const w = mountCard(turn({ answer: partialAns }), { canContinue: true });
+    await flushPromises();
+    expect(w.text()).toContain("First half done.");
+    expect(w.text()).toContain("Still to do");
+    const items = w.findAll(".answer__remaining li").map((li) => li.text());
+    expect(items).toEqual(["Compare segments", "<script>window.x=1</script>"]);
+    expect(w.find("script").exists()).toBe(false);
+    const btn = w.findAll("button").find((b) => b.text() === "Continue");
+    expect(btn).toBeDefined();
+    await btn!.trigger("click");
+    expect(w.emitted("continue")).toHaveLength(1);
+
+    // Hidden when canContinue is false (not last turn, running, or question open).
+    await w.setProps({ canContinue: false });
+    expect(w.findAll("button").find((b) => b.text() === "Continue")).toBeUndefined();
+  });
+
+  it("continued turn shows earlier part, continued divider, final part, per-part verification marks, deduplicated charts, and latest feedback run id", async () => {
+    charts.c_fan = fixture("forecast_fan");
+    charts.c_line = fixture("line");
+    const notVer = { label: "not_verified" as const, reason: "Partial lacked handle.", off_model_tools: [], problems: ["missing"] };
+    const ver = { label: "verified" as const, reason: "Every figure traces to a result.", off_model_tools: [], problems: [] };
+    const part1 = answer({
+      narrative: "Earlier partial prose.",
+      claims: [],
+      charts: ["c_line"],
+      verification: notVer,
+      partial: true,
+      remaining: ["Finish forecast"],
+    });
+    const part2 = answer({
+      narrative: "Final complete prose.",
+      claims: [],
+      // Even if raw charts overlap, c_line belongs to part 1 only.
+      charts: ["c_line", "c_fan"],
+      verification: ver,
+      partial: false,
+      remaining: [],
+    });
+    const w = mountCard(
+      turn({
+        earlier: [{ answer: part1, runId: "run-1", trace: null }],
+        answer: part2,
+        runId: "run-2",
+      }),
+      { canContinue: true },
+    );
+    await flushPromises();
+
+    // One card with a "continued" divider between parts.
+    expect(w.find(".answer__divider").text()).toContain("continued");
+    const earlierPart = w.get('[data-part="earlier"]');
+    const currentPart = w.get('[data-part="current"]');
+    expect(earlierPart.text()).toContain("Earlier partial prose.");
+    expect(currentPart.text()).toContain("Final complete prose.");
+
+    // Verification labels stay strictly on their own part (Not verified on part 1, Verified on part 2).
+    expect(earlierPart.get(".survey-mark").attributes("data-label")).toBe("not_verified");
+    expect(earlierPart.text()).toContain("Partial lacked handle.");
+    expect(currentPart.get(".survey-mark").attributes("data-label")).toBe("verified");
+    expect(currentPart.text()).toContain("Every figure traces to a result.");
+    expect(currentPart.text()).not.toContain("Not verified");
+
+    // Charts belong to their own part without duplication.
+    expect(earlierPart.findAll(".answer__figure")).toHaveLength(1);
+    expect(currentPart.findAll(".answer__figure")).toHaveLength(1);
+    const chartUrls = fetchMock.mock.calls.map((c) => String(c[0])).filter((u) => u.includes("/charts/"));
+    expect(chartUrls).toHaveLength(2);
+
+    // No Continue button or Still to do once complete.
+    expect(w.text()).not.toContain("Still to do");
+    expect(w.findAll("button").find((b) => b.text() === "Continue")).toBeUndefined();
+
+    // Feedback bar posts to the latest run id (run-2), only one bar.
+    expect(w.findAll(".feedback")).toHaveLength(1);
+    await w.find("button[data-rating=up]").trigger("click");
+    await w.find("form.feedback__form").trigger("submit");
+    await flushPromises();
+    const post = fetchMock.mock.calls.find((c) => String(c[0]).endsWith("/feedback"))!;
+    expect(JSON.parse(String((post[1] as RequestInit).body))).toMatchObject({ run_id: "run-2", rating: "up" });
+
+    // Reverse check: Verified on part 1 must not end up on Not verified part 2.
+    const rev = mountCard(
+      turn({
+        earlier: [{ answer: { ...part1, verification: ver, charts: [] }, runId: "run-1", trace: null }],
+        answer: { ...part2, verification: notVer, charts: [] },
+        runId: "run-2",
+      }),
+    );
+    await flushPromises();
+    expect(rev.get('[data-part="earlier"] .survey-mark').attributes("data-label")).toBe("verified");
+    expect(rev.get('[data-part="current"] .survey-mark').attributes("data-label")).toBe("not_verified");
+  });
+
+  it("stopping a continued run keeps the earlier part and offers Continue again; streaming hides Continue", async () => {
+    const part1 = answer({
+      narrative: "Part 1 kept.",
+      claims: [],
+      charts: [],
+      partial: true,
+      remaining: ["Finish step 2"],
+    });
+    const stoppedCard = mountCard(
+      turn({
+        earlier: [{ answer: part1, runId: "run-1", trace: null }],
+        answer: null,
+        interrupted: true,
+        stopped: true,
+        runId: null,
+      }),
+      { canContinue: true },
+    );
+    await flushPromises();
+    expect(stoppedCard.text()).toContain("Part 1 kept.");
+    expect(stoppedCard.find(".answer__divider").text()).toContain("continued");
+    expect(stoppedCard.find(".answer__label").text()).toBe("stopped");
+    expect(stoppedCard.text()).toContain("Still to do");
+    expect(stoppedCard.text()).toContain("Finish step 2");
+    const btn = stoppedCard.findAll("button").find((b) => b.text() === "Continue");
+    expect(btn).toBeDefined();
+    await btn!.trigger("click");
+    expect(stoppedCard.emitted("continue")).toHaveLength(1);
+
+    // Streaming mid-continued run (e.g. reload): earlier part + running part in one card, no Continue button.
+    const liveCard = mountCard(
+      turn({
+        earlier: [{ answer: part1, runId: "run-1", trace: null }],
+        answer: null,
+        interrupted: false,
+        runId: null,
+      }),
+      { streaming: true, canContinue: false, live: { kind: "narrative", text: "Part 2 streaming…" } },
+    );
+    await flushPromises();
+    expect(liveCard.text()).toContain("Part 1 kept.");
+    expect(liveCard.find(".answer__divider").text()).toContain("continued");
+    expect(liveCard.text()).toContain("Part 2 streaming…");
+    expect(liveCard.findAll("button").find((b) => b.text() === "Continue")).toBeUndefined();
+  });
+
+  it("AnswerCard and AnswerPart never use survey red in their styles", () => {
+    const cardSrc = readFileSync(join(WEB, "app/components/chat/AnswerCard.vue"), "utf8");
+    const partSrc = readFileSync(join(WEB, "app/components/chat/AnswerPart.vue"), "utf8");
+    expect(cardSrc).not.toMatch(/var\(--red\)/);
+    expect(partSrc).not.toMatch(/var\(--red\)/);
+  });
+
+  it("M5 & M6: pressing Continue does not remount part 1's charts or lose an opened Reveal, and keeps part 1's settled QuestionCard in part 1", async () => {
+    charts.c_fan = fixture("forecast_fan");
+    const q1 = [{ id: "q1", text: "Which metric?", type: "choice" as const, options: ["Trips", "Other"], required: true }];
+    const p1 = answer({
+      narrative: "Part 1 forecast.",
+      charts: ["c_fan"],
+      partial: true,
+      remaining: ["Compare segments"],
+    });
+    const w = mountCard(
+      turn({
+        asked: [{ questions: q1, answers: { q1: "Trips" } }],
+        answer: p1,
+        runId: "run-1",
+      }),
+      { canContinue: true, revealable: true },
+    );
+    await flushPromises();
+
+    // Open Reveal on Part 1's forecast chart before pressing Continue.
+    fetchMock.mockImplementation(async (url: string) => {
+      const u = String(url);
+      if (u.endsWith("/reveal")) return jsonResponse(200, { series: [] });
+      if (u.endsWith("/feedback")) return new Response(null, { status: 204 });
+      const id = u.split("?")[0]!.split("/").pop()!;
+      const body = charts[id];
+      return body ? jsonResponse(200, body) : jsonResponse(404, { error: `unknown chart ${id}`, hint: "" });
+    });
+    const revealBtn = w.get(".reveal__button");
+    await revealBtn.trigger("click");
+    await flushPromises();
+    expect(w.get('[data-part="reveal"]').attributes("data-state")).toBe("ready");
+
+    const chartCallsBefore = fetchMock.mock.calls.filter((c) => String(c[0]).includes("/charts/") && !String(c[0]).endsWith("/reveal")).length;
+    const chartElBefore = w.get(".chart-card").element;
+
+    // Now Continue starts: Part 1 moves to earlier, Part 2 streams.
+    await w.setProps({
+      turn: turn({
+        earlier: [{ answer: p1, runId: "run-1", trace: null, asked: [{ questions: q1, answers: { q1: "Trips" } }] }],
+        asked: [],
+        answer: null,
+        runId: null,
+      }),
+      streaming: true,
+      canContinue: false,
+    });
+    await flushPromises();
+
+    // Same ChartCard element kept, no second chart fetch, and Reveal stays open!
+    const chartCallsAfter = fetchMock.mock.calls.filter((c) => String(c[0]).includes("/charts/") && !String(c[0]).endsWith("/reveal")).length;
+    expect(chartCallsAfter).toBe(chartCallsBefore);
+    expect(w.get(".chart-card").element).toBe(chartElBefore);
+    expect(w.get('[data-part="reveal"]').attributes("data-state")).toBe("ready");
+
+    // Part 1's settled question stays inside [data-part="earlier"], NOT moved below the divider into current!
+    expect(w.get('[data-part="earlier"]').text()).toContain("Which metric?");
+    expect(w.get('[data-part="current"]').text()).not.toContain("Which metric?");
   });
 });
