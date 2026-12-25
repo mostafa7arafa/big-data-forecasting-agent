@@ -283,7 +283,8 @@ docs/              spec, plans, research, results
 - [x] **Plan B1: the agent in LangGraph Studio.** The analyst graph, tools, verification labels, background worker and a 50-question eval run as a LangSmith experiment
 - [x] **Plan B2: sandbox and compaction.** `run_python` in a locked-down Docker sandbox (no network, no capabilities, read-only root, only the run's own cutoff-bounded results mounted), an AST guard, a 20-case escape suite, and digest compaction of long chats. Eval: 73% on 55 questions (B1: 70% on 50), 5/5 Python questions Verified · off-model ([baseline](docs/results/agent-baseline.md))
 - [x] **Plan H1: the agentic harness.** The analyst rebuilt on deepagents: steering, questions, helpers, background work, budgets, workflow skills and a stricter verifier ([rulings](docs/superpowers/plans/2026-11-17-h1-followups.md))
-- [ ] **Plan W3: the harness in the dashboard.** Formatted answers, question cards, steer and queue tags, the live plan, continuing a partial answer
+- [x] **Plan W3a: the harness in the dashboard.** Formatted answers, question cards, steer and queue tags, the live plan, continuing a partial answer ([rulings and known limits](docs/superpowers/plans/2026-12-24-w3a-followups.md))
+- [ ] **Rest of W3.** Tabs in the right panel, a panel and thread rail that collapse, and progress of helper agents
 - [ ] **Plan V1: charts the agent draws.** Free-form Vega-Lite charts and tables with versions, then dashboards you build from saved charts
 - [ ] **Plan C: calibration and memory.** The agent drafts a new dataset's semantic layer from the profile, you approve it, and it remembers per user across sessions
 - [ ] **Plan D: evals at scale.** About 70 gold questions, agent-level cutoff replay, grounding checks, model comparisons, a second non-taxi dataset

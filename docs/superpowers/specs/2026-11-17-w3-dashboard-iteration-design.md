@@ -1,6 +1,6 @@
 # W3: dashboard iteration — design
 
-Status: accepted by the owner 2026-11-17 · branch `feat/web` · builds on H1 (`2026-11-17-h1-agentic-harness-design.md`) and the dashboard spec `2026-11-15-dashboard-design.md` (Survey Sheet, binding).
+Status: accepted by the owner 2026-11-17 · W3a (the agent in the chat) built 2026-12-25, the rest open · branch `feat/web` · builds on H1 (`2026-11-17-h1-agentic-harness-design.md`) and the dashboard spec `2026-11-15-dashboard-design.md` (Survey Sheet, binding).
 
 ## Intent
 

@@ -260,6 +260,13 @@ Small, quiet radii on interactive things only: 6px on buttons, toggles and list 
 - **Links:** water blue, underlined, http(s) only, opening in a new tab. When the link's text looks like another address, its real host follows in second ink.
 - **Red:** predicted values only, at 600, in any of these except code blocks. Bold is weight, never colour.
 
+### Answer card
+- **Plan:** a hairline box under the working line, "Plan" with done / total, one row per step: a tick, a water ring or an empty ring, the step in progress at 600. It never scrolls inside; it goes when the answer arrives.
+- **Question card:** a hairline box with 600 titles 6px above their options. One choice is a row of ink-hairline buttons, several are checkboxes, free text is an input. One question with one choice sends on the click. Skip is secondary. Once answered it stays, read-only, as question and answer.
+- **Partial answer:** "Still to do" behind a contour hairline, then a primary Continue button, on the last answer only and only while nothing runs.
+- **Continued answer:** the parts stay in one card under a "continued" rule, each with its own mark, reason, charts and SQL. The trace panel shows the same rule between runs; one unknown run makes the total unknown.
+- **Steers and queued questions:** a bubble with a small second-ink tag under it (steer pending, steered, queued); the outline is dashed while it is pending or queued.
+
 ### Verification mark (signature)
 - The benchmark triangle: filled with a paper dot for Verified, hollow with an ink dot for Verified · off-model, dashed and broken for Not verified (second ink). Uppercase mark text beside it; the reason is its accessible name and is printed beneath.
 
