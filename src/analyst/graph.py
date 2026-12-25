@@ -126,7 +126,7 @@ RETRY_TEXT = (
     "number, hedge and cite facts for causes, and give a claim without evidence "
     "the handle or the fact or quirk id it rests on, never an unrelated one; "
     "otherwise remove it or state it in the narrative. Write quantities in digits "
-    '("12%", "2.1 times").'
+    '("12%", "2.1 times"). Put each table figure beside its own row.'
 )
 
 LABEL_CHIPS = {

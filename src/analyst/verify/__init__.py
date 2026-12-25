@@ -17,6 +17,7 @@ from analyst.verify.numbers import (
     extract_numbers,
     matches,
 )
+from analyst.verify.rows import check_table_rows
 from analyst.verify.trace import (
     HandleInfo,
     collect_handles,
@@ -32,6 +33,7 @@ __all__ = [
     "StatedNumber",
     "allowed_fact_ids",
     "causal_sentences",
+    "check_table_rows",
     "collect_artifacts",
     "collect_handles",
     "extract_label_values",

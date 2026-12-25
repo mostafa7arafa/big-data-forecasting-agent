@@ -3,7 +3,7 @@
 import math
 import re
 from dataclasses import dataclass, field, replace
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, DecimalException
 
 _SCALES = {
     "k": 1e3,
@@ -549,23 +549,38 @@ def matches(stated: StatedNumber, actual: float) -> bool:
     also matches a negative actual ("fell 3.0%"). Full integers must match
     exactly.
     """
-    if actual is None or not math.isfinite(actual):
+    if (
+        actual is None
+        or not math.isfinite(actual)
+        or not math.isfinite(stated.value)
+        or not math.isfinite(stated.scale)
+    ):
         return False
     bases = [actual]
     if stated.percent and abs(actual) <= 1.5:
         bases.append(actual * 100)
     if stated.value > 0:
         bases += [-b for b in bases]
-    target = Decimal(repr(float(stated.value)))
+    try:
+        target = Decimal(repr(float(stated.value)))
+    except (DecimalException, ValueError, OverflowError):
+        return False
     for base in bases:
         scaled = base / stated.scale
-        if _round(scaled, stated.decimals) == target:
-            return True
+        if not math.isfinite(scaled):
+            continue
+        try:
+            if _round(scaled, stated.decimals) == target:
+                return True
+        except (DecimalException, ValueError, OverflowError):
+            continue
     return False
 
 
 def intervals(stated: StatedNumber) -> list[tuple[float, float]]:
     """Closed intervals of actual values that could match (a pre-filter for matches)."""
+    if not math.isfinite(stated.value) or not math.isfinite(stated.scale):
+        return []
     half = 0.5 * 10**-stated.decimals
     spans = [(stated.value - half, stated.value + half)]
     if stated.value > 0:
@@ -573,6 +588,8 @@ def intervals(stated: StatedNumber) -> list[tuple[float, float]]:
     out = []
     for lo, hi in spans:
         lo, hi = lo * stated.scale, hi * stated.scale
+        if not (math.isfinite(lo) and math.isfinite(hi)):
+            continue
         pad = 1e-9 * max(1.0, abs(lo), abs(hi))
         out.append((lo - pad, hi + pad))
         if stated.percent:

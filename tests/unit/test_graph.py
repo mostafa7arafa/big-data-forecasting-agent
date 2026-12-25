@@ -1029,6 +1029,7 @@ def test_retry_text_covers_handles_causes_and_evidenceless_claims():
         "give a claim without evidence the handle or the fact or quirk id it rests on, "
         "never an unrelated one; otherwise remove it or state it in the narrative."
     ) in RETRY_TEXT
+    assert "Put each table figure beside its own row." in RETRY_TEXT
 
 
 # --- a failed verify retry keeps the first answer ---------------------------------

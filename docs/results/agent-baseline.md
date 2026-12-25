@@ -265,3 +265,16 @@ Small live samples, GPT-6 Luna, "before" is the prompt of `6f77dcf`:
 - **Cost of the rules:** 18 questions, three rounds each, old and new prompt at the same time: median 14.6 s against 13.6 s, mean output 1,619 tokens against 1,462.
 - **The rule's two examples resemble three of the five cases in the first row.** Those went from 3/9 to 7/9, the other two from 3/6 to 5/6.
 - **The conversation that showed the bug** (forecast, steer to Manhattan, queued follow-up, a stopped question, then "How many trips were there in May 2026?") was rerun twice in the browser: 4.09M both times, for the whole dataset.
+
+## Verified checks table rows, 2026-12-25
+
+The verifier now also checks that a figure in a Markdown table sits on its own row (`src/analyst/verify/rows.py`). It speaks only on strong evidence, because a correct answer that loses its label is worse than a missed mistake.
+
+| Check | Result |
+|---|---:|
+| Saved eval answers it rejects, of 309 (63 with a table) | 0 |
+| Two rows' figures swapped on purpose in those tables: noticed | 82 of 122 columns |
+| Live eval, GPT-6 Luna, one round: correct | 46/55 |
+| Answers with a table in that round that it rejected, of 17 | 0 |
+
+It does not cover lists and sentences, tables keyed by hour, rank or id, or a whole column shifted by one period.

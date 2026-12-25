@@ -22,6 +22,7 @@ from analyst.verify.numbers import (
     matches,
     window_count_matches,
 )
+from analyst.verify.rows import check_table_rows
 from analyst.verify.trace import (
     HandleInfo,
     direct_handles,
@@ -717,6 +718,11 @@ def verify_answer(
     for claim, evidence in zip(answer.claims, check.evidence, strict=True):
         _check_claim_values(check, claim, evidence)
     _check_prose(check, answer)
+    check.problems += check_table_rows(
+        answer.narrative,
+        [h.handle_id for h in check.everything],
+        store,
+    )
     if not answer.claims:
         # Numbers stated but nothing cited: never verified.
         check.problems.insert(0, "no evidence cited")
