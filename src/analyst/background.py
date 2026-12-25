@@ -17,6 +17,7 @@ woken by a task's notification is narrowed to them.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import replace
@@ -51,9 +52,12 @@ __all__ = [
     "WorkerContext",
     "format_context_header",
     "is_background_notification",
+    "message_field",
+    "notification_task_id",
     "parse_context_header",
     "resolve_worker_context",
     "task_context_for_notification",
+    "worker_report",
 ]
 
 WORKER = AsyncSubAgent(
@@ -71,6 +75,11 @@ ASYNC_TASK_TOOL_NAMES: frozenset[str] = frozenset(
     t.name for t in AsyncSubAgentMiddleware(async_subagents=[WORKER]).tools
 )
 START_TOOL = "start_async_task"
+_CHECK_TOOL = "check_async_task"
+_RUNNING_STATUSES = frozenset({"running", "pending"})
+_STILL_RUNNING_REPLY = (
+    "Still running. Its result arrives by itself; finish your answer now."
+)
 
 # --- notifications -----------------------------------------------------------
 
@@ -80,7 +89,8 @@ _SOURCE_KEYS = ("lc_source", "source")
 _DEPRECATED_NOTIFICATION_KEY = "deepagents_notification"
 
 
-def _get(message: object, name: str) -> Any:
+def message_field(message: object, name: str) -> Any:
+    """``name`` on a message object, or on its dict form."""
     if isinstance(message, Mapping):
         return message.get(name)
     return getattr(message, name, None)
@@ -95,7 +105,7 @@ def is_background_notification(message: object) -> bool:
     authorizes anything (cited handles must still exist in the result store).
     """
     for location in ("additional_kwargs", "response_metadata", "metadata"):
-        meta = _get(message, location)
+        meta = message_field(message, location)
         if not isinstance(meta, Mapping):
             continue
         if any(meta.get(key) == NOTIFICATION_SOURCE for key in _SOURCE_KEYS):
@@ -105,6 +115,45 @@ def is_background_notification(message: object) -> bool:
         ):
             return True
     return False
+
+
+def _text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            part if isinstance(part, str) else str(part.get("text", ""))
+            for part in content
+            if isinstance(part, str | dict)
+        )
+    return ""
+
+
+def worker_report(message: object) -> str | None:
+    """The report text a finished task gave the analyst, or ``None``.
+
+    It arrives as a notification, or as the result of a ``check_async_task``
+    call: JSON with the report in ``result``, or for a report with media the
+    status JSON followed by the report's own blocks.
+    """
+    content = message_field(message, "content")
+    if is_background_notification(message):
+        return _text(content)
+    if (
+        message_field(message, "type") != "tool"
+        or message_field(message, "name") != _CHECK_TOOL
+        or message_field(message, "status") == "error"
+    ):
+        return None
+    blocks = content if isinstance(content, list) else [content]
+    try:
+        data = json.loads(_text(blocks[:1]))
+    except ValueError:
+        return None
+    if not isinstance(data, Mapping) or data.get("status") != "success":
+        return None
+    result = data.get("result")
+    return result if isinstance(result, str) else _text(blocks[1:])
 
 
 # --- context header ----------------------------------------------------------
@@ -207,12 +256,16 @@ def _merge_contexts(
 
 
 class GuardState(AgentState):
-    #: task id -> {"dataset", "cutoff"} the task was started under.
+    #: task id -> {"dataset", "cutoff"} the task was started under, plus the
+    #: "question_message_id" it was started for.
     background_contexts: NotRequired[Annotated[dict[str, Any], _merge_contexts]]
+    #: message id of the question this run answers.
+    run_question_id: NotRequired[str | None]
 
 
-def _event_task_id(message: object) -> str | None:
-    meta = _get(message, "additional_kwargs")
+def notification_task_id(message: object) -> str | None:
+    """The id of the task a notification reports on."""
+    meta = message_field(message, "additional_kwargs")
     if not isinstance(meta, Mapping):
         return None
     for key in ("lc_data", _DEPRECATED_NOTIFICATION_KEY):
@@ -233,7 +286,7 @@ def task_context_for_notification(
     contexts = {k: v for k, v in (contexts or {}).items() if isinstance(v, Mapping)}
     if not contexts:
         return None
-    task_id = _event_task_id(message)
+    task_id = notification_task_id(message)
     if task_id in contexts:
         return dict(contexts[task_id])
     return dict(
@@ -256,8 +309,8 @@ class BackgroundGuard(AgentMiddleware):
       thread's newest run ended and the thread is idle. A failed check holds
       the slot.
     - Otherwise the run's context header is prepended to the task description
-      (any header the model wrote is removed first), and the task's dataset and
-      cutoff are recorded in state ``background_contexts``.
+      (any header the model wrote is removed first), and the task's dataset,
+      cutoff and question are recorded in state ``background_contexts``.
     """
 
     state_schema = GuardState
@@ -382,23 +435,100 @@ class BackgroundGuard(AgentMiddleware):
 
     @staticmethod
     def _record(request: ToolCallRequest, result: Any) -> Any:
-        """Add the started task's dataset and cutoff to the tool's state update."""
+        """Add the started task's dataset, cutoff and question to the state update."""
         if not isinstance(result, Command) or not isinstance(result.update, Mapping):
             return result
         started = result.update.get("async_tasks")
         if not isinstance(started, Mapping) or not started:
             return result
         ctx = request.runtime.context
-        recorded = {
-            task_id: {
-                "dataset": ctx.dataset,
-                "cutoff": ctx.cutoff.isoformat() if ctx.cutoff else None,
-            }
-            for task_id in started
+        state = request.state if isinstance(request.state, Mapping) else {}
+        record: dict[str, Any] = {
+            "dataset": ctx.dataset,
+            "cutoff": ctx.cutoff.isoformat() if ctx.cutoff else None,
         }
+        if question_id := state.get("run_question_id"):
+            record["question_message_id"] = question_id
+        recorded = {task_id: dict(record) for task_id in started}
         return replace(
             result, update={**result.update, "background_contexts": recorded}
         )
+
+    @staticmethod
+    def _already_checked(request: ToolCallRequest) -> bool:
+        task_id = (request.tool_call.get("args") or {}).get("task_id")
+        if not isinstance(task_id, str) or not task_id:
+            return False
+        state = request.state if isinstance(request.state, Mapping) else {}
+        messages = state.get("messages") or []
+        if not messages:
+            return False
+        from analyst.turns import run_start_index
+
+        start = run_start_index(messages)
+        call_id = request.tool_call.get("id")
+        for message in messages[start:]:
+            if not isinstance(message, AIMessage):
+                continue
+            for tc in getattr(message, "tool_calls", None) or ():
+                if tc.get("id") == call_id:
+                    return False
+                if (
+                    tc.get("name") == _CHECK_TOOL
+                    and (tc.get("args") or {}).get("task_id") == task_id
+                ):
+                    return True
+        return False
+
+    @staticmethod
+    def _tool_message_status(msg: ToolMessage) -> str | None:
+        if not isinstance(msg.content, str):
+            return None
+        try:
+            data = json.loads(msg.content)
+        except ValueError:
+            return None
+        if isinstance(data, Mapping) and isinstance(data.get("status"), str):
+            return data["status"]
+        return None
+
+    @classmethod
+    def _result_status(cls, result: Any, task_id: str | None) -> str | None:
+        if isinstance(result, Command) and isinstance(result.update, Mapping):
+            tasks = result.update.get("async_tasks")
+            if isinstance(tasks, Mapping) and task_id in tasks:
+                task = tasks[task_id]
+                if isinstance(task, Mapping) and isinstance(task.get("status"), str):
+                    return task["status"]
+            for msg in result.update.get("messages") or ():
+                if isinstance(msg, ToolMessage):
+                    return cls._tool_message_status(msg)
+            return None
+        if isinstance(result, ToolMessage):
+            return cls._tool_message_status(result)
+        return None
+
+    def _finish_check(
+        self, request: ToolCallRequest, result: Any, *, repeated: bool
+    ) -> Any:
+        if not repeated:
+            return result
+        task_id = (request.tool_call.get("args") or {}).get("task_id")
+        if self._result_status(result, task_id) not in _RUNNING_STATUSES:
+            return result
+        if isinstance(result, Command) and isinstance(result.update, Mapping):
+            msgs = result.update.get("messages")
+            if isinstance(msgs, list):
+                replaced = [
+                    m.model_copy(update={"content": _STILL_RUNNING_REPLY})
+                    if isinstance(m, ToolMessage)
+                    else m
+                    for m in msgs
+                ]
+                return replace(result, update={**result.update, "messages": replaced})
+        if isinstance(result, ToolMessage):
+            return result.model_copy(update={"content": _STILL_RUNNING_REPLY})
+        return result
 
     def wrap_tool_call(
         self,
@@ -409,6 +539,9 @@ class BackgroundGuard(AgentMiddleware):
             return handler(request)
         if refused := self._refuse_off(request):
             return refused
+        if request.tool_call["name"] == _CHECK_TOOL:
+            repeated = self._already_checked(request)
+            return self._finish_check(request, handler(request), repeated=repeated)
         if request.tool_call["name"] != START_TOOL:
             return handler(request)
         prepared = self._prepare(request, self._occupied(request))
@@ -425,6 +558,9 @@ class BackgroundGuard(AgentMiddleware):
             return await handler(request)
         if refused := self._refuse_off(request):
             return refused
+        if request.tool_call["name"] == _CHECK_TOOL:
+            repeated = self._already_checked(request)
+            return self._finish_check(request, await handler(request), repeated=repeated)
         if request.tool_call["name"] != START_TOOL:
             return await handler(request)
         prepared = self._prepare(request, await self._aoccupied(request))
@@ -455,8 +591,8 @@ class WorkerState(AgentState):
 
 def _first_human_text(messages: Iterable[Any]) -> str | None:
     for message in messages:
-        if isinstance(message, HumanMessage) or _get(message, "type") == "human":
-            content = _get(message, "content")
+        if isinstance(message, HumanMessage) or message_field(message, "type") == "human":
+            content = message_field(message, "content")
             if isinstance(content, str):
                 return content
             if isinstance(content, list):

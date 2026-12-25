@@ -93,8 +93,12 @@ def run_dry(rows: list[dict], model: str | None, reps: int = 1) -> None:
         for r in batch:
             failed = [x["key"] for x in r["results"] if x["score"] is False]
             error = r["outputs"].get("error")
+            asked_qs = r["outputs"].get("ask_questions") or []
+            detail = error or ",".join(failed)
+            if r["outputs"].get("asked") and asked_qs and not r["passed"]:
+                detail = f"{detail} (asked: {'; '.join(asked_qs)})" if detail else f"asked: {'; '.join(asked_qs)}"
             tag = f" rep {rep}/{reps}" if reps > 1 else ""
-            print(f"{r['id']}{tag} {r['category']:<10} {'PASS' if r['passed'] else 'FAIL'} {error or ','.join(failed)}")
+            print(f"{r['id']}{tag} {r['category']:<10} {'PASS' if r['passed'] else 'FAIL'} {detail}")
         results.extend(batch)
     print("\n" + format_summary(summarize(results)))
 
@@ -139,6 +143,7 @@ async def run_experiment(rows: list[dict], args: argparse.Namespace) -> None:
                 "results": scored,
                 "outputs": item["run"].outputs or {},
                 "passed": by_key.get("passed", {}).get("score") is True,
+                "passed_strict": by_key.get("passed_strict", {}).get("score") is True,
             }
         )
     print(f"dataset tag: {tag}; experiment prefix: {prefix}")

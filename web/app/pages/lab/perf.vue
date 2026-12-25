@@ -1,0 +1,309 @@
+<script setup lang="ts">
+// Performance harness (Plan W2 Tasks 1 and 10). Lab only. Three modes:
+//
+//   /lab/perf?renderer=line&points=<n>   the real Line renderer
+//   /lab/perf?renderer=fan&points=<n>    the real ForecastFan renderer (n history points)
+//   /lab/perf?thread=<n>                 n ChartCards from the payload fixtures, mixed kinds,
+//                                        in a panel that scrolls (as the chat column does)
+//
+// Renderer modes build a payload of the chart contract in memory (ISO-string x, as the
+// server sends it: a seeded random walk on a minute axis) and record in window.__perf:
+//   genMs     payload generation (not part of the render budget)
+//   renderMs  from handing the payload to the renderer to its first completed draw,
+//             closed by a 1-pixel readback so queued raster work counts. It includes
+//             what the renderer does to a payload: ISO parsing, alignment, the fan's
+//             layers, uPlot's build and draw.
+// Pan and zoom go through the renderer's own input handlers (ctrl+wheel zoom,
+// shift+wheel pan, double-click full extent); __perf.startFrames()/stopFrames() count
+// requestAnimationFrame frames and the renderer's draws over a scripted sequence
+// (tests/e2e/perf.spec.ts). Thread mode is driven by tests/e2e/scroll.spec.ts.
+// The Task 1 spike drew raw uPlot and webgl-plot here; its numbers are kept in
+// docs/superpowers/plans/2026-11-15-plan-w2-followups.md.
+import { onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
+import Line from "../../components/charts/renderers/Line.vue";
+import ForecastFan from "../../components/charts/renderers/ForecastFan.vue";
+import ChartCard from "../../components/charts/ChartCard.vue";
+import type { FanData, LineData } from "../../lib/payload";
+import { rememberGeometry } from "../../lib/geo";
+
+interface FrameStats {
+  frames: number;
+  redraws: number;
+  ms: number;
+  fps: number;
+  maxGapMs: number;
+}
+
+interface PerfRecord {
+  renderer: string;
+  points: number;
+  genMs: number;
+  renderMs: number | null;
+  ready: boolean;
+  draws: () => number;
+  startFrames: () => void;
+  stopFrames: () => FrameStats;
+}
+
+declare global {
+  interface Window {
+    __perf?: PerfRecord;
+  }
+}
+
+const labEnabled = Boolean(useRuntimeConfig().public.lab);
+const route = useRoute();
+const threadParam = Number(route.query.thread ?? NaN);
+const threadCount = Number.isFinite(threadParam) && threadParam > 0 ? Math.min(200, Math.floor(threadParam)) : 0;
+const rendererKind = route.query.renderer === "fan" ? "fan" : "line";
+const pointsParam = Number(route.query.points ?? 100_000);
+const pointCount = Number.isFinite(pointsParam) && pointsParam >= 2 ? Math.floor(pointsParam) : 100_000;
+
+const HEIGHT = 360;
+const START_MS = Date.UTC(2023, 10, 14, 22, 13, 0); // fixed origin so runs are identical
+const STEP_MS = 60_000;
+const HORIZON = 120; // forecast steps after the history (fan mode)
+
+// mulberry32: small, fast, seeded.
+function rng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const iso = (ms: number) => new Date(ms).toISOString().slice(0, 19);
+
+function walk(n: number): { x: string[]; y: number[] } {
+  const next = rng(20261115);
+  const x = new Array<string>(n);
+  const y = new Array<number>(n);
+  let v = 1000;
+  for (let i = 0; i < n; i++) {
+    x[i] = iso(START_MS + i * STEP_MS);
+    v += next() - 0.5;
+    y[i] = v;
+  }
+  return { x, y };
+}
+
+function linePayload(n: number): LineData {
+  const { x, y } = walk(n);
+  return { series: [{ name: "value", x, y }] };
+}
+
+function fanPayload(n: number): FanData {
+  const h = walk(n);
+  const last = h.y[n - 1]!;
+  const fx: string[] = [];
+  const yhat: number[] = [];
+  const lo80: number[] = [];
+  const hi80: number[] = [];
+  const lo95: number[] = [];
+  const hi95: number[] = [];
+  for (let i = 1; i <= HORIZON; i++) {
+    fx.push(iso(START_MS + (n - 1 + i) * STEP_MS));
+    const s = Math.sqrt(i) * 0.6;
+    yhat.push(last);
+    lo80.push(last - 1.28 * s);
+    hi80.push(last + 1.28 * s);
+    lo95.push(last - 1.96 * s);
+    hi95.push(last + 1.96 * s);
+  }
+  return {
+    series_id: "perf",
+    history: h,
+    forecast: { x: fx, yhat, lo_80: lo80, hi_80: hi80, lo_95: lo95, hi_95: hi95 },
+    origin: h.x[n - 1]!,
+    last_year: null,
+    baseline: null,
+    replay: null,
+    model: null,
+    scorecard: { mase: null, relative_mae: null, coverage_80: null, coverage_95: null },
+  } as unknown as FanData;
+}
+
+// --- renderer modes -------------------------------------------------------------
+const lineData = shallowRef<LineData | null>(null);
+const fanData = shallowRef<FanData | null>(null);
+const host = ref<HTMLDivElement | null>(null);
+const status = ref("rendering…");
+
+let rafId = 0;
+let counting = false;
+let frames = 0;
+let draws = 0;
+let drawsAtStart = 0;
+let countStart = 0;
+let lastFrameAt = 0;
+let maxGapMs = 0;
+let firstDraw: ((at: number) => void) | null = null;
+
+function frameLoop(now: number): void {
+  if (counting) {
+    frames++;
+    if (lastFrameAt > 0) maxGapMs = Math.max(maxGapMs, now - lastFrameAt);
+    lastFrameAt = now;
+  }
+  rafId = requestAnimationFrame(frameLoop);
+}
+
+function onDrawn(): void {
+  draws++;
+  if (firstDraw) {
+    const resolve = firstDraw;
+    firstDraw = null;
+    host.value?.querySelector("canvas")?.getContext("2d")?.getImageData(0, 0, 1, 1); // flush queued raster work
+    resolve(performance.now());
+  }
+}
+
+async function runRenderer(): Promise<void> {
+  const g0 = performance.now();
+  const payload = rendererKind === "fan" ? fanPayload(pointCount) : linePayload(pointCount);
+  const genMs = performance.now() - g0;
+  const record: PerfRecord = {
+    renderer: rendererKind,
+    points: pointCount,
+    genMs,
+    renderMs: null,
+    ready: false,
+    draws: () => draws,
+    startFrames: () => {
+      frames = 0;
+      maxGapMs = 0;
+      lastFrameAt = 0;
+      drawsAtStart = draws;
+      counting = true;
+      countStart = performance.now();
+    },
+    stopFrames: () => {
+      counting = false;
+      const ms = performance.now() - countStart;
+      return { frames, redraws: draws - drawsAtStart, ms, fps: (frames * 1000) / ms, maxGapMs };
+    },
+  };
+  window.__perf = record;
+  // Let the generation's garbage settle before the clock starts.
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  const drawn = new Promise<number>((r) => (firstDraw = r));
+  const t0 = performance.now();
+  if (rendererKind === "fan") fanData.value = payload as FanData;
+  else lineData.value = payload as LineData;
+  record.renderMs = (await drawn) - t0;
+  record.ready = true;
+  status.value = `${rendererKind}: ${pointCount.toLocaleString("en-US")} points, first draw ${record.renderMs.toFixed(1)} ms`;
+  rafId = requestAnimationFrame(frameLoop);
+}
+
+// --- thread mode ----------------------------------------------------------------
+const THREAD_KINDS = [
+  "line", "forecast_fan", "bar", "heatmap", "small_multiples", "area",
+  "map", "scatter", "histogram", "kpi", "box",
+] as const;
+const thread = shallowRef<{ key: string; payload: unknown }[] | null>(null);
+
+function square(x: number, name: string) {
+  return {
+    type: "Feature" as const,
+    properties: { area: name },
+    geometry: { type: "Polygon" as const, coordinates: [[[x, 0], [x, 1], [x + 1, 1], [x + 1, 0], [x, 0]]] },
+  };
+}
+
+async function runThread(): Promise<void> {
+  const loaders = import.meta.glob<Record<string, unknown>>("../../../../tests/fixtures/charts/*.json", { import: "default" });
+  const fixtures: Record<string, Record<string, unknown>> = {};
+  for (const [path, load] of Object.entries(loaders)) fixtures[path.split("/").pop()!.replace(/\.json$/, "")] = await load();
+  rememberGeometry("demo", "areas", { type: "FeatureCollection", features: [square(0, "A"), square(2, "B"), square(4, "C")] });
+  const kpiTrend = JSON.parse(JSON.stringify(fixtures.kpi)) as Record<string, any>;
+  const s = (fixtures.line as any).data.series[0];
+  kpiTrend.data.trend = { x: s.x, y: s.y };
+  const items: { key: string; payload: unknown }[] = [];
+  for (let i = 0; i < threadCount; i++) {
+    const kind = THREAD_KINDS[i % THREAD_KINDS.length]!;
+    const p = kind === "kpi" ? kpiTrend : fixtures[kind];
+    items.push({ key: `${i}-${kind}`, payload: { ...p, title: `${i + 1}. ${(p as { title: string }).title}` } });
+  }
+  thread.value = items;
+}
+
+onMounted(() => {
+  if (!labEnabled) return;
+  if (threadCount) void runThread();
+  else void runRenderer();
+});
+
+onBeforeUnmount(() => {
+  cancelAnimationFrame(rafId);
+  delete window.__perf;
+});
+</script>
+
+<template>
+  <main v-if="labEnabled && threadCount" class="lab-thread" data-testid="thread">
+    <header class="lab-thread__head">
+      <h1>Thread of {{ threadCount }} charts</h1>
+      <p class="label">illustrative data — the backend's payload fixtures, repeated</p>
+    </header>
+    <!-- Scrolls in its own panel, as the workspace's chat column does. -->
+    <div class="lab-thread__scroller" data-testid="thread-scroller">
+      <div class="lab-thread__column">
+        <article v-for="item in thread ?? []" :key="item.key" class="lab-thread__answer">
+          <ChartCard :payload="item.payload" />
+        </article>
+      </div>
+    </div>
+  </main>
+  <main v-else-if="labEnabled" class="lab-perf">
+    <h1>Renderer perf</h1>
+    <p class="label">illustrative data — a seeded random walk generated in the browser</p>
+    <div ref="host" class="chart-host" data-testid="chart-host">
+      <Line v-if="lineData" :data="lineData" :height="HEIGHT" zoomable @drawn="onDrawn" />
+      <ForecastFan v-else-if="fanData" :data="fanData" :height="HEIGHT" @drawn="onDrawn" />
+    </div>
+    <p class="status" data-testid="status">{{ status }}</p>
+  </main>
+  <main v-else class="lab-disabled" data-testid="lab-disabled">
+    <h1>404</h1>
+    <p>Lab disabled. Set NUXT_PUBLIC_LAB=1 to open lab pages.</p>
+  </main>
+</template>
+
+<style scoped>
+.lab-perf,
+.lab-thread,
+.lab-disabled {
+  padding: 24px;
+  background: var(--paper);
+  color: var(--ink);
+}
+.label {
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.chart-host {
+  width: 960px;
+  min-height: 360px;
+  user-select: none;
+}
+.lab-thread {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 0;
+}
+.lab-thread__head { flex: none; padding-bottom: 12px; }
+.lab-thread__scroller { flex: 1; min-height: 0; overflow-y: auto; }
+.lab-thread__column {
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+  max-width: 760px;
+  margin: 16px auto 0;
+}
+</style>

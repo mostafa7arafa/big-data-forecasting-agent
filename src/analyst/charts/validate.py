@@ -194,7 +194,7 @@ def _require_series_id(
     series_id: str,
     card: SummaryCard,
 ) -> None:
-    id_col = str(card.meta.get("id_col", "unique_id"))
+    id_col = "unique_id"
     if id_col not in {name for name, _ in card.columns}:
         raise InvalidRequestError(
             f"forecast handle {handle_id} has no id column {id_col!r}",

@@ -27,7 +27,6 @@ from tests.unit.test_graph import (  # noqa: F401  (events_service is an autouse
     call,
     cite_total,
     events_service,
-    no_plan,
     tool_turn,
 )
 
@@ -48,7 +47,7 @@ def test_example_id_stable():
 
 
 def test_run_case_with_scripted_model():
-    graph = scripted_graph(no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_total)
+    graph = scripted_graph(tool_turn(call("query_metrics", COUNT, "c1")), cite_total)
     out = asyncio.run(run_case(ROW, model=None, graph=graph))
     assert {"answer", "verification", "tools", "handles"} <= set(out)
     assert out["verification"]["label"] == "verified"
@@ -144,7 +143,7 @@ def test_evaluators_return_langsmith_results():
 
 def test_run_local_and_summarize():
     def graph_for():
-        return scripted_graph(no_plan(), tool_turn(call("query_metrics", COUNT, "c1")), cite_total)
+        return scripted_graph(tool_turn(call("query_metrics", COUNT, "c1")), cite_total)
 
     cases = [{**ROW, "id": "x001"}, {**ROW, "id": "x002"}]
     graphs = iter([graph_for(), graph_for()])
@@ -327,8 +326,256 @@ def test_run_case_thread_id_reaches_run_python_sandbox(monkeypatch):
     from langchain_core.messages import AIMessage
 
     graph = scripted_graph(
-        no_plan(), tool_turn(call("run_python", {"code": "print(1)"}, "p1")),
+        tool_turn(call("run_python", {"code": "print(1)"}, "p1")),
         AIMessage("Nothing to compute."),
     )
     asyncio.run(run_case(ROW, model=None, graph=graph))
     assert got and got[0].startswith("eval-x001-") and closed == [got[0]]
+
+
+# --- Plan H1, Task 11 Part B -----------------------------------------------
+
+
+def test_run_case_cost_from_run_trace_includes_helper_and_preserves_unknown():
+    """Task 11 B1: usage/cost comes from RunTrace (including helper steps); unknown stays None."""
+    from datetime import UTC
+
+    from analyst.state import Answer, Claim, Verification
+    from analyst.trace import RunTrace, StepTrace
+
+    now = datetime(2026, 11, 20, tzinfo=UTC)
+    parent_step = StepTrace(
+        id="s1",
+        kind="model",
+        name="openai:gpt-6-luna",
+        started_at=now,
+        ended_at=now,
+        status="ok",
+        tokens_in=1000,
+        tokens_out=200,
+        cost_usd=0.0020,
+    )
+    helper_step = StepTrace(
+        id="s2",
+        kind="model",
+        name="helper:openai:gpt-6-luna",
+        started_at=now,
+        ended_at=now,
+        status="ok",
+        tokens_in=500,
+        tokens_out=100,
+        cost_usd=0.0015,
+    )
+    trace_with_helper = RunTrace(
+        run_id="r1",
+        model="openai:gpt-6-luna",
+        started_at=now,
+        ended_at=now,
+        ttft_s=0.1,
+        total_s=1.0,
+        steps=[parent_step, helper_step],
+        tokens_in=1500,
+        tokens_out=300,
+        tokens_cached=0,
+        cost_usd=0.0035,
+        context_tokens=1000,
+        context_window=128000,
+        compaction_trigger=60000,
+    )
+    unpriced_trace = trace_with_helper.model_copy(
+        update={
+            "steps": [parent_step, helper_step.model_copy(update={"cost_usd": None})],
+            "cost_usd": None,
+        }
+    )
+
+    class FakeGraph:
+        def __init__(self, trace: RunTrace):
+            self._trace = trace
+
+        async def ainvoke(self, state, *, context=None, config=None):
+            # Parent AIMessage reports ONLY parent usage (missing helper cost).
+            ai = __import__("langchain_core.messages", fromlist=["AIMessage"]).AIMessage(
+                "Done.",
+                usage_metadata={
+                    "input_tokens": 1000,
+                    "output_tokens": 200,
+                    "total_tokens": 1200,
+                    "total_cost": 0.0020,
+                },
+            )
+            ver = Verification(label="verified", reason="ok")
+            ans = Answer(narrative="Done.", claims=[Claim(text="ok", type="descriptive", handles=[])], verification=ver)
+            return {
+                "messages": [*state["messages"], ai],
+                "answer": ans,
+                "verification": ver,
+                "trace": [self._trace.model_dump(mode="json")],
+            }
+
+    out = asyncio.run(run_case(ROW, model=None, graph=FakeGraph(trace_with_helper)))
+    assert out["usage"]["cost"] == pytest.approx(0.0035)
+    assert out["usage"]["cost"] > 0.0020
+    assert out["usage"]["input_tokens"] == 1500
+    assert out["usage"]["output_tokens"] == 300
+
+    out_unknown = asyncio.run(run_case(ROW, model=None, graph=FakeGraph(unpriced_trace)))
+    assert out_unknown["usage"]["cost"] is None
+    summary = summarize([{"id": "x001", "category": "lookup", "passed": True, "results": [], "outputs": out_unknown}])
+    assert summary["mean_cost_usd"] is None
+    assert "Cost per question: n/a" in format_summary(summary)
+
+
+def test_interrupt_marks_asked():
+    """Task 11 B5: ask_user interrupt ends run_case with asked=True, question text, no exception."""
+    from tests.unit.test_ask_user import CHOICE_QUESTION
+
+    graph = scripted_graph(
+        tool_turn(call("ask_user", {"questions": [CHOICE_QUESTION]}, "ask1"))
+    )
+    out = asyncio.run(run_case(ROW, model=None, graph=graph))
+    assert "error" not in out
+    assert out["asked"] is True
+    assert out["ask_questions"] == ["Which measure do you want?"]
+
+    # On an original (non-ambiguous) row, asking fails the row with question text recorded.
+    results = [g(out, ROW) for g in GRADERS]
+    assert not passed(results)
+    asked_res = next(r for r in results if r["key"] == "asked")
+    assert asked_res["score"] is False
+    assert "Which measure do you want?" in asked_res["comment"]
+
+
+def test_ambiguous_rows_pass_only_when_asked():
+    """Task 11 B3: ambiguous rows pass iff asked, and stay separate from original 55-row totals."""
+    from evals.graders.agent import passed_strict
+
+    amb_row = {
+        **ROW,
+        "id": "a056",
+        "category": "ambiguous",
+        "expected_ask": True,
+        "expected_tools": [],
+        "expected_label": None,
+        "key_values": [],
+        "gold_check": [],
+    }
+    asked_out = {"asked": True, "ask_questions": ["Which measure?"], "answer": {}, "tools": [], "handles": {}}
+    answered_out = {
+        "asked": False,
+        "ask_questions": [],
+        "answer": {"narrative": "Trips were 10.", "claims": []},
+        "verification": {"label": "verified", "reason": "ok"},
+        "tools": ["query_metrics"],
+        "handles": {},
+    }
+    res_asked = [g(asked_out, amb_row) for g in GRADERS]
+    res_answered = [g(answered_out, amb_row) for g in GRADERS]
+    assert passed(res_asked) is True
+    assert passed(res_answered) is False
+
+    # Summarize separates ambiguous from original rows and reports both normal and strict totals.
+    orig_ref = {**ROW, "key_values": [{"value": 19.268123456, "label": "avg", "unit": "value"}]}
+    orig_rounded = {
+        "asked": False,
+        "ask_questions": [],
+        "answer": {
+            "narrative": "Average was about nineteen.",
+            "claims": [{"text": "avg", "type": "descriptive", "values": [19.27], "handles": []}],
+        },
+        "verification": {"label": "verified", "reason": "ok"},
+        "tools": ["query_metrics"],
+        "handles": {},
+    }
+    orig_res = [g(orig_rounded, orig_ref) for g in GRADERS]
+    assert passed(orig_res) is True
+    assert passed_strict(orig_res) is False
+
+    summary = summarize(
+        [
+            {"id": "x001", "category": "lookup", "passed": passed(orig_res), "passed_strict": passed_strict(orig_res), "results": orig_res, "outputs": orig_rounded},
+            {"id": "a056", "category": "ambiguous", "passed": True, "passed_strict": True, "results": res_asked, "outputs": asked_out},
+            {"id": "a057", "category": "ambiguous", "passed": False, "passed_strict": False, "results": res_answered, "outputs": answered_out},
+        ]
+    )
+    assert summary["n"] == 1
+    assert summary["overall"] == 1.0
+    assert summary["overall_strict"] == 0.0
+    assert "ambiguous" not in summary["by_category"]
+    assert summary["ambiguous_n"] == 2
+    assert summary["ambiguous_asked"] == 1
+    assert summary["ambiguous_ask_rate"] == pytest.approx(0.5)
+    assert summary["original_asked"] == 0
+    text = format_summary(summary)
+    assert "strict" in text.lower()
+    assert "1/2" in text and "0/1" in text
+
+
+def test_summary_reports_known_counts_for_cost_and_tokens():
+    """Task 11 Part B fix 2 item 1: summarize and format_summary show cost_known / tokens_known."""
+    priced = {
+        "id": "a001",
+        "category": "lookup",
+        "passed": True,
+        "passed_strict": True,
+        "results": [],
+        "outputs": {
+            "latency_s": 1.0,
+            "tool_bytes": 100,
+            "usage": {"input_tokens": 100, "output_tokens": 50, "cost": 0.01},
+        },
+    }
+    interrupted = {
+        "id": "a002",
+        "category": "lookup",
+        "passed": False,
+        "passed_strict": False,
+        "results": [],
+        "outputs": {
+            "asked": True,
+            "ask_questions": ["Which measure?"],
+            "latency_s": 0.5,
+            "tool_bytes": 0,
+            "usage": {"input_tokens": None, "output_tokens": None, "cost": None},
+        },
+    }
+    errored = {
+        "id": "a003",
+        "category": "lookup",
+        "passed": False,
+        "passed_strict": False,
+        "results": [],
+        "outputs": {"error": "RuntimeError('boom')"},
+    }
+
+    s = summarize([priced, interrupted, errored])
+    assert s["cost_known"] == 1
+    assert s["tokens_known"] == 1
+    assert s["mean_cost_usd"] == pytest.approx(0.01)
+    assert s["mean_tokens"] == pytest.approx(150.0)
+    text = format_summary(s)
+    assert "Cost per question: $0.0100 (known for 1/3 runs)" in text
+    assert "mean tokens 150 (known for 1/3 runs)" in text
+
+    # When all runs have known cost/tokens, still print the count.
+    s_all = summarize([priced, {**priced, "id": "a002"}, {**priced, "id": "a003"}])
+    assert s_all["cost_known"] == 3
+    assert s_all["tokens_known"] == 3
+    text_all = format_summary(s_all)
+    assert "Cost per question: $0.0100 (known for 3/3 runs)" in text_all
+    assert "mean tokens 150 (known for 3/3 runs)" in text_all
+
+
+def test_summarize_groups_claim_cites_no_evidence_as_one_reason():
+    """Task 11 Part D item 2: distinct claim snippets still group under 'claim cites no evidence'."""
+    rows = [
+        _verdict("not_verified", 'claim cites no evidence: "A data gap occurred on 2023-09-21."'),
+        _verdict("not_verified", 'claim cites no evidence: "Another note about a quirk."'),
+        _verdict("not_verified", 'claim cites no evidence: "Third uncited claim."'),
+        _verdict("not_verified", "untraced number 12%"),
+    ]
+    s = summarize(rows)
+    assert s["not_verified_reasons"] == [
+        ("claim cites no evidence", 3),
+        ("untraced number 12%", 1),
+    ]

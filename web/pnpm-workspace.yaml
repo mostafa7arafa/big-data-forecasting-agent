@@ -1,0 +1,6 @@
+# pnpm settings for the web/ project (it is not a workspace of several packages).
+# Dependency build scripts run only for the packages listed here.
+allowBuilds:
+  esbuild: true
+# Two-week rule for every resolved package, transitive ones included (20160 min = 14 days).
+minimumReleaseAge: 20160

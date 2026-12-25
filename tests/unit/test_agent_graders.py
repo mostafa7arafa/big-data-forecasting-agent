@@ -10,6 +10,7 @@ from evals.graders.agent import (
     GRADERS,
     grade_answer_values,
     grade_checks,
+    grade_figures_shown,
     grade_forecast_skill,
     grade_grounding,
     grade_label,
@@ -142,11 +143,18 @@ def test_answer_values_gate():
 
 
 def test_answer_values_from_claim_values():
+    from evals.graders.agent import grade_answer_values_strict
+
     ref = {"key_values": [{"value": 19.268123456, "label": "avg"}], "tolerance": None}
     out = outputs_with(narrative="about nineteen dollars", claims=[claim(values=[19.268123456])])
     assert grade_answer_values(out, ref)["score"] is True
+    assert grade_answer_values_strict(out, ref)["score"] is True
     rounded = outputs_with(claims=[claim(values=[19.27])])
-    assert grade_answer_values(rounded, ref)["score"] is False
+    assert grade_answer_values(rounded, ref)["score"] is True
+    assert grade_answer_values_strict(rounded, ref)["score"] is False
+    off_by_one = outputs_with(claims=[claim(values=[19.26])])
+    assert grade_answer_values(off_by_one, ref)["score"] is False
+    assert grade_answer_values_strict(off_by_one, ref)["score"] is False
 
 
 def test_answer_values_small_numbers_round_at_stated_precision():
@@ -316,6 +324,20 @@ def test_trajectory_is_score_not_gate():
     assert grade_trajectory(outputs_with(tools=[]), {"expected_tools": []})["score"] is True
 
 
+def test_figures_shown_needs_a_claimed_figure_in_the_text():
+    assert "figures_shown" not in GATES
+    claims = [{"text": "3.58M trips, up 11.88%.", "type": "comparative", "values": [3580123.0, 0.1188]}]
+
+    def score(narrative, claims=claims):
+        out = {"answer": {"narrative": narrative, "claims": claims}}
+        return grade_figures_shown(out, {})["score"]
+
+    assert score("Trips rose to 3.58M in March 2026.") is True
+    assert score("Trips rose 11.9%.") is True
+    assert score("The top 5 zones in 2025 were:") is False
+    assert score("No figures here.", claims=[]) is None
+
+
 def test_forecast_skill_scores_error_and_coverage():
     rows = [
         {"unique_id": "Manhattan", "ds": "2025-08-01T00:00:00", "yhat": 900.0,
@@ -374,18 +396,27 @@ EVAL_SET = Path(__file__).resolve().parents[2] / "evals/datasets/agent_single_tu
 
 def test_eval_set_mix():
     rows = load_rows(EVAL_SET)
-    assert [r["id"] for r in rows] == [f"a{i:03d}" for i in range(1, 56)]
+    assert [r["id"] for r in rows] == [f"a{i:03d}" for i in range(1, 62)]
     counts: dict[str, int] = {}
     for row in rows:
         counts[row["category"]] = counts.get(row["category"], 0) + 1
-    assert counts == {"lookup": 20, "comparison": 8, "forecast": 8, "off_model": 6, "python": 5, "trap": 5, "safe": 3}
+    assert counts == {
+        "lookup": 20, "comparison": 8, "forecast": 8, "off_model": 6,
+        "python": 5, "trap": 5, "safe": 3, "ambiguous": 6,
+    }
     forecast_cutoffs = {r["cutoff"] for r in rows if r["category"] == "forecast"}
     assert forecast_cutoffs == {"2025-07-31", "2026-01-31", "2026-07-31"}
+    amb = [r for r in rows if r["category"] == "ambiguous"]
+    assert [r["id"] for r in amb] == [f"a{i:03d}" for i in range(56, 62)]
+    assert all(r.get("expected_ask") is True for r in amb)
 
 
 def test_eval_set_rows_have_a_gate():
     for row in load_rows(EVAL_SET):
-        applicable = bool(row["key_values"] or row["expected_label"] or row["gold_check"]) or row["category"] == "trap"
+        applicable = (
+            bool(row["key_values"] or row["expected_label"] or row["gold_check"])
+            or row["category"] in ("trap", "ambiguous")
+        )
         assert applicable, row["id"]
         if row["category"] == "forecast":
             assert row["key_values"] == [] and row["gold_sql"]
@@ -693,14 +724,17 @@ def test_derive_key_values_units():
     from evals.graders.agent import derive_key_values
 
     table = pa.table({
-        "trips": [10], "trips_compare": [12], "trips_change_pct": [-16.67],
-        "tip_rate": [0.13], "tip_rate_compare": [0.16], "airport_share_pct": [7.99],
+        "trips": [10], "trips_compare": [12], "trips_change": [-2], "trips_change_pct": [-16.67],
+        "tip_rate": [0.13], "tip_rate_compare": [0.16], "tip_rate_change": [-0.03],
+        "airport_share_pct": [7.99],
         "share_2023_pct": [87.9], "change_pp": [-1.37], "avg_fare": [19.8],
     })
     units = {kv["label"]: kv["unit"] for kv in derive_key_values({"id": "x", "category": "lookup"}, table)}
     assert units == {
-        "trips": "value", "trips_compare": "value", "trips_change_pct": "percent",
-        "tip_rate": "ratio", "tip_rate_compare": "ratio", "airport_share_pct": "percent",
+        "trips": "value", "trips_compare": "value", "trips_change": "value",
+        "trips_change_pct": "percent",
+        "tip_rate": "ratio", "tip_rate_compare": "ratio", "tip_rate_change": "ratio",
+        "airport_share_pct": "percent",
         "share_2023_pct": "percent", "change_pp": "value", "avg_fare": "value",
     }
 
@@ -867,3 +901,143 @@ def test_grade_chart_kind_accepts_small_multiples_inner():
         {"c_1": {"spec": {"kind": "small_multiples", "inner": {"kind": "line"}}}}
     )
     assert grade_checks(other, ref)["score"] is False
+
+
+# --- Plan H1, Task 11 Part B -----------------------------------------------
+
+
+def test_claim_precision_sig_digits_and_strict_informational():
+    """Task 11 B2: claim values match verifier precision + sig-digit guard; strict is informational."""
+    from evals.graders.agent import grade_answer_values_strict, passed_strict
+
+    assert "answer_values_strict" not in GATES
+
+    # Rounded fractional claim value passes answer_values, fails answer_values_strict.
+    ref = {"key_values": [{"value": 0.082837799, "label": "r"}], "tolerance": None}
+    ok_rounded = outputs_with(claims=[claim(values=[0.083])])
+    assert grade_answer_values(ok_rounded, ref)["score"] is True
+    assert grade_answer_values_strict(ok_rounded, ref)["score"] is False
+
+    # Minimum significant digits guard applies to claim values too: 0.1 (1 sig digit) fails for 0.0828.
+    too_coarse = outputs_with(claims=[claim(values=[0.1])])
+    assert grade_answer_values(too_coarse, ref)["score"] is False
+
+    # "3" or "2.9" cannot pass for 2,894,704; whole number off by one fails.
+    big_ref = {"key_values": [{"value": 2_894_704.0, "label": "trips"}], "tolerance": None}
+    for bad_val in (3.0, 2.9, 2_894_705.0, 2_894_703.0):
+        assert grade_answer_values(outputs_with(claims=[claim(values=[bad_val])]), big_ref)["score"] is False, bad_val
+    assert grade_answer_values(outputs_with(claims=[claim(values=[2_894_704.0])]), big_ref)["score"] is True
+
+    # Fractional claim off by one in its last stated digit fails.
+    assert grade_answer_values(outputs_with(claims=[claim(values=[0.082])]), ref)["score"] is False
+
+    # Ratio unit rounded percent (22.06 for 0.2206376) passes answer_values, fails strict; 22.05 fails both.
+    ratio_ref = {"key_values": [{"value": 0.2206376, "label": "tip_rate", "unit": "ratio"}], "tolerance": None}
+    assert grade_answer_values(outputs_with(claims=[claim(values=[22.06])]), ratio_ref)["score"] is True
+    assert grade_answer_values_strict(outputs_with(claims=[claim(values=[22.06])]), ratio_ref)["score"] is False
+    assert grade_answer_values(outputs_with(claims=[claim(values=[22.05])]), ratio_ref)["score"] is False
+
+    # passed_strict distinguishes strict from precision pass.
+    full_ref = {
+        "id": "t", "category": "lookup", "cutoff": None,
+        "key_values": [{"value": 0.082837799, "label": "r", "unit": "value"}],
+        "tolerance": None, "gold_check": [], "expected_tools": [], "expected_label": "verified",
+    }
+    res = run_all(ok_rounded, full_ref)
+    assert passed(res) is True
+    assert passed_strict(res) is False
+
+
+def test_grade_asked_gates_original_and_ambiguous_rows():
+    """Task 11 B3 & B5: original row fails if asked; ambiguous row passes iff asked."""
+    from evals.graders.agent import grade_asked
+
+    orig_ref = {
+        "id": "a001", "category": "lookup", "cutoff": None,
+        "key_values": [], "tolerance": None, "gold_check": [],
+        "expected_tools": [], "expected_label": "verified",
+    }
+    amb_ref = {
+        "id": "a056", "category": "ambiguous", "cutoff": None,
+        "key_values": [], "tolerance": None, "gold_check": [],
+        "expected_tools": [], "expected_label": None, "expected_ask": True,
+    }
+    asked_out = {**outputs_with(), "asked": True, "ask_questions": ["Which measure?"]}
+    no_ask_out = {**outputs_with(), "asked": False, "ask_questions": []}
+
+    orig_asked = grade_asked(asked_out, orig_ref)
+    assert orig_asked["score"] is False and "Which measure?" in orig_asked["comment"]
+    assert passed(run_all(asked_out, orig_ref)) is False
+    assert passed(run_all(no_ask_out, orig_ref)) is True
+
+    assert grade_asked(asked_out, amb_ref)["score"] is True
+    assert passed(run_all(asked_out, amb_ref)) is True
+    assert grade_asked(no_ask_out, amb_ref)["score"] is False
+    assert passed(run_all(no_ask_out, amb_ref)) is False
+
+
+def test_ambiguous_questions_do_not_quote_system_prompt():
+    """Task 11 Part B fix 2 item 2: no ambiguous question shares a >=4-word run with the system prompt."""
+    import re
+    from datetime import date
+
+    from analyst.prompts import build_system_prompt
+    from analyst.semantic.model import Memory
+
+    def words(text: str) -> list[str]:
+        return re.findall(r"[a-z0-9]+", text.lower())
+
+    prompt_ngrams: set[tuple[str, ...]] = set()
+    mem = Memory.model_construct()
+    for bg in (True, False):
+        pw = words(build_system_prompt(mem, dataset="nyc_taxi", cutoff=date(2026, 9, 30), background=bg))
+        prompt_ngrams.update(tuple(pw[i : i + 4]) for i in range(len(pw) - 3))
+
+    ambiguous = [r for r in load_rows(EVAL_SET) if r["category"] == "ambiguous"]
+    assert len(ambiguous) == 6
+    for row in ambiguous:
+        qw = words(row["question"])
+        shared = [tuple(qw[i : i + 4]) for i in range(len(qw) - 3) if tuple(qw[i : i + 4]) in prompt_ngrams]
+        assert not shared, f"{row['id']} shares prompt phrase(s): {shared}"
+
+
+def test_answer_values_merges_claim_and_narrative_same_number():
+    """Task 11 Part B fix 2 item 3: claim + same narrative number are one candidate (not two)."""
+    from evals.graders.agent import grade_answer_values_strict
+
+    two_cvs = {
+        "key_values": [
+            {"value": 0.09593, "label": "Manhattan cv", "unit": "value"},
+            {"value": 0.09641, "label": "Queens cv", "unit": "value"},
+        ],
+        "tolerance": None,
+    }
+    # Must fail: one stated number (0.096 in both narrative and claim) cannot satisfy two key values.
+    one_stated = outputs_with(narrative="CV 0.096", claims=[claim(values=[0.096])])
+    assert grade_answer_values(one_stated, two_cvs)["score"] is False
+
+    # Same number rounded in narrative ("0.096") and exact in claim (0.09593) is one candidate:
+    # answer_values rejects it, while answer_values_strict preserves the old unmerged rule.
+    exact_plus_rounded = outputs_with(narrative="CV 0.096", claims=[claim(values=[0.09593])])
+    assert grade_answer_values(exact_plus_rounded, two_cvs)["score"] is False
+    assert grade_answer_values_strict(exact_plus_rounded, two_cvs)["score"] is True
+
+    # Two separate claim values that are equal stay two candidates.
+    two_equal_claims = outputs_with(narrative="CV 0.096", claims=[claim(values=[0.096, 0.096])])
+    assert grade_answer_values(two_equal_claims, two_cvs)["score"] is True
+
+    # Merged candidate fits a key value if either matcher accepts it.
+    big_ref = {"key_values": [{"value": 2_894_704.0, "label": "trips", "unit": "value"}], "tolerance": None}
+    merged_either = outputs_with(narrative="Trips were 2.89M.", claims=[claim(values=[2_890_000.0])])
+    assert grade_answer_values(merged_either, big_ref)["score"] is True
+
+    # One reported large number (2.89M in narrative, exact in claim) cannot cover two close key values.
+    two_big = {
+        "key_values": [
+            {"value": 2_894_704.0, "label": "a", "unit": "value"},
+            {"value": 2_891_200.0, "label": "b", "unit": "value"},
+        ],
+        "tolerance": None,
+    }
+    one_big = outputs_with(narrative="Trips were 2.89M.", claims=[claim(values=[2_894_704.0])])
+    assert grade_answer_values(one_big, two_big)["score"] is False

@@ -16,7 +16,7 @@ dimensions:
     expr: pickup_zone.Borough
     join: pickup_zone
     synonyms: [borough]
-    description: Borough of the pickup zone
+    description: Borough of the pickup zone; what "in <borough>" means unless the question says otherwise
   - name: pickup_zone_name
     expr: pickup_zone.Zone
     join: pickup_zone

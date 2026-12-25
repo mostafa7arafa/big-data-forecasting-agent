@@ -482,3 +482,146 @@ def test_store_rejects_interval_result_with_epoch_hint(tmp_path):
             table, produced_by="run_sql", source="q", governed=True, elapsed_s=0.01
         )
     assert "epoch(" in exc.value.hint and "wait" in exc.value.message
+
+
+# --- Plan H1, Task 10 Bug B: forecast_fan series_id via real forecast service path ---
+
+
+def _service_forecast_handles(synthetic_dataset, tmp_path, monkeypatch):
+    from analyst.data.service import DataService
+    from analyst.semantic.compiler import MetricQuery
+    from tests.unit.test_service_forecast import _fake_run
+
+    svc = DataService(synthetic_dataset, store_root=tmp_path / "store")
+    grouped = svc.query_metrics(
+        MetricQuery(metrics=["total_amount"], dimensions=["area"], grain="day")
+    )
+    monkeypatch.setattr(
+        "analyst.data.service.run_forecast",
+        lambda series, **kwargs: _fake_run(
+            ["North", "South"], beats_baseline=True, adjustments=[]
+        ),
+    )
+    named_fc = svc.forecast(
+        grouped.handle_id, id_col="area", value_col="total_amount", freq="D", horizon=1
+    )
+
+    single = svc.query_metrics(MetricQuery(metrics=["total_amount"], grain="day"))
+    monkeypatch.setattr(
+        "analyst.data.service.run_forecast",
+        lambda series, **kwargs: _fake_run(
+            ["series"], beats_baseline=True, adjustments=[]
+        ),
+    )
+    single_fc = svc.forecast(
+        single.handle_id, id_col=None, value_col="total_amount", freq="D", horizon=1
+    )
+    return svc.store, named_fc, single_fc
+
+
+def test_validate_forecast_fan_real_service_named_series(
+    synthetic_dataset, tmp_path, monkeypatch
+):
+    """Named series with custom id_col='area' validates against forecast table's unique_id."""
+    store, named_fc, _ = _service_forecast_handles(synthetic_dataset, tmp_path, monkeypatch)
+    assert named_fc.meta["id_col"] == "area"
+    h = named_fc.handle_id
+
+    validate_spec(
+        ForecastFanChart(kind="forecast_fan", title="North", forecast_handle=h, series_id="North"),
+        store,
+        {},
+    )
+    validate_spec(
+        ForecastFanChart(kind="forecast_fan", title="All", forecast_handle=h, series_id=None),
+        store,
+        {},
+    )
+    with pytest.raises(InvalidRequestError) as exc:
+        validate_spec(
+            ForecastFanChart(
+                kind="forecast_fan", title="Bad", forecast_handle=h, series_id="West"
+            ),
+            store,
+            {},
+        )
+    assert "North" in exc.value.hint and "South" in exc.value.hint
+
+    # Same inside small_multiples.
+    validate_spec(
+        SmallMultiplesChart(
+            kind="small_multiples",
+            title="Facets",
+            facet="unique_id",
+            inner={"kind": "forecast_fan", "forecast_handle": h, "series_id": "South"},
+        ),
+        store,
+        {},
+    )
+    with pytest.raises(InvalidRequestError) as sm_exc:
+        validate_spec(
+            SmallMultiplesChart(
+                kind="small_multiples",
+                title="Facets",
+                facet="unique_id",
+                inner={"kind": "forecast_fan", "forecast_handle": h, "series_id": "West"},
+            ),
+            store,
+            {},
+        )
+    assert "North" in sm_exc.value.hint and "South" in sm_exc.value.hint
+
+
+def test_validate_forecast_fan_real_service_single_series(
+    synthetic_dataset, tmp_path, monkeypatch
+):
+    """Single series with id_col=None validates 'series' against forecast table's unique_id."""
+    store, _, single_fc = _service_forecast_handles(synthetic_dataset, tmp_path, monkeypatch)
+    assert single_fc.meta["id_col"] is None
+    h = single_fc.handle_id
+
+    validate_spec(
+        ForecastFanChart(
+            kind="forecast_fan", title="Single", forecast_handle=h, series_id="series"
+        ),
+        store,
+        {},
+    )
+    validate_spec(
+        ForecastFanChart(kind="forecast_fan", title="Default", forecast_handle=h, series_id=None),
+        store,
+        {},
+    )
+    with pytest.raises(InvalidRequestError) as exc:
+        validate_spec(
+            ForecastFanChart(
+                kind="forecast_fan", title="Bad", forecast_handle=h, series_id="nope"
+            ),
+            store,
+            {},
+        )
+    assert "series" in exc.value.hint
+
+    # Same inside small_multiples.
+    validate_spec(
+        SmallMultiplesChart(
+            kind="small_multiples",
+            title="Facets",
+            facet="unique_id",
+            inner={"kind": "forecast_fan", "forecast_handle": h, "series_id": "series"},
+        ),
+        store,
+        {},
+    )
+    with pytest.raises(InvalidRequestError) as sm_exc:
+        validate_spec(
+            SmallMultiplesChart(
+                kind="small_multiples",
+                title="Facets",
+                facet="unique_id",
+                inner={"kind": "forecast_fan", "forecast_handle": h, "series_id": "nope"},
+            ),
+            store,
+            {},
+        )
+    assert "series" in sm_exc.value.hint

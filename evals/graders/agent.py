@@ -30,6 +30,7 @@ import re
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,7 @@ from analyst.memory.files import load_memory
 from analyst.semantic.model import Memory
 from analyst.verify import allowed_fact_ids, unsupported_causes
 from analyst.verify.numbers import StatedNumber, extract_numbers, matches
+from analyst.verify.trace import float_matches
 
 ROOT = Path(__file__).resolve().parents[2]
 GOLD_DIR = ROOT / "evals/gold"
@@ -51,9 +53,9 @@ DATASET_DIR = ROOT / "datasets/nyc_taxi"
 SERIES_FILE = DATASET_DIR / "memory/series.yaml"
 SEMANTIC_FILE = DATASET_DIR / "memory/semantic.yaml"
 
-CATEGORIES = ("lookup", "comparison", "forecast", "off_model", "python", "trap", "safe")
+CATEGORIES = ("lookup", "comparison", "forecast", "off_model", "python", "trap", "safe", "ambiguous")
 LABELS = ("verified", "verified_off_model", "not_verified")
-GATES = ("answer_values", "label", "grounding", "checks")
+GATES = ("answer_values", "label", "grounding", "checks", "asked")
 UNITS = ("value", "percent", "ratio")
 REQUIRED_FIELDS = (
     "id", "tier", "category", "question", "cutoff", "gold_sql", "tolerance",
@@ -167,6 +169,8 @@ def load_rows(path: Path) -> list[dict]:
                 raise ValueError("tolerance must be null or {'rel': r}")
             if row["cutoff"] is not None:
                 date.fromisoformat(row["cutoff"])
+            if "expected_ask" in row and not isinstance(row["expected_ask"], bool):
+                raise ValueError("expected_ask must be a boolean")
             for item in row.get("key_values") or []:
                 if item.get("unit", "value") not in UNITS:
                     raise ValueError(f"key value unit {item.get('unit')!r} not in {UNITS}")
@@ -216,7 +220,7 @@ def key_unit(col: str) -> str:
     """
     if col.endswith("_pct"):
         return "percent"
-    base = col.removesuffix("_compare")
+    base = col.removesuffix("_compare").removesuffix("_change")
     return "ratio" if base in _ratio_metrics() else "value"
 
 
@@ -451,26 +455,120 @@ def _stated_matches(stated: StatedNumber, item: dict, tolerance: dict | None, na
     return math.isclose(value, target, rel_tol=tolerance["rel"])
 
 
-def _claim_matches(value: float, item: dict, tolerance: dict | None) -> bool:
+def _claim_sig_digits(value: float) -> int:
+    return len(Decimal(repr(float(value))).as_tuple().digits)
+
+
+def _claim_matches_strict(value: float, item: dict, tolerance: dict | None) -> bool:
     gold = float(item["value"])
     rel = _CLAIM_REL if tolerance is None else max(tolerance["rel"], _CLAIM_REL)
     targets = [gold, gold * 100] if item.get("unit", "value") == "ratio" else [gold]
     return any(math.isclose(value, t, rel_tol=rel, abs_tol=1e-12) for t in targets)
 
 
-def grade_answer_values(outputs: dict, reference: dict) -> Result:
-    """Gate: every key value is matched by a claim value or a narrative number.
+def _claim_matches(value: float, item: dict, tolerance: dict | None) -> bool:
+    if _claim_matches_strict(value, item, tolerance):
+        return True
+    if tolerance is not None:
+        return False
+    gold = float(item["value"])
+    if _claim_sig_digits(value) < _min_sig_digits(gold):
+        return False
+    return float_matches(value, gold, allow_percent=item.get("unit", "value") == "ratio")
 
-    tolerance null: claim values match exactly (float noise only); narrative
-    numbers use the verify rounding rule and must carry at least 3 significant
-    digits when |gold| >= 10, at least 2 below that ("2.89M" passes for
-    2,894,704, "2.9M" fails; "1.33" passes for 1.3339, "1" fails). A whole
-    number stated in full for an integer gold must match it exactly.
-    tolerance {"rel": r}: both match within relative error r.
 
-    Matching is one-to-one: each answer number satisfies at most one key value.
+def _same_number(
+    value: float,
+    stated: StatedNumber,
+    narrative: str,
+    *,
+    exact_only: bool,
+) -> bool:
+    """Whether a claim value and a narrative StatedNumber refer to the same number."""
+    if not math.isfinite(value):
+        return False
+    s_val = stated.value * stated.scale
+    if stated.value > 0 and value < 0:
+        if _direction(narrative, stated.span) >= 0:
+            return False
+        v_cmp = -value
+    elif stated.value < 0 and value > 0:
+        return False
+    else:
+        v_cmp = value
+    if math.isclose(v_cmp, s_val, rel_tol=1e-9, abs_tol=1e-12):
+        return True
+    if stated.percent and math.isclose(v_cmp, s_val / 100.0, rel_tol=1e-9, abs_tol=1e-12):
+        return True
+    if exact_only:
+        return False
+    bare_int = stated.scale == 1 and stated.decimals == 0 and not stated.percent
+    if not bare_int and matches(stated, v_cmp):
+        return True
+    if float_matches(v_cmp, s_val, allow_percent=False):
+        return True
+    return bool(stated.percent and float_matches(v_cmp, s_val / 100.0, allow_percent=False))
+
+
+def _merge_candidates(
+    claim_values: list[float],
+    stated: list[StatedNumber],
+    narrative: str,
+    tolerance: dict | None,
+    claim_matcher: Callable[[float, dict, dict | None], bool],
+) -> list[Callable[[dict], bool]]:
+    """Pair each claim value 1-to-1 with a matching narrative number into one candidate.
+
+    Two equal claim values stay two candidates (only one pairs with a single
+    narrative mention). A merged candidate fits a key value if either matcher
+    accepts it.
     """
-    key = "answer_values"
+    used_claims: set[int] = set()
+    used_stated: set[int] = set()
+    pairs: list[tuple[float | None, StatedNumber | None]] = []
+    for exact_only in (True, False):
+        for ci, v in enumerate(claim_values):
+            if ci in used_claims:
+                continue
+            for si, n in enumerate(stated):
+                if si in used_stated:
+                    continue
+                if _same_number(v, n, narrative, exact_only=exact_only):
+                    used_claims.add(ci)
+                    used_stated.add(si)
+                    pairs.append((v, n))
+                    break
+    for ci, v in enumerate(claim_values):
+        if ci not in used_claims:
+            pairs.append((v, None))
+    for si, n in enumerate(stated):
+        if si not in used_stated:
+            pairs.append((None, n))
+
+    candidates: list[Callable[[dict], bool]] = []
+    for v, n in pairs:
+        if v is not None and n is not None:
+            candidates.append(
+                lambda item, v=v, n=n: (
+                    claim_matcher(v, item, tolerance)
+                    or _stated_matches(n, item, tolerance, narrative)
+                )
+            )
+        elif v is not None:
+            candidates.append(lambda item, v=v: claim_matcher(v, item, tolerance))
+        elif n is not None:
+            candidates.append(lambda item, n=n: _stated_matches(n, item, tolerance, narrative))
+    return candidates
+
+
+def _grade_answer_values(
+    outputs: dict,
+    reference: dict,
+    *,
+    key: str,
+    claim_matcher: Callable[[float, dict, dict | None], bool],
+    merge: bool = False,
+) -> Result:
     if "error" in outputs:
         return _result(key, False, f"target error: {outputs['error']}")
     key_values = reference.get("key_values") or []
@@ -480,9 +578,12 @@ def grade_answer_values(outputs: dict, reference: dict) -> Result:
     claim_values = [float(v) for c in _claims(outputs) for v in (c.get("values") or []) if _number(v)]
     narrative = _answer(outputs).get("narrative") or ""
     stated = extract_numbers(narrative)
-    candidates: list[Callable[[dict], bool]] = [
-        (lambda item, v=v: _claim_matches(v, item, tolerance)) for v in claim_values
-    ] + [(lambda item, n=n: _stated_matches(n, item, tolerance, narrative)) for n in stated]
+    if merge:
+        candidates = _merge_candidates(claim_values, stated, narrative, tolerance, claim_matcher)
+    else:
+        candidates = [
+            (lambda item, v=v: claim_matcher(v, item, tolerance)) for v in claim_values
+        ] + [(lambda item, n=n: _stated_matches(n, item, tolerance, narrative)) for n in stated]
     options = [
         [j for j, fits in enumerate(candidates) if fits(item)]
         for item in key_values
@@ -509,6 +610,54 @@ def grade_answer_values(outputs: dict, reference: dict) -> Result:
     if missing:
         return _result(key, False, "missing: " + "; ".join(missing))
     return _result(key, True, f"matched {len(key_values)} key values")
+
+
+def grade_answer_values(outputs: dict, reference: dict) -> Result:
+    """Gate: every key value is matched by a claim value or a narrative number.
+
+    tolerance null: fractional claim values follow the verifier's stated-precision
+    rule (reusing :func:`analyst.verify.trace.float_matches`) plus the minimum
+    significant-digits guard; whole numbers stay exact. Narrative numbers use
+    the verify rounding rule with the same significant-digits guard.
+    tolerance {"rel": r}: both match within relative error r.
+
+    Matching is one-to-one: each answer number satisfies at most one key value,
+    and a claim value and the same number in the narrative count as one candidate.
+    """
+    return _grade_answer_values(
+        outputs, reference, key="answer_values", claim_matcher=_claim_matches, merge=True
+    )
+
+
+def grade_answer_values_strict(outputs: dict, reference: dict) -> Result:
+    """Informational only: ``answer_values`` with the old 1e-9-only claim rule."""
+    return _grade_answer_values(
+        outputs,
+        reference,
+        key="answer_values_strict",
+        claim_matcher=_claim_matches_strict,
+        merge=False,
+    )
+
+
+def grade_asked(outputs: dict, reference: dict) -> Result:
+    """Gate: ambiguous rows must ask via ``ask_user``; original rows must not."""
+    key = "asked"
+    if "error" in outputs:
+        return _result(key, False, f"target error: {outputs['error']}")
+    asked = bool(outputs.get("asked"))
+    questions = [str(q) for q in (outputs.get("ask_questions") or []) if q]
+    q_text = "; ".join(questions)
+    expected_ask = bool(reference.get("expected_ask")) or reference.get("category") == "ambiguous"
+    if expected_ask:
+        if asked:
+            return _result(key, True, f"asked: {q_text}" if q_text else "asked")
+        return _result(key, False, "did not ask on ambiguous question")
+    if asked:
+        return _result(
+            key, False, f"unexpected ask_user: {q_text}" if q_text else "unexpected ask_user"
+        )
+    return _result(key, True, "did not ask")
 
 
 # --- label / grounding -----------------------------------------------------------
@@ -756,6 +905,17 @@ def grade_trajectory(outputs: dict, reference: dict) -> Result:
     return _result(key, bool(found["score"]), f"called {tools}, expected superset of {expected}")
 
 
+def grade_figures_shown(outputs: dict, reference: dict) -> Result:
+    """Whether the narrative states a figure of its claims. The user sees the
+    narrative and the charts, never the claims. A score, not a gate."""
+    values = [v for c in _claims(outputs) for v in c.get("values") or []]
+    if not values:
+        return _result("figures_shown", None, "no figures claimed")
+    stated = extract_numbers(str(_answer(outputs).get("narrative") or ""))
+    shown = any(matches(s, v) or matches(s, -v) for s in stated for v in values)
+    return _result("figures_shown", shown, "shown" if shown else "the text states none of its figures")
+
+
 def grade_forecast_skill(outputs: dict, reference: dict) -> Result:
     """Score only: WAPE of the forecast vs real actuals, with 80/95 coverage."""
     key = "forecast_skill"
@@ -806,21 +966,36 @@ def grade_forecast_skill(outputs: dict, reference: dict) -> Result:
 
 GRADERS: tuple[Callable[[dict, dict], Result], ...] = (
     grade_answer_values,
+    grade_answer_values_strict,
     grade_label,
     grade_grounding,
     grade_checks,
+    grade_asked,
     grade_trajectory,
     grade_forecast_skill,
+    grade_figures_shown,
 )
 
 
-def passed(results: list[Result]) -> bool:
-    """Every gate is present, and every applicable one (score not None) is True."""
+def _passed_with(results: list[Result], gates: tuple[str, ...]) -> bool:
     by_key = {r["key"]: r for r in results}
-    for gate in GATES:
+    for gate in gates:
         if gate not in by_key:
             return False
         score = by_key[gate]["score"]
         if score is not None and score is not True:
             return False
     return True
+
+
+def passed(results: list[Result]) -> bool:
+    """Every gate is present, and every applicable one (score not None) is True."""
+    return _passed_with(results, GATES)
+
+
+def passed_strict(results: list[Result]) -> bool:
+    """Informational: ``passed`` with ``answer_values_strict`` in place of ``answer_values``."""
+    strict_gates = tuple(
+        "answer_values_strict" if g == "answer_values" else g for g in GATES
+    )
+    return _passed_with(results, strict_gates)

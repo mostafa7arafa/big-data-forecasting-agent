@@ -1,6 +1,7 @@
 """Copy OpenRouter's per-call cost into the AI message usage metadata.
 
-OpenRouter reports the actual charged cost in ``response_metadata["usage"]["cost"]``.
+``langchain-openrouter`` puts the actual charged cost in ``response_metadata["cost"]``;
+the raw ``response_metadata["usage"]["cost"]`` is read too.
 LangSmith reads cost from the message's ``usage_metadata`` under the
 ``total_cost`` key (``langsmith.run_trees.validate_extracted_usage_metadata``
 allows ``input_cost``, ``output_cost`` and ``total_cost``), so the cost is
@@ -34,7 +35,7 @@ def _with_cost(message: BaseMessage) -> BaseMessage:
         return message
 
     usage = _usage(message)
-    cost = usage.get("cost")
+    cost = (message.response_metadata or {}).get("cost", usage.get("cost"))
     if cost is None:
         return message
 
@@ -74,7 +75,7 @@ def _apply(result: Any) -> Any:
 
 
 class OpenRouterCost(AgentMiddleware):
-    """Copy ``response_metadata["usage"]["cost"]`` into ``usage_metadata``."""
+    """Copy the cost OpenRouter charged into ``usage_metadata``."""
 
     def wrap_model_call(
         self,

@@ -1,30 +1,22 @@
-"""Agent middleware: tool-result clearing, context metering, cost and limits."""
+"""Agent middleware: tracing, context metering and provider cost."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from langchain.agents.middleware import (
-    AgentMiddleware,
-    ModelCallLimitMiddleware,
-    ToolCallLimitMiddleware,
-)
+from langchain.agents.middleware import AgentMiddleware
 
-from analyst.middleware.clearing import ClearOldToolResults
 from analyst.middleware.cost import OpenRouterCost
 from analyst.middleware.metering import ContextMeter, ContextSize, measure
+from analyst.trace.middleware import RunTraceRecorder, TraceMiddleware
 
 __all__ = [
-    "ClearOldToolResults",
     "ContextMeter",
     "ContextSize",
     "OpenRouterCost",
     "analyst_middleware",
     "measure",
 ]
-
-TOOL_CALL_LIMIT = 40
-MODEL_CALL_LIMIT = 25
 
 
 def analyst_middleware(
@@ -39,15 +31,8 @@ def analyst_middleware(
     trace to the agent's ``trace`` state (for agents with no answer node).
     """
     del settings
-    # Imported here: analyst.trace imports analyst.middleware.compaction, so a
-    # module-level import would make the two packages import each other.
-    from analyst.trace.middleware import RunTraceRecorder, TraceMiddleware
-
     return [
         RunTraceRecorder() if record_trace else TraceMiddleware(),
-        ClearOldToolResults(),
         ContextMeter(),
         OpenRouterCost(),
-        ToolCallLimitMiddleware(run_limit=TOOL_CALL_LIMIT),
-        ModelCallLimitMiddleware(run_limit=MODEL_CALL_LIMIT),
     ]

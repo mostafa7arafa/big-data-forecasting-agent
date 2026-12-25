@@ -15,14 +15,14 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 
-from analyst.middleware.compaction import is_compaction_summary
 from analyst.providers.catalog import ModelInfo, model_info
 from analyst.state import Verification
 from analyst.trace.model import RunTrace, StepTrace
+from analyst.turns import is_compaction_summary
 
 __all__ = ["STAMP_KEY", "build_trace", "model_step", "tool_step"]
 
@@ -116,13 +116,17 @@ def model_step(
     else:
         cost = _price(tokens_in, tokens_out, tokens_cached, info)
     name = marks.get("name") or (message.response_metadata or {}).get("model_name")
+    raw_status = marks.get("status")
+    status: Literal["ok", "error", "cancelled"] = (
+        raw_status if raw_status in ("ok", "error", "cancelled") else "ok"
+    )
     return StepTrace(
         id=str(marks.get("step_id") or message.id or fallback_id),
         kind="model",
         name=name if isinstance(name, str) and name else "model",
         started_at=_time(marks.get("started_at")),
         ended_at=_time(marks.get("ended_at")),
-        status="ok",
+        status=status,
         tokens_in=tokens_in,
         tokens_out=tokens_out,
         tokens_cached=tokens_cached,
@@ -156,12 +160,39 @@ def _total(values: list[Any]) -> Any:
     return sum(values)
 
 
+def _helper_steps(message: ToolMessage, info: ModelInfo | None) -> list[StepTrace]:
+    """Model steps a helper attached to its ``task`` tool message.
+
+    A step the provider did not price is priced from the run's catalogue
+    entry. A reported ``total_cost`` is left as recorded.
+    """
+    artifact = message.artifact
+    if not isinstance(artifact, Mapping):
+        return []
+    raw = artifact.get("helper_steps")
+    if not isinstance(raw, list):
+        return []
+    steps: list[StepTrace] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        step = StepTrace.model_validate(item)
+        if step.cost_usd is None:
+            cost = _price(step.tokens_in, step.tokens_out, step.tokens_cached, info)
+            if cost is not None:
+                step = step.model_copy(update={"cost_usd": cost})
+        steps.append(step)
+    return steps
+
+
 def _task_id(message: ToolMessage) -> str | None:
     if isinstance(message.artifact, Mapping) and isinstance(
         message.artifact.get("task_id"), str
     ):
         return message.artifact["task_id"]
-    content = message.content if isinstance(message.content, str) else str(message.content)
+    content = (
+        message.content if isinstance(message.content, str) else str(message.content)
+    )
     found = _TASK_ID.search(content)
     return found.group(1) if found else None
 
@@ -179,26 +210,32 @@ def build_trace(
 
     Steps are ordered by their stamped start when every step has one, else
     kept in message order. ``events`` gets ``{"type": "compaction"}`` when the
-    turn starts from a compaction summary and ``{"type":
-    "background_started", "task_id"}`` per ``start_async_task`` result.
+    turn starts from a compaction summary or contains a ``summarization`` model
+    step, and ``{"type": "background_started", "task_id"}`` per
+    ``start_async_task`` result.
     """
     info = model_info(model)
     steps: list[StepTrace] = []
     firsts: list[datetime] = []
     extra: list[dict] = []
-    if turn and is_compaction_summary(turn[0]):
-        extra.append({"type": "compaction"})
+    has_compaction = bool(turn and is_compaction_summary(turn[0]))
     for i, message in enumerate(turn):
         if isinstance(message, AIMessage):
-            steps.append(model_step(message, info, fallback_id=f"model-{i}"))
+            step = model_step(message, info, fallback_id=f"model-{i}")
+            steps.append(step)
+            if step.name == "summarization":
+                has_compaction = True
             if (first := _first_token(message)) is not None:
                 firsts.append(first)
         elif isinstance(message, ToolMessage):
             steps.append(tool_step(message))
+            steps.extend(_helper_steps(message, info))
             if message.name == START_TOOL and message.status != "error":
                 task_id = _task_id(message)
                 if task_id is not None:
                     extra.append({"type": "background_started", "task_id": task_id})
+    if has_compaction and not any(e.get("type") == "compaction" for e in events):
+        extra.insert(0, {"type": "compaction"})
     if steps and all(s.started_at is not None for s in steps):
         steps.sort(key=lambda s: s.started_at)
 
@@ -217,6 +254,14 @@ def build_trace(
         if firsts and started_at is not None
         else None
     )
+    analyst_models = [
+        s
+        for s in models
+        if s.name != "summarization" and not s.name.startswith("helper:")
+    ]
+    context_model = (
+        analyst_models[-1] if analyst_models else (models[-1] if models else None)
+    )
     return RunTrace(
         run_id=run_id,
         model=model,
@@ -229,7 +274,7 @@ def build_trace(
         tokens_out=_total([s.tokens_out for s in models]),
         tokens_cached=_total([s.tokens_cached for s in models]),
         cost_usd=_total([s.cost_usd for s in models]),
-        context_tokens=models[-1].tokens_in if models else None,
+        context_tokens=context_model.tokens_in if context_model is not None else None,
         context_window=info.context_window if info is not None else None,
         compaction_trigger=compaction_trigger,
         events=[*events, *extra],

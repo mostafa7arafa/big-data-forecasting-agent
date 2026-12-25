@@ -222,6 +222,8 @@ def test_read_knowledge_respects_cutoff():
     assert msg.content == "recap unavailable under a cutoff"
     assert "Synthetic" in invoke(read_knowledge, {"topic": "recap"}).content
     assert invoke(read_knowledge, {"topic": "nope"}).status == "error"
+    cov = invoke(read_knowledge, {"topic": "coverage"})
+    assert cov.status == "error" and "describe('coverage')" in cov.content
 
 
 def test_context_from_settings(monkeypatch):

@@ -1,0 +1,195 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-16T14:15:00Z",
+  "title": "Design System: Analyst — Survey Sheet",
+  "extensions": {
+    "colorMeta": {
+      "survey-paper": {
+        "role": "neutral",
+        "displayName": "Survey Paper"
+      },
+      "black-ink": {
+        "role": "primary",
+        "displayName": "Black Ink"
+      },
+      "survey-red": {
+        "role": "primary",
+        "displayName": "Survey Red (predictions only)"
+      },
+      "contour-brown": {
+        "role": "secondary",
+        "displayName": "Contour Brown"
+      },
+      "water-blue": {
+        "role": "secondary",
+        "displayName": "Water Blue"
+      },
+      "woodland-tint": {
+        "role": "tertiary",
+        "displayName": "Woodland Tint"
+      },
+      "water-tint": {
+        "role": "tertiary",
+        "displayName": "Water Tint"
+      },
+      "second-ink": {
+        "role": "neutral",
+        "displayName": "Second Ink"
+      },
+      "sheet-rule": {
+        "role": "neutral",
+        "displayName": "Sheet Rule"
+      },
+      "night-ground": {
+        "role": "neutral",
+        "displayName": "Night Ground (map light)"
+      }
+    },
+    "typographyMeta": {
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "The start screen's question."
+      },
+      "narrative": {
+        "displayName": "Narrative",
+        "purpose": "Answer prose; predicted values in red at 600."
+      },
+      "panel-label": {
+        "displayName": "Panel label",
+        "purpose": "Small-caps survey labels on panels."
+      }
+    },
+    "shadows": [],
+    "motion": [
+      {
+        "name": "drawer",
+        "value": "transform 220ms cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Rail and trace drawers below 1100px; none under reduced motion."
+      },
+      {
+        "name": "tray-sweep",
+        "value": "2.4s linear infinite",
+        "purpose": "A running task's hairline sweep; still under reduced motion."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "drawers",
+        "value": "1100px"
+      },
+      {
+        "name": "icon-drawer-buttons",
+        "value": "860px"
+      },
+      {
+        "name": "compact",
+        "value": "720px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Send, Stop, Send feedback.",
+      "html": "<button class=\"ds-btn-primary\">Send</button>",
+      "css": ".ds-btn-primary{padding:4px 11px;border:1px solid var(--ink,#1d1d1b);border-radius:6px;background:var(--ink,#1d1d1b);color:var(--paper,#f7f6f1);font:12.5px/18px 'Public Sans',system-ui,sans-serif}.ds-btn-primary:hover{opacity:.88}.ds-btn-primary:focus-visible{outline:2px solid var(--water,#2f6fa8);outline-offset:2px}"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Steer, Queue.",
+      "html": "<button class=\"ds-btn-secondary\">Queue</button>",
+      "css": ".ds-btn-secondary{padding:4px 11px;border:1px solid var(--ink,#1d1d1b);border-radius:6px;background:transparent;color:var(--ink,#1d1d1b);font:12.5px/18px 'Public Sans',system-ui,sans-serif}.ds-btn-secondary:hover{background:var(--water-tint,#d6e5f1)}.ds-btn-secondary:focus-visible{outline:2px solid var(--water,#2f6fa8);outline-offset:2px}"
+    },
+    {
+      "name": "Composer",
+      "kind": "input",
+      "refersTo": "composer",
+      "description": "The question box pinned under the chat.",
+      "html": "<form class=\"ds-composer\"><textarea class=\"ds-composer__input\" rows=\"1\" placeholder=\"Ask a question about the data…\"></textarea><button class=\"ds-btn-primary\" type=\"button\">Send</button></form>",
+      "css": ".ds-composer{display:flex;gap:8px;align-items:flex-end;padding:10px 10px 10px 14px;border:1px solid var(--ink,#1d1d1b);border-radius:10px;background:var(--paper,#f7f6f1)}.ds-composer:focus-within{outline:2px solid var(--water,#2f6fa8);outline-offset:2px}.ds-composer__input{flex:1;border:0;background:transparent;resize:none;font:14px/20px 'Public Sans',system-ui,sans-serif;caret-color:var(--ink,#1d1d1b)}.ds-composer__input:focus{outline:none}.ds-btn-primary{padding:4px 11px;border:1px solid var(--ink,#1d1d1b);border-radius:6px;background:var(--ink,#1d1d1b);color:var(--paper,#f7f6f1);font:12.5px/18px 'Public Sans',system-ui,sans-serif}"
+    },
+    {
+      "name": "Thread item",
+      "kind": "nav",
+      "refersTo": "thread-item-active",
+      "description": "A thread in the rail; current one in woodland tint.",
+      "html": "<button class=\"ds-thread\" aria-current=\"page\"><span class=\"ds-thread__t\">How many trips should we expect next month?</span><span class=\"ds-thread__m\">latest data · Model</span></button>",
+      "css": ".ds-thread{display:flex;flex-direction:column;gap:1px;width:240px;padding:7px 10px;border:0;border-radius:6px;background:transparent;text-align:left;font:13px/1.35 'Public Sans',system-ui,sans-serif;color:var(--ink,#1d1d1b)}.ds-thread:hover{background:var(--water-tint,#d6e5f1)}.ds-thread[aria-current=page]{background:var(--wood,#dce8cc)}.ds-thread__m{color:var(--ink-2,#55544f);font-size:11.5px}"
+    },
+    {
+      "name": "Verification mark",
+      "kind": "custom",
+      "description": "The benchmark triangle: filled for Verified.",
+      "html": "<span class=\"ds-mark\"><svg viewBox=\"0 0 16 16\" width=\"16\" height=\"16\"><path d=\"M8 1.75 14.5 13.25H1.5Z\" fill=\"currentColor\" stroke=\"currentColor\" stroke-width=\"1.5\"/><circle cx=\"8\" cy=\"9.4\" r=\"1.45\" fill=\"#f7f6f1\"/></svg>Verified</span>",
+      "css": ".ds-mark{display:inline-flex;align-items:center;gap:7px;color:var(--ink,#1d1d1b);font:600 12px/16px 'Public Sans',system-ui,sans-serif;letter-spacing:.06em;text-transform:uppercase}"
+    },
+    {
+      "name": "Question bubble",
+      "kind": "card",
+      "refersTo": "question-bubble",
+      "description": "The visitor's question, set right.",
+      "html": "<p class=\"ds-q\">Compare monthly trips in 2025 with 2024.</p>",
+      "css": ".ds-q{display:inline-block;padding:10px 14px;border-radius:12px;background:var(--water-tint,#d6e5f1);color:var(--ink,#1d1d1b);font:14px/1.45 'Public Sans',system-ui,sans-serif}"
+    }
+  ],
+  "narrative": {
+    "northStar": "Uncertainty is terrain",
+    "overview": "The dashboard is a USGS quadrangle sheet, not an AI console. Every range the agent reports is drawn the way a map draws elevation: contour hairlines with index labels, a woodland tint between them, a benchmark at the point the forecast leaves measured ground. The run itself reads as a surveyed profile: counters, a context budget, one bar per step with its duration, ticks where events happened. The sheet refuses the category default of a dark neon dashboard with glowing cards.\n\nIt is dense and quiet. One typeface, black ink on survey paper, hairline rules instead of boxes, and colour used only where it carries a role. Precision and restraint are the expression; delight lives in the swarm character and in moments such as the reveal. Night is the same sheet read under a red-safe map light: deep blue-black ground, warm paper-white ink, contours lifted to a lit brown, red still reserved for predictions.",
+    "keyCharacteristics": [
+      "Survey paper ground, black ink, hairline rules of one device pixel.",
+      "Colour is a role, never decoration: ink measured, red predicted, water compared, brown ranges.",
+      "Verification states are printed survey marks (the benchmark triangle), never pills.",
+      "Graticule ticks on panel edges; one visible module grid (48px).",
+      "Tabular figures everywhere; unknown is \"—\" or \"cost n/a\", never 0.",
+      "Light and night are both first-class; charts redraw on a theme change."
+    ],
+    "rules": [
+      {
+        "name": "The One Red Rule",
+        "body": "Survey red marks what the agent predicts and nothing else: not errors, not alerts, not the caret, not a \"stop\" button. A reader can trust that anything red is a prediction.",
+        "section": "colors"
+      },
+      {
+        "name": "The Form Before Colour Rule",
+        "body": "Contour brown and survey red are close under deuteranopia (Ruling R-W8), so roles are also separated by form: forecasts are thick solid lines (≥ 2px), ranges are 1-device-pixel hairlines with index labels, comparisons are dashed.",
+        "section": "colors"
+      },
+      {
+        "name": "The Honest Unknown Rule",
+        "body": "An unknown figure is \"—\" and an unknown cost is \"cost n/a\". Never 0, never a guess.",
+        "section": "colors"
+      },
+      {
+        "name": "The Tabular Rule",
+        "body": "font-variant-numeric: tabular-nums is set on the body; numbers use compact units (3.93M, 12.4K) and axis ticks fall on round values.",
+        "section": "typography"
+      },
+      {
+        "name": "The Printed Sheet Rule",
+        "body": "If a surface needs to stand out, give it a rule or a tint, never a shadow or a glow.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "**Do** use survey red only for agent-predicted marks and values (`survey-red` / `night-red`).",
+      "**Do** give every token a night value and redraw charts on a theme change.",
+      "**Do** draw ranges as 1-device-pixel contour hairlines with \"80\" and \"95\" index labels and a woodland tint between them.",
+      "**Do** mark every forecast's origin with a vertical rule, its date, and a benchmark triangle on the x axis.",
+      "**Do** show unknowns as \"—\" and unknown cost as \"cost n/a\".",
+      "**Do** keep answers, questions and the composer on the 760px measure.",
+      "**Do** honour `prefers-reduced-motion`: no easing, a still tray rule, one swarm pose per state."
+    ],
+    "donts": [
+      "**Don't** use pills or badges for verification; use the benchmark triangle.",
+      "**Don't** add shadows, glows, gradients or glass; separate with rules and tints.",
+      "**Don't** colour a caret, an error or a destructive button red.",
+      "**Don't** rely on colour alone to tell a forecast from a range; keep the line weights and labels.",
+      "**Don't** hard-code dataset names, columns or geometry in the app; they come from `/meta` and the payloads.",
+      "**Don't** show a number the server did not send, and label fixture renders \"illustrative data\"."
+    ]
+  }
+}

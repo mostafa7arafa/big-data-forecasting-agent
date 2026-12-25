@@ -1,0 +1,306 @@
+"""Unit tests for artifact collection and attachment (Plan H1, Task 10)."""
+
+from __future__ import annotations
+
+import json
+
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
+from analyst.verify.artifacts import collect_artifacts
+from tests.unit.test_graph import (  # noqa: F401 - autouse events_service fixture
+    COUNT,
+    ScriptedModel,
+    answer_turn,
+    call,
+    events_service,
+    handles_in,
+    run,
+    tool_turn,
+    total,
+)
+
+
+def test_artifacts_in_order_distinct():
+    """Successful make_chart results return distinct ids in order made; errors and other tools ignored."""
+    messages = [
+        HumanMessage("show two charts"),
+        ToolMessage(
+            content="handle card",
+            name="query_metrics",
+            tool_call_id="q1",
+            artifact={"handle_id": "r_1111111111", "produced_by": "query_metrics", "governed": True},
+        ),
+        ToolMessage(
+            content="chart c_1111111111 queued",
+            name="make_chart",
+            tool_call_id="m1",
+            status="success",
+            artifact={"chart_id": "c_1111111111", "kind": "line", "handles": ["r_1111111111"]},
+        ),
+        ToolMessage(
+            content="ERROR: bad column",
+            name="make_chart",
+            tool_call_id="m2",
+            status="error",
+            artifact={"chart_id": "c_eeeeeeeeee", "kind": "line", "handles": ["r_1111111111"]},
+        ),
+        ToolMessage(
+            content="already fetched: chart c_1111111111 queued",
+            name="make_chart",
+            tool_call_id="m3",
+            status="success",
+            artifact={"chart_id": "c_1111111111", "kind": "line", "handles": ["r_1111111111"]},
+        ),
+        ToolMessage(
+            content="chart c_2222222222 queued",
+            name="make_chart",
+            tool_call_id="m4",
+            status="success",
+            artifact={"chart_id": "c_2222222222", "kind": "kpi", "handles": ["r_1111111111"]},
+        ),
+        AIMessage("Done."),
+    ]
+    assert collect_artifacts(messages) == ["c_1111111111", "c_2222222222"]
+
+
+def test_answer_attaches_dropped_chart():
+    """Model leaves Answer.charts=[] (or lists a wrong id); final answer gets turn's make_chart id."""
+
+    def make_kpi(messages):
+        hid = handles_in(messages)[-1]
+        spec = {
+            "kind": "kpi",
+            "title": "Total events",
+            "handle": hid,
+            "value": "event_count",
+            "label": "Events",
+        }
+        return tool_turn(call("make_chart", {"spec": spec}, "mc1"))
+
+    def answer_dropping_chart(messages):
+        hid = handles_in(messages)[-1]
+        n = int(total(hid))
+        text = f"There were {n:,} events."
+        turn = answer_turn(
+            text,
+            [{"text": text, "type": "descriptive", "values": [n], "handles": [hid]}],
+        )
+        turn.tool_calls[0]["args"]["charts"] = []
+        return turn
+
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("query_metrics", COUNT, "q1")),
+            make_kpi,
+            answer_dropping_chart,
+        ]
+    )
+    out = run(model, [HumanMessage("how many events? chart it")])
+    chart_msgs = [
+        m for m in out["messages"] if isinstance(m, ToolMessage) and m.name == "make_chart"
+    ]
+    assert len(chart_msgs) == 1
+    expected_id = chart_msgs[0].artifact["chart_id"]
+    assert out["answer"].verification.label == "verified", out["answer"].verification
+    assert out["answer"].charts == [expected_id]
+    assert out["messages"][-1].additional_kwargs["analyst_answer"]["charts"] == [expected_id]
+
+    # Model-listed bogus chart id is ignored in favour of the turn's real make_chart id.
+    def answer_with_bogus_chart(messages):
+        turn = answer_dropping_chart(messages)
+        turn.tool_calls[0]["args"]["charts"] = ["c_0000000000"]
+        return turn
+
+    model2 = ScriptedModel(
+        script=[
+            tool_turn(call("query_metrics", COUNT, "q2")),
+            make_kpi,
+            answer_with_bogus_chart,
+        ]
+    )
+    out2 = run(model2, [HumanMessage("how many events? chart it")])
+    assert out2["answer"].verification.label == "verified", out2["answer"].verification
+    assert out2["answer"].charts == [expected_id]
+
+
+def test_worker_charts_line_collected():
+    """Fix round 3 #11: worker report's charts: line attaches valid stored charts to the answer."""
+    from analyst.charts.spec import KpiChart
+    from analyst.data import registry
+    from analyst.semantic.compiler import MetricQuery
+    from analyst.worker import WORKER_PROMPT
+
+    assert "charts: c_" in WORKER_PROMPT
+
+    service = registry.get_service("events", None)
+    card = service.query_metrics(MetricQuery(metrics=["event_count"]))
+    stored = service.charts.save(
+        KpiChart(
+            kind="kpi",
+            title="Worker forecast",
+            handle=card.handle_id,
+            value="event_count",
+            label="Events",
+        ),
+        dataset="events",
+        cutoff=None,
+    )
+    cid = stored.chart_id
+
+    # Unit check on collect_artifacts: only CHART_ID_RE ids existing in store count;
+    # plain HumanMessages are ignored.
+    note = HumanMessage(
+        content=f"Forecast complete.\nhandles: {card.handle_id}\ncharts: {cid}, c_deadbeef00, bad_id",
+        additional_kwargs={"source": "async_subagent"},
+    )
+    plain = HumanMessage(content=f"charts: {cid}")
+    assert collect_artifacts([note], charts=service.charts) == [cid]
+    assert collect_artifacts([plain], charts=service.charts) == []
+    assert collect_artifacts([note]) == []  # no ChartStore -> unverified worker chart ids ignored
+
+    # End-to-end graph wake-up turn from a finished background worker notification.
+    n = int(total(card.handle_id))
+    model = ScriptedModel(
+        script=[
+            answer_turn(
+                f"Background forecast finished with {n:,} events.",
+                [
+                    {
+                        "text": f"{n:,} events",
+                        "type": "descriptive",
+                        "values": [n],
+                        "handles": [card.handle_id],
+                    }
+                ],
+            )
+        ]
+    )
+    out = run(
+        model,
+        [
+            HumanMessage("run background forecast"),
+            note,
+        ],
+    )
+    assert out["answer"].verification.label == "verified", out["answer"].verification
+    assert out["answer"].charts == [cid]
+
+
+def test_charts_kept_when_no_draft():
+    """Fix round 3 #12: charts made in a turn survive even when draft is None."""
+    from tests.unit.test_graph import json_turn, provider_model
+
+    def make_kpi(messages):
+        hid = handles_in(messages)[-1]
+        spec = {
+            "kind": "kpi",
+            "title": "Events",
+            "handle": hid,
+            "value": "event_count",
+            "label": "Events",
+        }
+        return tool_turn(call("make_chart", {"spec": spec}, "mc_nodraft"))
+
+    model = provider_model(
+        [
+            tool_turn(call("query_metrics", COUNT, "q_nodraft")),
+            make_kpi,
+            json_turn({"narrative": {"bad": 1}, "claims": "invalid"}),
+        ]
+    )
+    out = run(model, [HumanMessage("how many events? chart it")])
+    chart_msgs = [
+        m for m in out["messages"] if isinstance(m, ToolMessage) and m.name == "make_chart"
+    ]
+    assert len(chart_msgs) == 1
+    expected_id = chart_msgs[0].artifact["chart_id"]
+    assert out["draft"] is None
+    assert out["answer"].verification.reason == "no structured answer"
+    assert out["answer"].charts == [expected_id]
+
+
+def test_worker_charts_line_last_and_markdown_forms():
+    """Fix round 4 #8: only the last charts: line is read; bullet and bold forms accepted."""
+    from analyst.charts.spec import KpiChart
+    from analyst.data import registry
+    from analyst.semantic.compiler import MetricQuery
+
+    service = registry.get_service("events", None)
+    card = service.query_metrics(MetricQuery(metrics=["event_count"]))
+    c1 = service.charts.save(
+        KpiChart(kind="kpi", title="Chart 1", handle=card.handle_id, value="event_count", label="E1"),
+        dataset="events",
+        cutoff=None,
+    ).chart_id
+    c2 = service.charts.save(
+        KpiChart(kind="kpi", title="Chart 2", handle=card.handle_id, value="event_count", label="E2"),
+        dataset="events",
+        cutoff=None,
+    ).chart_id
+
+    for body in (
+        f"Intermediate\ncharts: {c1}\nFinal\ncharts: {c2}",
+        f"Intermediate\ncharts: {c1}\n- charts: {c2}",
+        f"Intermediate\ncharts: {c1}\n* charts: {c2}",
+        f"Intermediate\ncharts: {c1}\n**charts:** {c2}",
+        f"Intermediate\ncharts: {c1}\n**charts**: {c2}",
+        f"Intermediate\ncharts: {c1}\n- **charts:** {c2}",
+        f"Intermediate\ncharts: {c1}\n* **charts:** {c2}",
+    ):
+        note = HumanMessage(content=body, additional_kwargs={"source": "async_subagent"})
+        assert collect_artifacts([note], charts=service.charts) == [c2], body
+
+    # Last line saying none clears earlier chart lines.
+    none_note = HumanMessage(
+        content=f"charts: {c1}\n**charts:** none",
+        additional_kwargs={"source": "async_subagent"},
+    )
+    assert collect_artifacts([none_note], charts=service.charts) == []
+
+
+def _check(content, status="success"):
+    return ToolMessage(content, name="check_async_task", tool_call_id="k1", status=status)
+
+
+def test_check_async_task_result_counts_like_a_notification():
+    """The report read with check_async_task gives its charts and handles too."""
+    from analyst.charts.spec import KpiChart
+    from analyst.data import registry
+    from analyst.semantic.compiler import MetricQuery
+    from analyst.verify import collect_handles
+
+    service = registry.get_service("events", None)
+    hid = service.query_metrics(MetricQuery(metrics=["event_count"])).handle_id
+    cid = service.charts.save(
+        KpiChart(kind="kpi", title="W", handle=hid, value="event_count", label="Events"),
+        dataset="events",
+        cutoff=None,
+    ).chart_id
+    report = (
+        "charts: c_1111111111\nReport.\n"
+        f"handles: {hid}, r_deadbeef00\ncharts: {cid}, c_deadbeef00, bad_id"
+    )
+
+    def found(message):
+        return (
+            collect_artifacts([message], service.charts),
+            list(collect_handles([message], service.store)),
+        )
+
+    done = {"status": "success", "thread_id": "t1", "result": report}
+    assert found(_check(json.dumps(done))) == ([cid], [hid])
+    # an answer with media: the status JSON, then the report's own blocks
+    blocks = [
+        {"type": "text", "text": json.dumps({"status": "success", "thread_id": "t1"})},
+        {"type": "text", "text": report},
+    ]
+    assert found(_check(blocks)) == ([cid], [hid])
+
+    nothing = ([], [])
+    assert found(_check(json.dumps(done), status="error")) == nothing
+    assert found(_check(json.dumps({**done, "status": "error"}))) == nothing
+    assert found(_check(report)) == nothing  # not a check result
+    assert found(_check(json.dumps({"status": "success", "result": 5}))) == nothing
+    other = ToolMessage(json.dumps(done), name="run_sql", tool_call_id="k2")
+    assert found(other) == nothing
+    assert collect_artifacts([_check(json.dumps(done))]) == []  # no chart store

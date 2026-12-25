@@ -1,5 +1,6 @@
 """Deterministic answer verification: number tracing, causal policy, labels."""
 
+from analyst.verify.artifacts import collect_artifacts
 from analyst.verify.claims import (
     CAUSAL_CUES,
     HEDGES,
@@ -10,7 +11,13 @@ from analyst.verify.claims import (
     unsupported_causes,
     verify_answer,
 )
-from analyst.verify.numbers import StatedNumber, extract_numbers, matches
+from analyst.verify.numbers import (
+    StatedNumber,
+    extract_label_values,
+    extract_numbers,
+    matches,
+)
+from analyst.verify.rows import check_table_rows
 from analyst.verify.trace import (
     HandleInfo,
     collect_handles,
@@ -26,7 +33,10 @@ __all__ = [
     "StatedNumber",
     "allowed_fact_ids",
     "causal_sentences",
+    "check_table_rows",
+    "collect_artifacts",
     "collect_handles",
+    "extract_label_values",
     "extract_numbers",
     "is_hedged",
     "load_handle_info",

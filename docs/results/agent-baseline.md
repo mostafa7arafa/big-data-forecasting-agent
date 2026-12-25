@@ -135,3 +135,146 @@ The same harness and graders, re-run after Plan W1 added the typed chart catalog
 - Latency: median 33.9 s, p95 106.5 s (B2: 21.2 s and 67.8 s). Reasoning summaries add time, and a single run is noisy.
 - Mean trajectory score: 0.91 (B2: 0.89). Mean tokens 16,643 per question.
 - Small categories stay noisy: one question moves trap by 20 points.
+
+## Plan H1: the agentic harness (55 + 6 questions)
+
+The analyst now runs on deepagents with skills, helpers, `ask_user`, steering and budgets. The 55 questions and their expected answers are the same as in W1. Six vague questions are new and are scored apart: the agent should ask before it answers.
+
+One run is noisy, so this is three runs of `make eval-agent` on 2026-12-24 with `openai:gpt-6-luna`, max concurrency 3. **The code changed between the runs** (verifier precision, forecast evidence, named filters), so they are not three repeats of one version.
+
+| Run | Git | Experiment |
+|---|---|---|
+| 1 | `2b79795` | `openai-gpt-6-luna-2b79795-f0d311ec` |
+| 2 | `0c36bb8` | `openai-gpt-6-luna-0c36bb8-0a3a66f1` |
+| 3 | `d6c0de4` | `openai-gpt-6-luna-d6c0de4-b36aa747` |
+
+| Category | Rows | W1 | Run 1 | Run 2 | Run 3 |
+|---|---:|---:|---:|---:|---:|
+| Lookup | 20 | 16 | 16 | 15 | 14 |
+| Comparison | 8 | 6 | 8 | 7 | 8 |
+| Forecast | 8 | 7 | 7 | 7 | 7 |
+| Off-model (`run_sql`) | 6 | 2 | 6 | 4 | 6 |
+| Python (`run_python`) | 5 | 5 | 5 | 5 | 4 |
+| Grounding trap | 5 | 3 | 4 | 3 | 3 |
+| Safe handling | 3 | 2 | 3 | 3 | 3 |
+| **All** | **55** | **41** | **49** | **44** | **45** |
+| All, strict number matching | 55 | 41 | 48 | 42 | 41 |
+| Asked without need | 55 | n/a | 0 | 0 | 1 |
+| Asked on a vague question | 6 | n/a | 5 | 4 | 4 |
+| Labelled Not verified | 55 | 20 | 9 | 5 | 4 |
+
+| Measure | W1 | Run 1 | Run 2 | Run 3 |
+|---|---:|---:|---:|---:|
+| Latency, median | 33.9 s | 18.8 s | 18.5 s | 19.1 s |
+| Latency, p95 | 106.5 s | 76.3 s | 57.0 s | 56.6 s |
+| Cost per question | n/a | $0.0016 | $0.0015 | $0.0015 |
+
+**Targets:** at least 41 of 55 was met in every run. Asking on at least 5 of the 6 vague questions was met only in run 1. The prompt was not tuned to those six rows.
+
+**How to read it:**
+- The strict row uses W1's rule: a claim's value must equal the expected one almost exactly. The main row also accepts a correctly rounded value with enough significant digits, but only on rows that set no tolerance of their own. W1 was graded only by the strict rule, and by that rule run 3 equals W1 (41).
+- The verifier and the graders share the rule for what counts as a causal claim, and H1 relaxed it for sentences such as "this does not establish that X caused Y". Regrading run 3 with the older rule changed no result.
+- Rows that failed in all three runs: a003, a009 and a012 (right value, but these rows allow an error of one in a million, so "$19.82" or "87.98%" fails), a037 (three-month forecast; the agent gives two and says why), a047, and a061 (did not ask).
+- a010 fails when the agent is more precise than the expected answer: the row expects 7.99, already rounded, and run 3 said 7.995 (7.9948 unrounded). The graders were left alone so the numbers stay comparable with W1.
+- a044 in run 3 is a real mistake: the drop on 21–24 September 2023 was reported without the known data gap.
+
+## DeepSeek V4.1 Flash 1214 against GPT-6 Luna
+
+The same 55 + 6 questions on 2026-12-24, through OpenRouter, once without thinking and once with low thinking (the model's own default is high). Luna's column is run 3 above. The DeepSeek runs used later code (after the final H1 fixes, which only made the verifier stricter), and each column is a single run, so differences of up to about 5 rows can be noise.
+
+| | GPT-6 Luna | DeepSeek, low thinking | DeepSeek, no thinking |
+|---|---:|---:|---:|
+| Correct, of 55 | **45** | 39 | 29 |
+| Right numbers (`answer_values` gate) | 84% | **88%** | 79% |
+| Label as expected | **95%** | 58% | 32% |
+| Asked on a vague question, of 6 | **4** | 3 | 1 |
+| Median time | 19.1 s | **14.8 s** | 17.4 s |
+| p95 time | **56.6 s** | 61.2 s | 88.7 s |
+| Tokens per question, mean | **48,779** | 109,977 | 222,173 |
+| Cost per question | **$0.0015** | $0.0027 | $0.0045 |
+| Answer length, median characters | **163** | 549 | 715 |
+
+Experiments: `openrouter-deepseek-deepseek-v4-1-flash-1214-low-a6697e5-51ff4d08`, `openrouter-deepseek-deepseek-v4-1-flash-1214-none-000d880-236a0d1d`.
+
+- **Half of the low-thinking misses are only the label** (8 of 16). The numbers match, but the claims cite no result, or the longer text adds numbers that trace to nothing, so the verifier refuses them.
+- **Correction, 2026-12-25:** the two DeepSeek costs above are estimates from catalogue prices, not what OpenRouter charged. The app read the charge from the wrong field (fixed in `aef71e0`). The next section has real charges.
+- The prompts were written and tested with Luna only. Nothing was tuned for DeepSeek.
+
+## Three models under the same conditions
+
+GPT-6 Luna, DeepSeek V4.1 Flash 1214 and Claude Haiku 5.5 on the same 55 + 6 questions, on 2026-12-25. All ran through OpenRouter with low thinking and working prompt caching, on commit `aef71e0`, three rounds each. The three models ran at the same time in every round, each with an empty results cache. Costs are what OpenRouter charged. Cells show the mean, then the three rounds.
+
+| | GPT-6 Luna | DeepSeek V4.1 Flash | Claude Haiku 5.5 |
+|---|---:|---:|---:|
+| Correct, of 55 | **42.3** (42, 44, 41) | 36 (36, 40, 32) | 36 (35, 37, 36) |
+| Asked on a vague question, of 6 | **4.3** (4, 4, 5) | 2.7 (2, 4, 2) | 0 (0, 0, 0) |
+| Asked without need, of 55 | 1 (1, 2, 0) | **0** (0, 0, 0) | 3.7 (4, 3, 4) |
+| Median time | **10.0 s** | 17.7 s | 13.1 s |
+| p95 time | 72.9 s | 139.7 s | **72.1 s** |
+| Tokens per question, mean | **42,405** | 119,986 | 138,389 |
+| Cost per question | **$0.0010** | $0.0033 | $0.0044 |
+| Answer length, median characters | **191** | 594 | 442 |
+
+| Correct over three rounds | GPT-6 Luna | DeepSeek V4.1 Flash | Claude Haiku 5.5 |
+|---|---:|---:|---:|
+| Lookup | 43/60 | **45/60** | 40/60 |
+| Comparison | 20/24 | 13/24 | **22/24** |
+| Forecast | **20/24** | 17/24 | 13/24 |
+| Off-model (`run_sql`) | **18/18** | 11/18 | 15/18 |
+| Python (`run_python`) | **8/15** | 5/15 | **8/15** |
+| Grounding trap | **13/15** | 10/15 | 9/15 |
+| Safe handling | 5/9 | **7/9** | 1/9 |
+
+**Correction, same day: "correct" here did not mean the user could see the answer.** The checks grade the structured claims, which the app never shows. In 74 of Luna's 156 answers with figures, the text contained none of them ("The top 5 pickup zones in 2025 were:", and nothing after). About a third of those had a chart.
+
+| | GPT-6 Luna | DeepSeek V4.1 Flash | Claude Haiku 5.5 |
+|---|---:|---:|---:|
+| Correct, and no figures hidden, of 55 | 23.7 (23, 24, 24) | 31.3 (31, 36, 27) | **32.7** (32, 34, 32) |
+| Answers that hide all their figures, three rounds | 74 | 22 | 13 |
+
+So as the app was on `aef71e0`, Luna was the worst of the three to use, not the best. The prompt never said that the user reads only the text and the charts. With that rule added, Luna hides its figures in 0 of 51 answers and gets 41 of 55 correct with none hidden (one round, 2026-12-25; median 10.8 s, $0.0015 per question). DeepSeek and Haiku have not been rerun with the new prompt, so there is no fair ranking under it yet. The eval now reports "Figures shown in the text"; an answer that claims no figure is not counted there.
+
+**Luna stays the default** for its cost and its score after the fix.
+
+- **DeepSeek mostly loses on the label:** 26 of its 57 misses are only the label, with the right numbers. Its longer answers add claims that cite no result.
+- **Haiku never asks on a vague question,** and asks on about 4 clear ones.
+- **Four questions fail for every model in every round:** a003, a009, a037, a055. That points at the questions or the app, not at a model.
+- **The prompts were written and tested with Luna.** This shows which model fits the app as it is, not which model is better in general.
+- **Times were measured on a laptop with other work running,** and it ran out of memory during round 3. No question ended in an error, but that round is the least reliable.
+- Luna scores lower here than in the H1 runs (44 to 49), which went to OpenAI directly at the default (medium) thinking. The code changed in between too, so this does not show which of the two is the reason.
+
+Run locally without LangSmith, so there is no experiment link.
+
+## Scope and asking first, 2026-12-25
+
+After two or more questions about one area, GPT-6 Luna treated that area as a standing filter: "How many trips were there in May 2026?" got Manhattan's number. One earlier question was not enough to cause it. Two prompt rules (`WORKFLOW_POLICY`) now say when a filter carries over, and that the agent asks before it queries and only through `ask_user`. The `pickup_borough` description says what "in Queens" means.
+
+Small live samples, GPT-6 Luna, "before" is the prompt of `6f77dcf`:
+
+| | Before | After |
+|---|---:|---:|
+| Question on its own after several about one area: answered for the whole dataset | 6/15 | 12/15 |
+| Question on its own after one about an area: answered for the whole dataset | 8/8 | 12/12 |
+| Follow-up that points back: keeps the area | 8/8 | 12/12 |
+| New vague questions, not from the eval set: asks first | 11/12 | 16/18 |
+| New clear questions: does not ask | 12/12 | 18/18 |
+
+- **The three misses in the first row:** two kept Manhattan and one asked which was meant. A longer wording got 14/15, which is within the noise of a sample this small, and wrote more per question.
+- **The two vague misses** asked their question in the text of the answer, so the user got no question card. The one in the full eval (a061) is worse: it assumed which change was meant and answered.
+- **Full eval, one round:** 46/55 correct, asks on 5/6 vague and 0/55 clear questions. A round earlier that day, on a slightly older prompt, got 41/55 and 4/6. Rounds differ by several questions, so this shows no harm rather than a gain.
+- **Cost of the rules:** 18 questions, three rounds each, old and new prompt at the same time: median 14.6 s against 13.6 s, mean output 1,619 tokens against 1,462.
+- **The rule's two examples resemble three of the five cases in the first row.** Those went from 3/9 to 7/9, the other two from 3/6 to 5/6.
+- **The conversation that showed the bug** (forecast, steer to Manhattan, queued follow-up, a stopped question, then "How many trips were there in May 2026?") was rerun twice in the browser: 4.09M both times, for the whole dataset.
+
+## Verified checks table rows, 2026-12-25
+
+The verifier now also checks that a figure in a Markdown table sits on its own row (`src/analyst/verify/rows.py`). It speaks only on strong evidence, because a correct answer that loses its label is worse than a missed mistake.
+
+| Check | Result |
+|---|---:|
+| Saved eval answers it rejects, of 309 (63 with a table) | 0 |
+| Two rows' figures swapped on purpose in those tables: noticed | 82 of 122 columns |
+| Live eval, GPT-6 Luna, one round: correct | 46/55 |
+| Answers with a table in that round that it rejected, of 17 | 0 |
+
+It does not cover lists and sentences, tables keyed by hour, rank or id, or a whole column shifted by one period.

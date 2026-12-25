@@ -268,23 +268,6 @@ def test_wide_long_frames_keep_every_handle_line(svc, monkeypatch):
     assert "(rows omitted; use describe)" in msg.content
 
 
-def test_clearing_stub_uses_entry_produced_by():
-    from analyst.middleware.clearing import stub_for
-
-    msg = ToolMessage(
-        content="x",
-        tool_call_id="1",
-        artifact={
-            "handles": [
-                {"handle_id": "r_aaaaaaaaaa", "produced_by": "run_python"},
-                {"handle_id": "r_bbbbbbbbbb", "produced_by": "other_tool"},
-            ]
-        },
-    )
-    text = stub_for(msg)
-    assert "r_aaaaaaaaaa (run_python)" in text and "r_bbbbbbbbbb (other_tool)" in text
-
-
 def test_same_code_and_name_different_tables_get_distinct_handles(svc, monkeypatch):
     code = "save(load('r_0123456789').head(), 'res')  # " + "pad " * 200
     f1 = frame(svc, "res-1", pa.table({"v": [1.0]}), "one.parquet")

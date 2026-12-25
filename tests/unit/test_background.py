@@ -471,6 +471,96 @@ def test_guard_passes_other_tools_through():
     assert BackgroundGuard(3).wrap_tool_call(request, lambda r: "checked") == "checked"
 
 
+def test_guard_stops_polling_same_running_task_in_same_run():
+    """Task 11 A4: first check unchanged; second check in same run returns stop-polling note."""
+    import json
+
+    from langgraph.types import Command
+
+    expected = "Still running. Its result arrives by itself; finish your answer now."
+
+    def check_cmd(task_id: str, call_id: str, status: str) -> Command:
+        payload = json.dumps({"status": status, "thread_id": f"th-{task_id}"})
+        return Command(
+            update={
+                "messages": [ToolMessage(payload, tool_call_id=call_id, name="check_async_task")],
+                "async_tasks": {task_id: {"task_id": task_id, "status": status}},
+            }
+        )
+
+    def check_req(tc: dict, tasks: dict, messages: list) -> ToolCallRequest:
+        state = {"messages": messages, "async_tasks": tasks}
+        return ToolCallRequest(
+            tool_call=tc, tool=None, state=state, runtime=_tool_runtime(BG_CTX, state)
+        )
+
+    guard = BackgroundGuard(3)
+    c1 = call("check_async_task", {"task_id": "t1"}, "c1")
+    c2 = call("check_async_task", {"task_id": "t1"}, "c2")
+    c3 = call("check_async_task", {"task_id": "t2"}, "c3")
+
+    # First check in this run: unchanged.
+    req1 = check_req(c1, _running(1), [HumanMessage("run forecast"), AIMessage("", tool_calls=[c1])])
+    first = guard.wrap_tool_call(req1, lambda r: check_cmd("t1", "c1", "running"))
+    first_msg = first.update["messages"][0]
+    assert first_msg.content != expected
+    assert '"running"' in first_msg.content
+
+    # Second check on the same still-running task in this run (async & sync): rewritten.
+    msgs_after_first = [
+        HumanMessage("run forecast"),
+        AIMessage("", tool_calls=[c1]),
+        first_msg,
+        AIMessage("", tool_calls=[c2]),
+    ]
+    req2 = check_req(c2, _running(1), msgs_after_first)
+    second = guard.wrap_tool_call(req2, lambda r: check_cmd("t1", "c2", "running"))
+    assert second.update["messages"][0].content == expected
+
+    async def ahandler(r):
+        return check_cmd("t1", "c2", "pending")
+
+    second_async = asyncio.run(guard.awrap_tool_call(req2, ahandler))
+    assert second_async.update["messages"][0].content == expected
+
+    # If the task actually finished on the second check, return its real result.
+    finished = guard.wrap_tool_call(req2, lambda r: check_cmd("t1", "c2", "success"))
+    assert '"success"' in finished.update["messages"][0].content
+
+    # Different task id in the same run is unchanged.
+    req_other = check_req(
+        c3, _running(2), [*msgs_after_first[:-1], AIMessage("", tool_calls=[c3])]
+    )
+    other = guard.wrap_tool_call(req_other, lambda r: check_cmd("t2", "c3", "running"))
+    assert other.update["messages"][0].content != expected
+
+    # First check of the same task in a NEW run (after a new HumanMessage) is unchanged.
+    c4 = call("check_async_task", {"task_id": "t1"}, "c4")
+    req_new_run = check_req(
+        c4,
+        _running(1),
+        [*msgs_after_first, HumanMessage("any update?"), AIMessage("", tool_calls=[c4])],
+    )
+    new_run = guard.wrap_tool_call(req_new_run, lambda r: check_cmd("t1", "c4", "running"))
+    assert new_run.update["messages"][0].content != expected
+
+    # Two checks of the same running task in ONE message: first unchanged, second rewritten.
+    p1 = call("check_async_task", {"task_id": "t1"}, "p1")
+    p2 = call("check_async_task", {"task_id": "t1"}, "p2")
+    parallel_msgs = [HumanMessage("run forecast"), AIMessage("", tool_calls=[p1, p2])]
+    res_p1 = guard.wrap_tool_call(
+        check_req(p1, _running(1), parallel_msgs),
+        lambda r: check_cmd("t1", "p1", "running"),
+    )
+    res_p2 = guard.wrap_tool_call(
+        check_req(p2, _running(1), parallel_msgs),
+        lambda r: check_cmd("t1", "p2", "running"),
+    )
+    assert res_p1.update["messages"][0].content != expected
+    assert '"running"' in res_p1.update["messages"][0].content
+    assert res_p2.update["messages"][0].content == expected
+
+
 # --- worker ------------------------------------------------------------------
 
 
@@ -682,6 +772,36 @@ def test_worker_has_no_async_tools():
     names = set(worker_graph.nodes["tools"].bound.tools_by_name)
     assert not names & ASYNC_TASK_TOOL_NAMES
     assert model.bound and set(model.bound[-1]) == {t.name for t in DATA_TOOLS}
+
+
+def test_worker_has_call_limits():
+    from analyst.worker import build_worker as build
+    from analyst.worker import graph as worker_graph
+
+    for worker in (worker_graph, build(model=ScriptedModel(script=[]))):
+        nodes = set(worker.nodes)
+        assert any("ModelCallLimitMiddleware" in n for n in nodes), nodes
+        assert "thread_tool_call_count" in worker.channels
+
+
+def test_worker_has_no_execute_or_task():
+    import importlib
+
+    import analyst.worker as worker_mod
+
+    reloaded = importlib.reload(worker_mod)
+    for worker in (reloaded.graph, reloaded.build_worker(model=ScriptedModel(script=[]))):
+        names = set(worker.nodes["tools"].bound.tools_by_name)
+        assert "execute" not in names, names
+        assert "task" not in names, names
+
+    model, _ = run_worker(
+        [AIMessage("nothing to do\nhandles: none")],
+        format_context_header(AnalystContext(dataset="events")) + "\nhi",
+    )
+    assert model.bound
+    bound = set(model.bound[0])
+    assert "execute" not in bound and "task" not in bound
 
 
 def test_worker_blocks_non_data_tools():

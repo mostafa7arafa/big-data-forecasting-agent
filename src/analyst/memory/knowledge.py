@@ -9,9 +9,11 @@ its cutoff.
 from collections.abc import Callable
 from datetime import date
 
+from analyst.data.results import is_result_handle_id
 from analyst.errors import UnknownNameError
 from analyst.semantic.model import (
     ContextFact,
+    Filter,
     Memory,
     MemoryItem,
     Quirk,
@@ -53,13 +55,28 @@ here and in a forecast card's `candidates_source`.\
 """
 
 
+_DESCRIBE_ONLY_TARGETS = frozenset({"coverage", "schema"})
+
+
+def _is_describe_target(topic: str) -> bool:
+    return (
+        topic in _DESCRIBE_ONLY_TARGETS
+        or topic.startswith("dimension:")
+        or is_result_handle_id(topic)
+    )
+
+
 def read_topic(memory: Memory, topic: str, *, cutoff: date | None) -> str:
     """Render one knowledge topic as compact Markdown (at most 4,096 chars)."""
     if topic not in TOPICS:
         available = ", ".join(TOPICS)
+        if _is_describe_target(topic):
+            hint = f"call describe({topic!r}) instead; or read_knowledge with one of: {available}"
+        else:
+            hint = f"call read_knowledge with one of: {available}"
         raise UnknownNameError(
             f"unknown knowledge topic {topic!r}; available: {available}",
-            hint=f"call read_knowledge with one of: {available}",
+            hint=hint,
         )
     if topic == "recap":
         # Free prose cannot be date-filtered, so it never leaks past a cutoff.
@@ -71,7 +88,8 @@ def read_topic(memory: Memory, topic: str, *, cutoff: date | None) -> str:
 
 
 def describe_metrics(model: SemanticModel) -> str:
-    """One line per metric: name, synonyms, unit and description."""
+    """One line per metric: name, synonyms, unit, approved filters and description."""
+    approved_filters = {f.name for f in model.filters if f.status == "approved"}
     lines: list[str] = []
     for metric in model.metrics:
         parts = [metric.name]
@@ -79,6 +97,9 @@ def describe_metrics(model: SemanticModel) -> str:
             parts.append(f"synonyms={metric.synonyms}")
         if metric.unit:
             parts.append(f"unit={metric.unit}")
+        shown_filters = [name for name in metric.filters if name in approved_filters]
+        if shown_filters:
+            parts.append(f"filters: {', '.join(shown_filters)}")
         if metric.description:
             parts.append(metric.description)
         lines.append(": ".join(parts))
@@ -98,12 +119,52 @@ def describe_dimensions(model: SemanticModel) -> str:
     return "\n".join(lines)
 
 
+_FILTERS_HEADER = (
+    "\n\n## Filters (name filters in words in your answer, "
+    "not their codes or thresholds)"
+)
+
+
+def _filter_line(flt: Filter) -> str:
+    line = f"- {flt.name}: `{flt.expr}`"
+    if flt.description:
+        line += f" — {flt.description}"
+    return line
+
+
 def _metrics_topic(memory: Memory, cutoff: date | None) -> str:
     approved = memory.semantic.model_copy(
-        update={"metrics": _approved(memory.semantic.metrics)}
+        update={
+            "metrics": _approved(memory.semantic.metrics),
+            "filters": _approved(memory.semantic.filters),
+        }
     )
     body = describe_metrics(approved) or "no metrics are approved yet"
-    return _section("metrics", body)
+    out = _section("metrics", body)
+    if not approved.filters:
+        return out
+    filter_lines = [_filter_line(f) for f in approved.filters]
+    full = out + _FILTERS_HEADER + "\n" + "\n".join(filter_lines)
+    if len(full) <= MAX_CHARS:
+        return full
+    if len(out) >= MAX_CHARS:
+        return out
+    kept: list[str] = []
+    for idx, line in enumerate(filter_lines):
+        remaining = len(filter_lines) - (idx + 1)
+        tail = f"\n… (+{remaining} more)" if remaining else ""
+        candidate = out + _FILTERS_HEADER + "\n" + "\n".join([*kept, line]) + tail
+        if len(candidate) <= MAX_CHARS:
+            kept.append(line)
+        else:
+            break
+    if kept:
+        omitted = len(filter_lines) - len(kept)
+        return out + _FILTERS_HEADER + "\n" + "\n".join(kept) + f"\n… (+{omitted} more)"
+    fallback = out + _FILTERS_HEADER + f"\n… (+{len(filter_lines)} more)"
+    if len(fallback) <= MAX_CHARS:
+        return fallback
+    return out
 
 
 def _dimensions_topic(memory: Memory, cutoff: date | None) -> str:

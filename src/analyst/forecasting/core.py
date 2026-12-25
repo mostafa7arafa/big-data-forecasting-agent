@@ -389,7 +389,32 @@ def backtest(
     ):
         windows -= 1
     if windows < 3 or pd.isna(history):
-        raise InvalidRequestError("series too short for at least 3 backtest windows")
+        n = 0 if pd.isna(history) else int(history)
+        unit = "months" if freq == "MS" else "days"
+        needed = max(2 * season + 3 * horizon, 2 * season + horizon + 2 * step)
+        max_horizon = min((n - 2 * season) // 3, n - 2 * season - 2 * step)
+        if max_horizon >= 1:
+            raise InvalidRequestError(
+                f"series too short for at least 3 backtest windows: "
+                f"shortest series has {n} {unit}, horizon {horizon} needs {needed}, "
+                f"longest horizon that works is {max_horizon}",
+                hint=(
+                    f"re-run forecast with horizon={max_horizon} (or smaller) and "
+                    f"tell the user the data is too short for horizon {horizon}; "
+                    "do not build another forecast by hand"
+                ),
+            )
+        min_needed = max(2 * season + 3, 2 * season + 1 + 2 * step)
+        raise InvalidRequestError(
+            f"series too short for at least 3 backtest windows: "
+            f"shortest series has {n} {unit}, horizon {horizon} needs {needed}, "
+            f"no horizon works (needs at least {min_needed} {unit})",
+            hint=(
+                f"tell the user the data ({n} {unit}) is too short to backtest any "
+                f"horizon (needs at least {min_needed} {unit}); "
+                "do not build another forecast by hand"
+            ),
+        )
     if windows != requested:
         _series_record(
             series,

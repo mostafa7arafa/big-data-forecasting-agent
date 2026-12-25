@@ -8,9 +8,11 @@ message's ``response_metadata["analyst_trace"]`` as ISO strings
 stamped on the ``ToolMessage`` (inside a ``Command`` update too).
 
 Live events go through LangGraph's stream writer as ``{"type": "trace",
-"event": "step_started" | "step_finished", "step": <StepTrace dict>}``; they
-are visible to a ``stream_mode="custom"`` consumer and silently dropped
-outside a graph.
+"event": "step_started" | "step_finished", "step": <StepTrace dict>}``; a
+``step_finished`` also carries ``"first_token_at"`` (ISO or ``None``), so a
+live client reports time to first token as the saved trace does. They are
+visible to a ``stream_mode="custom"`` consumer and silently dropped outside a
+graph.
 
 Time to first token: the agent loop calls the model with no per-call config,
 so a callback cannot be attached to the request itself (``with_config`` is
@@ -45,6 +47,7 @@ from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.tracers.context import register_configure_hook
 from langgraph.config import get_config, get_stream_writer
+from langgraph.errors import GraphBubbleUp
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.runtime import Runtime
 from langgraph.types import Command
@@ -107,19 +110,30 @@ _first_token: ContextVar[BaseCallbackHandler | None] = ContextVar(
 register_configure_hook(_first_token, inheritable=False)
 
 
-def emit(event: str, step: StepTrace | None) -> None:
-    """Write a trace event to the graph's custom stream; a no-op outside a graph."""
+def emit(
+    event: str,
+    step: StepTrace | None,
+    *,
+    first_token_at: str | None = None,
+) -> None:
+    """Write a trace event to the graph's custom stream; a no-op outside a graph.
+
+    A ``step_finished`` event carries ``first_token_at`` (ISO, ``None`` when the
+    step streamed no token or is not a model call), so a live client computes
+    time to first token the way the saved trace does.
+    """
     try:
         writer = get_stream_writer()
     except RuntimeError:  # not inside a runnable context
         return
-    writer(
-        {
-            "type": "trace",
-            "event": event,
-            "step": step.model_dump(mode="json") if step is not None else None,
-        }
-    )
+    payload: dict[str, Any] = {
+        "type": "trace",
+        "event": event,
+        "step": step.model_dump(mode="json") if step is not None else None,
+    }
+    if event == "step_finished":
+        payload["first_token_at"] = first_token_at
+    writer(payload)
 
 
 def run_id_of(runtime: Any) -> str | None:
@@ -221,7 +235,7 @@ async def atimed_model_call(
 ) -> tuple[Any, AIMessage | None]:
     """Run a model call outside the agent loop as a traced step.
 
-    For graph nodes that call a model directly (plan, compaction): the same
+    For graph nodes that call a model directly outside the agent loop: the same
     live events, first-token probe and stamp the middleware gives agent model
     calls. ``raw_of(result)`` picks the call's raw AI message; the stamped
     copy is returned for the node to hand to the run trace (``None`` when the
@@ -251,6 +265,7 @@ async def atimed_model_call(
     ended = _now()
     raw = raw_of(result)
     if not isinstance(raw, AIMessage):
+        # No AI message: the saved trace has no step for it, so no first token either.
         emit("step_finished", step.model_copy(update={"ended_at": ended}))
         return result, None
     marks = {
@@ -261,7 +276,7 @@ async def atimed_model_call(
         "name": name,
     }
     stamped = _stamped(raw, marks)
-    emit("step_finished", model_step(stamped, _live_info(model)))
+    emit("step_finished", model_step(stamped, _live_info(model)), first_token_at=marks["first_token_at"])
     return result, stamped
 
 
@@ -301,6 +316,9 @@ async def _stop_thread_work(tool_name: str) -> None:
 class TraceMiddleware(AgentMiddleware):
     """Wall-clock stamps on model and tool calls, plus live trace events."""
 
+    def __init__(self, *, on_model_message: Callable[..., None] | None = None) -> None:
+        self._on_model_message = on_model_message
+
     # --- model calls
 
     def _start_model(self, request: ModelRequest) -> tuple[StepTrace, datetime]:
@@ -325,7 +343,7 @@ class TraceMiddleware(AgentMiddleware):
         model: Any = None,
     ) -> Any:
         ended = _now()
-        marks = {
+        marks: dict[str, Any] = {
             "step_id": step.id,
             "started_at": _iso(started),
             "ended_at": _iso(ended),
@@ -333,12 +351,14 @@ class TraceMiddleware(AgentMiddleware):
         }
         result, message = _stamp_model_result(result, marks)
         if message is not None:
+            if self._on_model_message is not None:
+                self._on_model_message(message, _live_info(model))
             done = model_step(message, _live_info(model)).model_copy(
                 update={"name": step.name}
             )
         else:
             done = step.model_copy(update={"ended_at": ended})
-        emit("step_finished", done)
+        emit("step_finished", done, first_token_at=marks["first_token_at"])
         return result
 
     def _failed(self, step: StepTrace, exc: BaseException) -> None:
@@ -413,6 +433,8 @@ class TraceMiddleware(AgentMiddleware):
         step, started = self._start_tool(request)
         try:
             result = handler(request)
+        except GraphBubbleUp:
+            raise
         except BaseException as exc:
             self._failed(step, exc)
             raise
@@ -424,6 +446,8 @@ class TraceMiddleware(AgentMiddleware):
         step, started = self._start_tool(request)
         try:
             result = await handler(request)
+        except GraphBubbleUp:
+            raise
         except asyncio.CancelledError as exc:
             self._failed(step, exc)
             await _stop_thread_work(step.name)
@@ -469,14 +493,13 @@ def _run_model(context: Any, state: Any) -> str | None:
 
 
 def _trace_inputs(context: Any, state: Any = None) -> tuple[str, int]:
-    """Model spec and compaction trigger; reads settings and warms the catalogue."""
+    """Model spec and summarisation trigger; reads settings and warms the catalogue."""
+    from analyst.agent import summarization_trigger
     from analyst.config import get_settings
-    from analyst.providers.catalog import model_info
 
     settings = get_settings()
     spec = _run_model(context, state) or settings.model
-    model_info(spec, settings=settings)
-    return spec, settings.compaction_trigger_tokens
+    return spec, summarization_trigger(spec, settings=settings)
 
 
 class RunTraceRecorder(TraceMiddleware):

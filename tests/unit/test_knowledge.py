@@ -179,7 +179,16 @@ def test_unknown_topic_hint(memory):
     with pytest.raises(UnknownNameError) as excinfo:
         read_topic(memory, "weather", cutoff=None)
     assert "metrics" in excinfo.value.hint
+    assert "describe(" not in excinfo.value.hint
     assert "weather" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("target", ["coverage", "schema", "dimension:area", "r_0123456789"])
+def test_unknown_topic_hint_points_to_describe_for_describe_targets(memory, target):
+    """Task 11 A3: unknown read_knowledge topic hints describe(...) when target is a describe target."""
+    with pytest.raises(UnknownNameError) as excinfo:
+        read_topic(memory, target, cutoff=None)
+    assert f"describe({target!r})" in excinfo.value.hint
 
 
 def test_long_topic_is_truncated(memory):
@@ -187,3 +196,93 @@ def test_long_topic_is_truncated(memory):
         memory.model_copy(update={"recap": "x" * 5000}), "recap", cutoff=None
     )
     assert len(text) <= 4096 and text.endswith("… (truncated)")
+
+
+def test_metrics_topic_shows_named_filters_and_metric_filter_refs(memory):
+    """Task 11 Part D (+ fix 1): Filters section names filters in words; unapproved filter names dropped from metrics."""
+    from analyst.semantic.model import Filter
+
+    updated_metrics = [
+        m.model_copy(update={"filters": ["positive_qty", "draft_filter"]})
+        if m.name == "positive_amount"
+        else m
+        for m in memory.semantic.metrics
+    ]
+    mem = memory.model_copy(
+        update={
+            "semantic": memory.semantic.model_copy(
+                update={
+                    "metrics": updated_metrics,
+                    "filters": [
+                        Filter(
+                            name="positive_qty",
+                            expr="qty > 0",
+                            description="Drop non-positive quantities",
+                        ),
+                        Filter(
+                            name="draft_filter",
+                            expr="amount > 10",
+                            description="Should be hidden",
+                            status="proposed",
+                        ),
+                    ],
+                }
+            )
+        }
+    )
+    text = read_topic(mem, "metrics", cutoff=None)
+    assert "positive_amount" in text
+    pos_line = next(ln for ln in text.splitlines() if ln.startswith("positive_amount"))
+    assert "filters: positive_qty" in pos_line
+    assert "draft_filter" not in pos_line
+    tot_line = next(ln for ln in text.splitlines() if ln.startswith("total_amount"))
+    assert "filters:" not in tot_line
+    filters_header = next(ln for ln in text.splitlines() if ln.startswith("## Filters"))
+    assert "in words" in filters_header.lower()
+    assert "codes or thresholds" in filters_header.lower()
+    assert "positive_qty" in text
+    assert "qty > 0" in text
+    assert "Drop non-positive quantities" in text
+    assert "draft_filter" not in text
+    assert text.index("positive_amount") < text.index("## Filters")
+
+
+def test_metrics_topic_keeps_4096_limit_metrics_first_and_states_cut(memory):
+    """Task 11 Part D (+ fix 1 item 5): metrics come first; filter overflow cuts at whole lines with (+N more)."""
+    from analyst.semantic.model import Filter, Metric
+
+    many_metrics = [
+        Metric(
+            name=f"metric_{i:02d}",
+            expr=f"sum(col_{i})",
+            filters=[f"flt_{i:02d}"],
+            description="Metric description " + "x" * 40,
+        )
+        for i in range(25)
+    ]
+    many_filters = [
+        Filter(
+            name=f"flt_{i:02d}",
+            expr=f"col_{i} > {i} AND col_{i} < {i + 100}",
+            description="Filter description " + "y" * 80,
+        )
+        for i in range(40)
+    ]
+    mem = memory.model_copy(
+        update={
+            "semantic": memory.semantic.model_copy(
+                update={"metrics": many_metrics, "filters": many_filters}
+            )
+        }
+    )
+    text = read_topic(mem, "metrics", cutoff=None)
+    assert len(text) <= 4096
+    for i in range(25):
+        assert f"metric_{i:02d}" in text
+    assert text.index("metric_24") < text.index("## Filters")
+    lines = text.splitlines()
+    assert lines[-1].startswith("… (+") and lines[-1].endswith(" more)")
+    # Every kept filter line is a complete line (never cut mid-expression or mid-description).
+    filter_body = lines[lines.index(next(ln for ln in lines if ln.startswith("## Filters"))) + 1 : -1]
+    assert len(filter_body) >= 1
+    assert all(ln.endswith("y" * 80) for ln in filter_body)

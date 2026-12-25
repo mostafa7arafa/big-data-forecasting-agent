@@ -225,6 +225,46 @@ def test_too_short_raises():
         backtest(daily(60), freq="D", models=fast_models())
 
 
+def test_too_short_error_names_counts_longest_horizon_and_runs():
+    """Task 11 Part C item 4: too-short message gives counts + longest horizon; hint guides retry."""
+    from analyst.errors import InvalidRequestError
+
+    ds = pd.date_range("2024-01-01", periods=31, freq="MS")
+    df31 = pd.DataFrame(
+        {"unique_id": "s1", "ds": ds, "y": [100.0 + i * 2.0 + (i % 12) for i in range(31)]}
+    )
+    series31 = PreparedSeries(df31, [])
+
+    with pytest.raises(InvalidRequestError) as exc_info:
+        backtest(series31, freq="MS", horizon=3, models=[SeasonalNaive(12)])
+    err = exc_info.value
+    assert "31" in err.message
+    assert "33" in err.message
+    assert "2" in err.message
+    assert err.hint
+    assert "horizon=2" in err.hint or "horizon 2" in err.hint
+    assert "hand" in err.hint.lower()
+
+    # The longest horizon named (2) must actually run cleanly on those 31 months.
+    run = forecast(series31, freq="MS", horizon=2, models=[SeasonalNaive(12)])
+    assert len(run.forecast) == 2
+    assert run.backtest.windows == 3
+
+    # When no horizon works at all (26 months, season 12 -> needs at least 27), say none.
+    ds26 = pd.date_range("2024-01-01", periods=26, freq="MS")
+    series26 = PreparedSeries(
+        pd.DataFrame({"unique_id": "s1", "ds": ds26, "y": [100.0 + i for i in range(26)]}),
+        [],
+    )
+    with pytest.raises(InvalidRequestError) as none_info:
+        backtest(series26, freq="MS", horizon=3, models=[SeasonalNaive(12)])
+    none_err = none_info.value
+    assert "26" in none_err.message
+    assert "33" in none_err.message
+    assert "no horizon" in none_err.message.lower()
+    assert none_err.hint and "hand" in none_err.hint.lower()
+
+
 def test_windows_reduced_to_history():
     report = backtest(daily(100), freq="D", models=[SeasonalNaive(7)])
     assert report.windows == 3

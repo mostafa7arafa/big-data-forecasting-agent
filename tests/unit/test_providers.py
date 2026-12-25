@@ -9,6 +9,7 @@ from langchain_openrouter import ChatOpenRouter
 from analyst.config import Settings
 from analyst.errors import InvalidRequestError
 from analyst.providers import get_model
+from analyst.providers.catalog import MODEL_SPEC_KEY
 
 KEY_VARS = ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "NANOGPT_API_KEY")
 
@@ -128,3 +129,35 @@ def test_construction_makes_no_network_call(monkeypatch):
         get_model("nanogpt:some-model", settings=settings),
     ]
     assert all(isinstance(model, BaseChatModel) for model in models)
+
+
+@pytest.mark.parametrize("effort", ["none", "low"])
+def test_a_spec_can_set_the_thinking_effort(monkeypatch, effort):
+    settings = _settings(monkeypatch, OPENROUTER_API_KEY="k")
+    spec = f"openrouter:deepseek/deepseek-v4.1-flash-1214@{effort}"
+    model = get_model(spec, settings=settings)
+    assert model.model_name == "deepseek/deepseek-v4.1-flash-1214"
+    assert model.reasoning == {"effort": effort}
+    assert model.metadata[MODEL_SPEC_KEY] == spec
+
+
+@pytest.mark.parametrize("spec", ["openrouter:x/y@loud", "openrouter:x/y@", "openai:gpt-6-luna@low"])
+def test_a_thinking_effort_that_cannot_be_applied_is_refused(monkeypatch, spec):
+    settings = _settings(monkeypatch, OPENROUTER_API_KEY="k", OPENAI_API_KEY="k")
+    with pytest.raises(InvalidRequestError, match="effort"):
+        get_model(spec, settings=settings)
+
+
+def test_claude_through_openrouter_asks_for_prompt_caching(monkeypatch):
+    """Anthropic caches only on request; the marker must reach the request body."""
+    settings = _settings(monkeypatch, OPENROUTER_API_KEY="or-test")
+    claude = get_model("openrouter:anthropic/claude-haiku-5.5@low", settings=settings)
+    assert claude._default_params["cache_control"] == {"type": "ephemeral"}
+
+
+@pytest.mark.parametrize(
+    "spec", ["openrouter:openai/gpt-6-luna@low", "openrouter:deepseek/deepseek-v4.1-flash-1214@low"]
+)
+def test_models_that_cache_by_themselves_get_no_marker(monkeypatch, spec):
+    settings = _settings(monkeypatch, OPENROUTER_API_KEY="or-test")
+    assert "cache_control" not in get_model(spec, settings=settings)._default_params

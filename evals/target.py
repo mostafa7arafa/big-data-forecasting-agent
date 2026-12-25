@@ -24,7 +24,7 @@ from analyst.context import AnalystContext
 from analyst.data import registry
 from analyst.sandbox import close_sandbox
 from analyst.verify.trace import collect_handles
-from evals.graders.agent import GATES, GRADERS, LABELS, passed
+from evals.graders.agent import GATES, GRADERS, LABELS, passed, passed_strict
 
 DATASET_NAME = "analyst-single-turn"
 _TAG = re.compile(r"v(\d+)-([0-9a-f]{8})")
@@ -90,16 +90,41 @@ def _tools(messages: list) -> list[str]:
     ]
 
 
-def _usage(messages: list) -> dict[str, int]:
-    total: dict[str, float] = {"input_tokens": 0, "output_tokens": 0}
-    for m in messages:
-        if isinstance(m, AIMessage) and m.usage_metadata:
-            for key in ("input_tokens", "output_tokens"):
-                total[key] += int(m.usage_metadata.get(key) or 0)
-            cost = m.usage_metadata.get("total_cost")
-            if isinstance(cost, (int, float)):
-                total["cost"] = total.get("cost", 0.0) + float(cost)
-    return total
+def _usage_from_trace(trace_list: list | None) -> dict[str, int | float | None]:
+    """Read tokens and cost from the turn's saved RunTrace; unknown stays None, never 0."""
+    if not trace_list:
+        return {"input_tokens": None, "output_tokens": None, "cost": None}
+    raw = trace_list[-1]
+    if isinstance(raw, dict):
+        tokens_in = raw.get("tokens_in")
+        tokens_out = raw.get("tokens_out")
+        cost = raw.get("cost_usd")
+    else:
+        tokens_in = getattr(raw, "tokens_in", None)
+        tokens_out = getattr(raw, "tokens_out", None)
+        cost = getattr(raw, "cost_usd", None)
+    return {
+        "input_tokens": int(tokens_in) if isinstance(tokens_in, int) else None,
+        "output_tokens": int(tokens_out) if isinstance(tokens_out, int) else None,
+        "cost": float(cost) if isinstance(cost, (int, float)) else None,
+    }
+
+
+def _interrupt_questions(state: dict) -> list[str]:
+    """Clarifying question texts from ``state['__interrupt__']``, if any."""
+    interrupts = state.get("__interrupt__") or []
+    out: list[str] = []
+    for item in interrupts:
+        val = getattr(item, "value", item)
+        if isinstance(val, dict) and isinstance(val.get("questions"), list):
+            for q in val["questions"]:
+                if isinstance(q, dict):
+                    text = q.get("text") or q.get("question")
+                    if isinstance(text, str) and text.strip():
+                        out.append(text.strip())
+        elif val is not None:
+            out.append(str(val))
+    return out
 
 
 async def run_case(inputs: dict, *, model: str | None, graph=None) -> dict:
@@ -123,6 +148,9 @@ async def run_case(inputs: dict, *, model: str | None, graph=None) -> dict:
             {"messages": [HumanMessage(inputs["question"])]}, context=context, config=config
         )
         messages = list(state.get("messages") or [])
+        interrupts = state.get("__interrupt__") or []
+        asked = bool(interrupts)
+        ask_questions = _interrupt_questions(state)
         service = registry.get_service(context.dataset, context.cutoff)
         store = service.store
         handles = await asyncio.to_thread(_handle_entries, messages, store)
@@ -136,8 +164,10 @@ async def run_case(inputs: dict, *, model: str | None, graph=None) -> dict:
             "tools": _tools(messages),
             "handles": handles,
             "charts": _chart_entries(answer, service.charts),
+            "asked": asked,
+            "ask_questions": ask_questions,
             "latency_s": time.perf_counter() - started,
-            "usage": _usage(messages),
+            "usage": _usage_from_trace(state.get("trace")),
             "tool_bytes": sum(len(str(m.content)) for m in messages if isinstance(m, ToolMessage)),
         }
     except Exception as exc:  # noqa: BLE001 - every failure is a failed case
@@ -206,7 +236,7 @@ def sync_dataset(client, rows: list[dict]) -> str:
 
 
 def evaluators() -> list[Callable[[dict, dict], dict]]:
-    """The six graders plus ``passed`` as LangSmith ``(outputs, reference_outputs)`` evaluators."""
+    """The graders plus ``passed_strict`` and ``passed`` as LangSmith evaluators."""
     out: list[Callable[[dict, dict], dict]] = []
     for grader in GRADERS:
 
@@ -215,6 +245,25 @@ def evaluators() -> list[Callable[[dict, dict], dict]]:
 
         ev.__name__ = grader.__name__.removeprefix("grade_")
         out.append(ev)
+
+    def passed_strict_ev(outputs: dict, reference_outputs: dict) -> dict:
+        results = [g(outputs or {}, reference_outputs) for g in GRADERS]
+        strict_gates = tuple(
+            "answer_values_strict" if g == "answer_values" else g for g in GATES
+        )
+        failed = [
+            r["key"]
+            for r in results
+            if r["key"] in strict_gates and r["score"] is False
+        ]
+        return {
+            "key": "passed_strict",
+            "score": passed_strict(results),
+            "comment": "all strict gates pass" if not failed else "failed: " + ", ".join(failed),
+        }
+
+    passed_strict_ev.__name__ = "passed_strict"
+    out.append(passed_strict_ev)
 
     def passed_ev(outputs: dict, reference_outputs: dict) -> dict:
         results = [g(outputs or {}, reference_outputs) for g in GRADERS]
@@ -251,6 +300,7 @@ async def run_local(
             "outputs": outputs,
             "results": results,
             "passed": passed(results),
+            "passed_strict": passed_strict(results),
         }
 
     return list(await asyncio.gather(*(one(r) for r in rows)))
@@ -270,20 +320,39 @@ def _p95(xs: list[float]) -> float | None:
     return ordered[min(len(ordered) - 1, math.ceil(0.95 * len(ordered)) - 1)]
 
 
+def _row_passed_strict(row: dict) -> bool:
+    if row.get("passed_strict") is not None:
+        return bool(row["passed_strict"])
+    res = row.get("results") or []
+    if any(r.get("key") == "answer_values_strict" for r in res):
+        return passed_strict(res)
+    return bool(row["passed"])
+
+
+def _reason_bucket(reason: str) -> str:
+    if reason.startswith("claim cites no evidence:"):
+        return "claim cites no evidence"
+    return reason
+
+
 def summarize(results: list[dict]) -> dict:
     """The one summary both the local and the LangSmith path print.
 
-    Each result: ``category``, ``passed``, ``results`` (grader dicts) and
-    optionally ``outputs`` (latency_s, usage, tool_bytes).
+    Ambiguous rows (``category == "ambiguous"``) are reported separately and
+    never counted in the original row totals.
     """
 
     def rate(flags: list[bool]) -> float | None:
         return sum(flags) / len(flags) if flags else None
 
+    original = [r for r in results if r.get("category") != "ambiguous"]
+    ambiguous = [r for r in results if r.get("category") == "ambiguous"]
+
     by_cat: dict[str, list[bool]] = defaultdict(list)
     by_gate: dict[str, list[bool]] = defaultdict(list)
     skill: list[float] = []
     traj: list[float] = []
+    shown: list[bool] = []
     cover: dict[str, list[float]] = {"80": [], "95": []}
     latency: list[float] = []
     cost: list[float] = []
@@ -291,7 +360,8 @@ def summarize(results: list[dict]) -> dict:
     tool_bytes: list[float] = []
     labels: Counter[str] = Counter({label: 0 for label in LABELS})
     reasons: Counter[str] = Counter()
-    for r in results:
+    orig_asked: list[bool] = []
+    for r in original:
         by_cat[r["category"]].append(r["passed"])
         for res in r["results"]:
             score = res["score"]
@@ -299,42 +369,65 @@ def summarize(results: list[dict]) -> dict:
                 by_gate[res["key"]].append(score is True)
             if res["key"] == "trajectory" and score is not None:
                 traj.append(float(score))
+            if res["key"] == "figures_shown" and score is not None:
+                shown.append(score is True)
             if res["key"] == "forecast_skill" and isinstance(score, float):
                 skill.append(score)
                 for level, value in _COVERAGE.findall(res.get("comment") or ""):
                     cover[level].append(float(value))
         out = r.get("outputs") or {}
+        orig_asked.append(bool(out.get("asked")))
         verification = out.get("verification") or (out.get("answer") or {}).get("verification") or {}
         label = verification.get("label")
         # A row without a label (target error, no verification) counts as no_label.
         labels[label if label in LABELS else "no_label"] += 1
         if label == "not_verified":
-            reasons[str(verification.get("reason") or "?")] += 1
+            reasons[_reason_bucket(str(verification.get("reason") or "?"))] += 1
         if "latency_s" in out:
             latency.append(float(out["latency_s"]))
         usage = out.get("usage") or {}
         if usage:
-            tokens.append(float(usage.get("input_tokens", 0)) + float(usage.get("output_tokens", 0)))
-            if "cost" in usage:
-                cost.append(float(usage["cost"]))
+            in_tok = usage.get("input_tokens")
+            out_tok = usage.get("output_tokens")
+            if isinstance(in_tok, (int, float)) and isinstance(out_tok, (int, float)):
+                tokens.append(float(in_tok) + float(out_tok))
+            c = usage.get("cost")
+            if isinstance(c, (int, float)):
+                cost.append(float(c))
         if "tool_bytes" in out:
             tool_bytes.append(float(out["tool_bytes"]))
+    orig_flags = [bool(r["passed"]) for r in original]
+    strict_flags = [_row_passed_strict(r) for r in original]
+    amb_asked = [bool((r.get("outputs") or {}).get("asked")) for r in ambiguous]
     return {
-        "n": len(results),
-        "overall": rate([r["passed"] for r in results]),
+        "n": len(original),
+        "overall": rate(orig_flags),
+        "passed_count": sum(orig_flags),
+        "overall_strict": rate(strict_flags),
+        "passed_strict_count": sum(strict_flags),
         "by_category": {k: rate(v) for k, v in sorted(by_cat.items())},
         "by_gate": {g: rate(by_gate[g]) for g in GATES if g in by_gate},
         "mean_trajectory": _mean(traj),
+        "figures_shown": sum(shown),
+        "figures_shown_of": len(shown),
         "mean_forecast_wape": _mean(skill),
         "mean_coverage_80": _mean(cover["80"]),
         "mean_coverage_95": _mean(cover["95"]),
         "median_latency_s": statistics.median(latency) if latency else None,
         "p95_latency_s": _p95(latency),
         "mean_cost_usd": _mean(cost),
+        "cost_known": len(cost),
         "mean_tokens": _mean(tokens),
+        "tokens_known": len(tokens),
         "peak_tool_bytes": max(tool_bytes) if tool_bytes else None,
         "label_distribution": {k: v for k, v in labels.items() if k in LABELS or v},
         "not_verified_reasons": reasons.most_common(5),
+        "original_asked": sum(orig_asked),
+        "original_ask_rate": rate(orig_asked),
+        "ambiguous_n": len(ambiguous),
+        "ambiguous_asked": sum(amb_asked),
+        "ambiguous_ask_rate": rate(amb_asked),
+        "ambiguous_passed": sum(1 for r in ambiguous if r["passed"]),
     }
 
 
@@ -348,10 +441,32 @@ def format_summary(summary: dict, *, experiment: str | None = None, url: str | N
     lines = []
     if experiment:
         lines.append(f"Experiment: {experiment}" + (f" ({url})" if url else ""))
-    lines.append(f"Pass rate: {pct(summary['overall'])} over {summary['n']} runs")
+    n = summary["n"]
+    passed_n = summary.get("passed_count", 0)
+    strict_n = summary.get("passed_strict_count", passed_n)
+    strict_rate = summary.get("overall_strict", summary["overall"])
+    lines.append(
+        f"Pass rate: {pct(summary['overall'])} ({passed_n}/{n}) over {n} runs; "
+        f"strict: {pct(strict_rate)} ({strict_n}/{n})"
+    )
     lines.append("By category: " + ", ".join(f"{k} {pct(v)}" for k, v in summary["by_category"].items()))
     lines.append("By gate: " + ", ".join(f"{k} {pct(v)}" for k, v in summary["by_gate"].items()))
+    orig_asked = summary.get("original_asked", 0)
+    amb_n = summary.get("ambiguous_n", 0)
+    amb_asked = summary.get("ambiguous_asked", 0)
+    amb_part = (
+        f"ambiguous {amb_asked}/{amb_n} ({pct(summary.get('ambiguous_ask_rate'))})"
+        if amb_n
+        else "ambiguous n/a"
+    )
+    lines.append(
+        f"Ask rate: original {orig_asked}/{n} ({pct(summary.get('original_ask_rate'))}), {amb_part}"
+    )
     lines.append(f"Mean trajectory score: {num(summary['mean_trajectory'])}")
+    lines.append(
+        f"Figures shown in the text: {summary.get('figures_shown', 0)}/{summary.get('figures_shown_of', 0)} "
+        "answers that claim figures"
+    )
     lines.append(
         f"Forecast skill: mean WAPE {num(summary['mean_forecast_wape'], '.3f')}, "
         f"coverage 80% {num(summary['mean_coverage_80'])}, 95% {num(summary['mean_coverage_95'])}"
@@ -359,9 +474,17 @@ def format_summary(summary: dict, *, experiment: str | None = None, url: str | N
     lines.append(
         f"Latency: median {num(summary['median_latency_s'], '.1f')}s, p95 {num(summary['p95_latency_s'], '.1f')}s"
     )
+    cost_val = (
+        "n/a"
+        if summary["mean_cost_usd"] is None
+        else "$" + format(summary["mean_cost_usd"], ".4f")
+    )
+    cost_known = summary.get("cost_known", 0)
+    tokens_known = summary.get("tokens_known", 0)
     lines.append(
-        f"Cost per question: {'n/a' if summary['mean_cost_usd'] is None else '$' + format(summary['mean_cost_usd'], '.4f')}; "
-        f"mean tokens {num(summary['mean_tokens'], '.0f')}; peak tool bytes {num(summary['peak_tool_bytes'], '.0f')}"
+        f"Cost per question: {cost_val} (known for {cost_known}/{n} runs); "
+        f"mean tokens {num(summary['mean_tokens'], '.0f')} (known for {tokens_known}/{n} runs); "
+        f"peak tool bytes {num(summary['peak_tool_bytes'], '.0f')}"
     )
     labels = summary.get("label_distribution") or {}
     line = "Labels: " + ", ".join(f"{k} {v}" for k, v in labels.items())
