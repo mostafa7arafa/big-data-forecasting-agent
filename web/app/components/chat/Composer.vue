@@ -4,7 +4,7 @@
 // running one, Stop cancels the run. Enter while streaming queues, so a stray Enter
 // never throws away a running answer. Shift+Enter is a newline.
 import { computed, ref } from "vue";
-import type { SubmitMode } from "../../composables/useAgent";
+import type { SubmitMode } from "../../composables/useSend";
 
 const props = withDefaults(
   defineProps<{

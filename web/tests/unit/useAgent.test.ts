@@ -2,7 +2,7 @@
 // each answer's record and the graph's internal prompts (marked by a `source`); a
 // question just sent shows as pending until the state holds it.
 import { describe, expect, it } from "vitest";
-import { pendingOf, settlePending, withPending } from "../../app/composables/useAgent";
+import { pendingOf, settlePending, withPending } from "../../app/composables/useThreadState";
 import { turnsFrom, type Message } from "../../app/lib/turns";
 
 const q1: Message = { type: "human", content: "Trips last month?", id: "h1" };
