@@ -37,4 +37,5 @@ And a third, fixed afterwards and rerun: after the steer to Manhattan, "How many
 1. Mostly done 2026-12-25: a narrow scope rarely carries into a question that stands on its own (12 of 15 right, from 6 of 15), and the agent asks first on 5 of 6 vague questions. Numbers in `docs/results/agent-baseline.md`. Left over: it still keeps the old area now and then, and sometimes asks its question in the answer's text instead of on a card, or assumes a reading (eval question a061).
 2. A blank answer when the model breaks the answer format: retry once, or say so plainly.
 3. Four eval questions fail for every model in every round: a003, a009, a037, a055.
-4. Plan V1.
+4. **"Verified" does not check that a number sits beside the right label.** The verifier checks that each number exists in the cited results. One live answer gave January 2025 the February revenue ($88.21M, the data says $88.13M), and a test table with the two months swapped is labelled Verified. It looks rare: 1,249 numbers in tables and lists of 58 saved eval answers had none on the wrong row. Needs a decision: check table rows against the result's own row labels.
+5. Plan V1.
