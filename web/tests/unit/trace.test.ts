@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { contextFill, foldTrace, runningStep, type StepTrace, type TraceEvent } from "../../app/lib/trace";
+import { contextFill, foldTrace, runningStep, todosOf, type StepTrace, type Todo, type TraceEvent } from "../../app/lib/trace";
 
 const step = (over: Partial<StepTrace>): StepTrace => ({
   id: "s1",
@@ -96,5 +96,63 @@ describe("runningStep", () => {
     const done = step({ ended_at: "2026-01-01T00:00:02Z" });
     expect(runningStep([])).toBeNull();
     expect(runningStep([{ type: "progress", text: "x" }, ev("step_finished", done)])).toBeNull();
+  });
+});
+
+describe("todosOf", () => {
+  const first: Todo[] = [
+    { content: "Query monthly series", status: "in_progress" },
+    { content: "Summarise findings", status: "pending" },
+  ];
+  const second: Todo[] = [
+    { content: "Query monthly series", status: "completed" },
+    { content: "Summarise findings", status: "in_progress" },
+  ];
+
+  it("returns an empty list when no todos events exist", () => {
+    expect(todosOf([])).toEqual([]);
+    expect(todosOf([{ type: "progress", tool: "query_metrics" }, ev("step_started", step({}))])).toEqual([]);
+  });
+
+  it("returns the latest valid list in order (live or replayed after reload)", () => {
+    expect(
+      todosOf([
+        ev("step_started", step({})),
+        { type: "todos", todos: first },
+        { type: "progress", tool: "query_metrics" },
+        { type: "todos", todos: second },
+      ]),
+    ).toEqual(second);
+  });
+
+  it("ignores malformed events without throwing and keeps the last valid list", () => {
+    const malformed: unknown[] = [
+      null,
+      undefined,
+      "todos",
+      42,
+      [],
+      { type: "todos" },
+      { type: "todos", todos: null },
+      { type: "todos", todos: "not a list" },
+      { type: "todos", todos: [null] },
+      { type: "todos", todos: [{ content: 123, status: "pending" }] },
+      { type: "todos", todos: [{ content: "", status: "pending" }] },
+      { type: "todos", todos: [{ content: "   ", status: "pending" }] },
+      { type: "todos", todos: [{ content: "Step", status: "done" }] },
+      { type: "todos", todos: [{ content: "Good", status: "pending" }, { content: "Bad", status: "unknown" }] },
+    ];
+    expect(todosOf(malformed)).toEqual([]);
+    expect(todosOf([{ type: "todos", todos: first }, ...malformed])).toEqual(first);
+  });
+
+  it("accepts an explicit empty list to clear an earlier plan", () => {
+    expect(todosOf([{ type: "todos", todos: first }, { type: "todos", todos: [] }])).toEqual([]);
+  });
+
+  it("copies only content and status from valid items", () => {
+    expect(
+      todosOf([{ type: "todos", todos: [{ content: "Check totals", status: "pending", extra: "ignored" }] }]),
+    ).toEqual([{ content: "Check totals", status: "pending" }]);
   });
 });

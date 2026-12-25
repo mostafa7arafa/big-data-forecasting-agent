@@ -4,9 +4,11 @@
 // for the thread's segment), the forecast scorecard under each fan (Ruling R-W2), the
 // SQL behind it (collapsed) and feedback. An interrupted turn shows the label and
 // whatever text had streamed, with no mark.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { flushPromises, mount } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fixture } from "./helpers/fixtures";
+import { fixture, WEB } from "./helpers/fixtures";
 import { FakeUPlot, instances } from "./helpers/fakeUplot";
 
 vi.mock("uplot", () => ({ default: FakeUPlot }));
@@ -346,5 +348,87 @@ describe("AnswerCard", () => {
     expect(w.get(".question-card").element).toBe(element);
     expect(w.text()).toContain("it is down");
     expect(w.findAll('input[type="checkbox"]').map((b) => (b.element as HTMLInputElement).checked)).toEqual([false, true]);
+  });
+
+  it("shows the live plan with distinct shapes, text labels and aria-current=step while streaming, then removes it when answered", async () => {
+    const plan = [
+      { content: "Query monthly series", status: "completed" },
+      { content: "Fit forecast model", status: "in_progress" },
+      { content: "Draft final summary", status: "pending" },
+    ];
+    const running = turn({ answer: null, runId: null });
+    const w = mountCard(running, {
+      streaming: true,
+      events: [
+        { type: "todos", todos: [{ content: "Old plan", status: "pending" }] },
+        { type: "todos", todos: plan },
+        { type: "todos", todos: "malformed" },
+      ],
+    });
+    await flushPromises();
+
+    const list = w.find(".plan-list");
+    expect(list.exists()).toBe(true);
+    const items = list.findAll("li");
+    expect(items).toHaveLength(3);
+    expect(items.map((li) => li.attributes("data-status"))).toEqual(["completed", "in_progress", "pending"]);
+    // Distinct shapes and text labels for all three states (not colour alone).
+    const shapes = items.map((li) => li.get("[data-shape]").attributes("data-shape"));
+    expect(new Set(shapes).size).toBe(3);
+    const stateTexts = items.map((li) => li.get(".plan-list__state").text());
+    expect(new Set(stateTexts).size).toBe(3);
+    expect(stateTexts).toEqual(["done", "in progress", "pending"]);
+    // Current step marked with aria-current="step", others unset.
+    expect(items[0]!.attributes("aria-current")).toBeUndefined();
+    expect(items[1]!.attributes("aria-current")).toBe("step");
+    expect(items[2]!.attributes("aria-current")).toBeUndefined();
+
+    // Once the answer lands, the live plan disappears.
+    charts.c_fan = fixture("forecast_fan");
+    await w.setProps({ turn: turn(), streaming: false, events: undefined });
+    await flushPromises();
+    expect(w.find(".plan-list").exists()).toBe(false);
+  });
+
+  it("renders todo text as plain text (inert HTML) and hides the plan when absent or interrupted", async () => {
+    const hostile = [
+      { content: "<script>window.x=1</script>", status: "in_progress" },
+      { content: '<img src=x onerror="window.x=1">', status: "pending" },
+    ];
+    const running = turn({ answer: null, runId: null });
+    const w = mountCard(running, { streaming: true, events: [{ type: "todos", todos: hostile }] });
+    await flushPromises();
+    expect(w.find("script, img").exists()).toBe(false);
+    expect(w.get(".plan-list").text()).toContain("<script>window.x=1</script>");
+    expect(w.get(".plan-list").text()).toContain('<img src=x onerror="window.x=1">');
+
+    // Interrupted card never shows the plan.
+    await w.setProps({ turn: turn({ answer: null, interrupted: true, runId: null }), streaming: false });
+    expect(w.find(".plan-list").exists()).toBe(false);
+
+    // No plan -> identical to today (no .plan-list rendered).
+    const plain = mountCard(running, { streaming: true, events: [] });
+    expect(plain.find(".plan-list").exists()).toBe(false);
+  });
+
+  it("handles 20 long todo items safely at narrow widths, keeps red reserved and respects reduced motion", async () => {
+    const longTodos = Array.from({ length: 20 }, (_, i) => ({
+      content: `Step ${i + 1}: ${"long_unbroken_identifier_segment_".repeat(5)}${i}`,
+      status: i < 5 ? "completed" : i === 5 ? "in_progress" : "pending",
+    }));
+    const w = mountCard(turn({ answer: null, runId: null }), {
+      streaming: true,
+      events: [{ type: "todos", todos: longTodos }],
+    });
+    await flushPromises();
+    expect(w.findAll(".plan-list li")).toHaveLength(20);
+    expect(w.findAll('.plan-list li[aria-current="step"]')).toHaveLength(1);
+
+    const src = readFileSync(join(WEB, "app/components/chat/PlanList.vue"), "utf8");
+    expect(src).toMatch(/overflow-wrap:\s*anywhere/);
+    // No scroll area of its own: the running step could sit out of sight in it.
+    expect(src).not.toMatch(/overflow(-y)?:\s*(auto|scroll)|max-height/);
+    expect(src).not.toMatch(/var\(--red\)/);
+    expect(src).toMatch(/prefers-reduced-motion:\s*reduce/);
   });
 });

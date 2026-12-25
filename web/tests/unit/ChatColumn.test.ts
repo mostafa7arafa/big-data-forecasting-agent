@@ -161,4 +161,19 @@ describe("ChatColumn", () => {
     await w.findAll("button").find((b) => b.text() === "Trips")!.trigger("click");
     expect(w.emitted("respond")).toEqual([[{ q1: "Trips" }]]);
   });
+
+  it("shows a replayed plan in the running card only", async () => {
+    const turnB = turn("b", { answer: null, runId: null });
+    const replayed = mountColumn({
+      turns: [turn("a"), turnB],
+      busy: true,
+      events: [
+        { type: "todos", todos: [{ content: "First snapshot", status: "pending" }] },
+        { type: "todos", todos: [{ content: "Latest snapshot", status: "in_progress" }] },
+      ],
+    });
+    expect(replayed.findAll(".plan-list")).toHaveLength(1);
+    expect(replayed.find(".plan-list").text()).toContain("Latest snapshot");
+    expect(replayed.find(".plan-list").text()).not.toContain("First snapshot");
+  });
 });

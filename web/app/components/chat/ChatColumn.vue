@@ -13,6 +13,7 @@ import type { LiveText } from "../../lib/live";
 import type { Question, QuestionAnswers, WaitingQuestion } from "../../lib/questions";
 import { questionTagOf, type Turn, type Verification } from "../../lib/turns";
 import { swarmStateFor } from "../../lib/swarm/states";
+import { todosOf } from "../../lib/trace";
 
 const props = defineProps<{
   turns: Turn[];
@@ -116,7 +117,14 @@ watch(root, (el, _old, onCleanup) => {
   onCleanup(() => s?.removeEventListener("scroll", onScroll));
 });
 watch(
-  () => [props.turns.length, props.live?.text.length ?? 0, props.queued.length, props.error, props.threadId],
+  () => [
+    props.turns.length,
+    props.live?.text.length ?? 0,
+    props.queued.length,
+    props.error,
+    props.threadId,
+    todosOf(props.events ?? []).length,
+  ],
   async ([n], [prevN]) => {
     await nextTick();
     const el = scroller();

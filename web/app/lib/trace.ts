@@ -99,6 +99,40 @@ export function foldTrace(events: TraceEvent[], startedAt: number): LiveTrace {
   };
 }
 
+export type TodoStatus = "pending" | "in_progress" | "completed";
+
+export type Todo = {
+  content: string;
+  status: TodoStatus;
+};
+
+const TODO_STATUSES = new Set<string>(["pending", "in_progress", "completed"]);
+
+function parseTodoList(chunk: unknown): Todo[] | null {
+  if (!chunk || typeof chunk !== "object" || Array.isArray(chunk)) return null;
+  const rec = chunk as { type?: unknown; todos?: unknown };
+  if (rec.type !== "todos" || !Array.isArray(rec.todos)) return null;
+  const out: Todo[] = [];
+  for (const item of rec.todos) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const { content, status } = item as { content?: unknown; status?: unknown };
+    if (typeof content !== "string" || !content.trim() || typeof status !== "string" || !TODO_STATUSES.has(status)) {
+      return null;
+    }
+    out.push({ content, status: status as TodoStatus });
+  }
+  return out;
+}
+
+/** The latest valid plan list from a run's custom stream chunks, or empty when none. */
+export function todosOf(events: readonly unknown[]): Todo[] {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const parsed = parseTodoList(events[i]);
+    if (parsed !== null) return parsed;
+  }
+  return [];
+}
+
 /** The trace events among a run's custom stream chunks (progress and plan chunks dropped). */
 export function traceEventsOf(chunks: unknown[]): TraceEvent[] {
   return chunks.filter(

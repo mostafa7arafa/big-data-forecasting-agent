@@ -1157,3 +1157,287 @@ def test_prompt_asks_for_digits():
     memory = registry.get_service("events", None).memory
     prompt = build_system_prompt(memory, dataset="ds", cutoff=None, background=False)
     assert "Write quantities in digits, never in words" in prompt
+
+
+# --- live plan (todos custom event) -------------------------------------------
+
+
+def _stream_todos(graph, payload, *, config=None, context=CTX):
+    """Stream the outer graph with subgraphs=True and return (root_todos, all_todos, out)."""
+
+    async def go():
+        root_todos: list[dict] = []
+        all_todos: list[tuple[tuple, dict]] = []
+        last = None
+        async for namespace, mode, chunk in graph.astream(
+            payload,
+            config=config,
+            context=context,
+            stream_mode=["custom", "values"],
+            subgraphs=True,
+        ):
+            if mode == "custom" and isinstance(chunk, dict) and chunk.get("type") == "todos":
+                all_todos.append((namespace, chunk))
+                if namespace == ():
+                    root_todos.append(chunk)
+            elif mode == "values" and namespace == ():
+                last = chunk
+        return root_todos, all_todos, last
+
+    return asyncio.run(go())
+
+
+def test_todos_emits_two_events_in_order():
+    plan1 = [
+        {"content": "Inspect monthly totals", "status": "in_progress"},
+        {"content": "Write the summary", "status": "pending"},
+    ]
+    plan2 = [
+        {"content": "Inspect monthly totals", "status": "completed"},
+        {"content": "Write the summary", "status": "in_progress"},
+    ]
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("write_todos", {"todos": plan1}, "w1"), text="Planning."),
+            tool_turn(call("query_metrics", COUNT, "c1")),
+            tool_turn(call("write_todos", {"todos": plan2}, "w2"), text="Updating plan."),
+            cite_total,
+        ]
+    )
+    root_todos, all_todos, out = _stream_todos(
+        build_graph(model=model), {"messages": [HumanMessage("how many events?")]}
+    )
+    assert root_todos == [
+        {"type": "todos", "todos": plan1},
+        {"type": "todos", "todos": plan2},
+    ]
+    assert len(all_todos) == 2
+    assert out["answer"].verification.label == "verified"
+
+
+def test_todos_unchanged_list_emits_nothing():
+    plan1 = [{"content": "Count events", "status": "in_progress"}]
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("write_todos", {"todos": plan1}, "w1")),
+            tool_turn(call("write_todos", {"todos": list(plan1)}, "w2")),
+            tool_turn(call("query_metrics", COUNT, "c1")),
+            cite_total,
+        ]
+    )
+    root_todos, _, _ = _stream_todos(
+        build_graph(model=model), {"messages": [HumanMessage("how many events?")]}
+    )
+    assert root_todos == [{"type": "todos", "todos": plan1}]
+
+
+def test_todos_carried_plan_not_emitted_until_this_run_writes_one():
+    old_plan = [{"content": "Earlier turn step", "status": "completed"}]
+    new_plan = [{"content": "New turn step", "status": "in_progress"}]
+
+    # Without write_todos: nothing emitted.
+    model_none = ScriptedModel(
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
+    )
+    root_todos, _, _ = _stream_todos(
+        build_graph(model=model_none),
+        {"messages": [HumanMessage("follow-up")], "todos": old_plan},
+    )
+    assert root_todos == []
+
+    # Writing the exact same list: nothing emitted.
+    model_same = ScriptedModel(
+        script=[
+            tool_turn(call("write_todos", {"todos": old_plan}, "w1")),
+            tool_turn(call("query_metrics", COUNT, "c1")),
+            cite_total,
+        ]
+    )
+    root_todos, _, _ = _stream_todos(
+        build_graph(model=model_same),
+        {"messages": [HumanMessage("follow-up")], "todos": old_plan},
+    )
+    assert root_todos == []
+
+    # Writing a new list: only the new list is emitted.
+    model_new = ScriptedModel(
+        script=[
+            tool_turn(call("write_todos", {"todos": new_plan}, "w1")),
+            tool_turn(call("query_metrics", COUNT, "c1")),
+            cite_total,
+        ]
+    )
+    root_todos, _, _ = _stream_todos(
+        build_graph(model=model_new),
+        {"messages": [HumanMessage("follow-up")], "todos": old_plan},
+    )
+    assert root_todos == [{"type": "todos", "todos": new_plan}]
+
+
+def test_todos_run_without_todos_emits_none():
+    model = ScriptedModel(
+        script=[tool_turn(call("query_metrics", COUNT, "c1")), cite_total]
+    )
+    root_todos, _, _ = _stream_todos(
+        build_graph(model=model), {"messages": [HumanMessage("how many events?")]}
+    )
+    assert root_todos == []
+
+
+def test_todos_resumed_after_ask_user_shows_this_turns_plan_again():
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.types import Command
+
+    choice_q = {
+        "question": "Which measure?",
+        "type": "multiple_choice",
+        "choices": [{"value": "event_count"}, {"value": "total_amount"}],
+    }
+    plan1 = [{"content": "Clarify measure", "status": "in_progress"}]
+    plan2 = [
+        {"content": "Clarify measure", "status": "completed"},
+        {"content": "Query events", "status": "in_progress"},
+    ]
+
+    # The page clears a run's events when the next run starts, so the same turn's
+    # plan is sent again on resume.
+    model1 = ScriptedModel(
+        script=[
+            tool_turn(call("write_todos", {"todos": plan1}, "w1")),
+            tool_turn(call("ask_user", {"questions": [choice_q]}, "ask1")),
+            answer_turn("Done.", []),
+        ]
+    )
+    graph1 = build_graph(model=model1, checkpointer=InMemorySaver())
+    cfg1 = {"configurable": {"thread_id": "t-todos-resume-none"}}
+    first_todos, _, _ = _stream_todos(
+        graph1, {"messages": [HumanMessage("ambiguous")]}, config=cfg1
+    )
+    assert first_todos == [{"type": "todos", "todos": plan1}]
+
+    resumed_todos, _, out1 = _stream_todos(
+        graph1, Command(resume={"answers": {"q1": "event_count"}}), config=cfg1
+    )
+    assert resumed_todos == [{"type": "todos", "todos": plan1}]
+    assert out1["answer"].narrative == "Done."
+
+    # A resumed run that changes the plan sends the change after it.
+    model2 = ScriptedModel(
+        script=[
+            tool_turn(call("write_todos", {"todos": plan1}, "w1")),
+            tool_turn(call("ask_user", {"questions": [choice_q]}, "ask1")),
+            tool_turn(call("write_todos", {"todos": plan2}, "w2")),
+            answer_turn("Done 2.", []),
+        ]
+    )
+    graph2 = build_graph(model=model2, checkpointer=InMemorySaver())
+    cfg2 = {"configurable": {"thread_id": "t-todos-resume-new"}}
+    first_todos2, _, _ = _stream_todos(
+        graph2, {"messages": [HumanMessage("ambiguous")]}, config=cfg2
+    )
+    assert first_todos2 == [{"type": "todos", "todos": plan1}]
+
+    resumed_todos2, _, _ = _stream_todos(
+        graph2, Command(resume={"answers": {"q1": "event_count"}}), config=cfg2
+    )
+    assert resumed_todos2 == [
+        {"type": "todos", "todos": plan1},
+        {"type": "todos", "todos": plan2},
+    ]
+
+    # A plan of an earlier turn stays hidden: this turn asked before writing one.
+    model3 = ScriptedModel(
+        script=[
+            tool_turn(call("write_todos", {"todos": plan1}, "w1")),
+            answer_turn("First.", []),
+            tool_turn(call("ask_user", {"questions": [choice_q]}, "ask1")),
+            answer_turn("Second.", []),
+        ]
+    )
+    graph3 = build_graph(model=model3, checkpointer=InMemorySaver())
+    cfg3 = {"configurable": {"thread_id": "t-todos-resume-old"}}
+    _stream_todos(graph3, {"messages": [HumanMessage("one")]}, config=cfg3)
+    assert _stream_todos(graph3, {"messages": [HumanMessage("two")]}, config=cfg3)[0] == []
+    assert _stream_todos(
+        graph3, Command(resume={"answers": {"q1": "event_count"}}), config=cfg3
+    )[0] == []
+
+
+def test_todos_steer_continuation_does_not_reemit_existing_plan():
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.store.memory import InMemoryStore
+
+    plan1 = [{"content": "Count events", "status": "in_progress"}]
+    store = InMemoryStore()
+    thread_id = "t-todos-steer"
+    cfg = {"configurable": {"thread_id": thread_id}}
+
+    def write_then_enqueue_steer(messages):
+        store.put(
+            ("inbox", thread_id),
+            "s-1",
+            {
+                "id": "s-1",
+                "text": "only North",
+                "created_at": "2026-01-01T00:00:00Z",
+                "turn_id": "q1",
+            },
+        )
+        return tool_turn(call("query_metrics", COUNT, "c1"))
+
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("write_todos", {"todos": plan1}, "w1")),
+            write_then_enqueue_steer,
+            cite_total,
+        ]
+    )
+    graph = build_graph(model=model, store=store, checkpointer=InMemorySaver())
+    root_todos, _, out = _stream_todos(
+        graph, {"messages": [HumanMessage("how many events?", id="q1")]}, config=cfg
+    )
+    assert any(source_of(m) == "steer" for m in out["messages"])
+    assert root_todos == [{"type": "todos", "todos": plan1}]
+
+
+def test_todos_ignores_helper_and_subgraph_todos():
+    from langchain.agents.middleware import TodoListMiddleware
+
+    from analyst.agent import build_analyst_agent
+
+    sub_plan = [{"content": "Subagent internal step", "status": "in_progress"}]
+    main_plan = [{"content": "Main agent step", "status": "in_progress"}]
+
+    def factory(model, ctx, extra_middleware):
+        planner_sub = {
+            "name": "planner-sub",
+            "description": "Subagent that has its own TodoListMiddleware.",
+            "system_prompt": "Plan and reply.",
+            "tools": [],
+            "middleware": [TodoListMiddleware()],
+        }
+        return build_analyst_agent(model, ctx, extra_middleware, subagents=[planner_sub])
+
+    def respond(messages):
+        humans = [m.content for m in messages if isinstance(m, HumanMessage) and isinstance(m.content, str)]
+        if humans == ["sub:plan"]:
+            if not any(isinstance(m, ToolMessage) and m.name == "write_todos" for m in messages):
+                return tool_turn(call("write_todos", {"todos": sub_plan}, "sw1"))
+            return AIMessage("Sub done.")
+        if not any(isinstance(m, ToolMessage) and m.name == "task" for m in messages):
+            return tool_turn(
+                call("task", {"description": "sub:plan", "subagent_type": "planner-sub"}, "t1")
+            )
+        if not any(isinstance(m, ToolMessage) and m.name == "write_todos" for m in messages):
+            return tool_turn(call("write_todos", {"todos": main_plan}, "mw1"))
+        return answer_turn("All done.", [])
+
+    from tests.unit.test_helpers import RoutingModel
+
+    graph = build_graph(model=RoutingModel(respond=respond), agent_factory=factory)
+    root_todos, all_todos, out = _stream_todos(
+        graph, {"messages": [HumanMessage("delegate and plan")]}
+    )
+    assert root_todos == [{"type": "todos", "todos": main_plan}]
+    assert [ev for _, ev in all_todos] == [{"type": "todos", "todos": main_plan}]
+    assert out["answer"].narrative == "All done."

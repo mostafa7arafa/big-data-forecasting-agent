@@ -503,15 +503,26 @@ def test_trace_keeps_both_answer_calls_on_verify_retry():
     ]
 
 
-def test_worker_trace_uses_the_task_header_model():
+def test_worker_trace_uses_the_task_header_model(monkeypatch):
+    from analyst import providers
     from analyst.background import format_context_header
     from analyst.worker import build_worker
+
+    # The header's model is built by name: never the real one, whatever .env holds.
+    asked = []
+
+    def fake_model(spec=None, **_):
+        asked.append(spec)
+        return StreamingModel(replies=[AIMessage("report done")])
+
+    monkeypatch.setattr(providers, "get_model", fake_model)
 
     header = format_context_header(
         AnalystContext(dataset="events", model="openai:gpt-6-luna", background=False)
     )
     worker = build_worker(model=StreamingModel(replies=[AIMessage("report done")]))
     out = asyncio.run(worker.ainvoke({"messages": [HumanMessage(f"{header}\ndo the task")]}))
+    assert asked == ["openai:gpt-6-luna"]
     assert RunTrace.model_validate(out["trace"][-1]).model == "openai:gpt-6-luna"
 
 

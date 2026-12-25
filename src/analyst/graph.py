@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import date
 from functools import lru_cache
@@ -135,6 +135,23 @@ LABEL_CHIPS = {
 }
 
 _AGENT_CACHE_SIZE = 32
+_TODO_STATUSES = frozenset({"pending", "in_progress", "completed"})
+_TODOS_UNSET = object()
+
+
+def _normalize_todos(raw: Any) -> list[dict[str, str]] | None:
+    """Copy valid ``Todo`` entries as plain ``{content, status}`` dicts, else None."""
+    if not isinstance(raw, list):
+        return None
+    items: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        content = item.get("content")
+        status = item.get("status")
+        if isinstance(content, str) and content.strip() and status in _TODO_STATUSES:
+            items.append({"content": content, "status": status})
+    return items
 
 #: builds the inner agent from the run's model, context and extra middleware.
 AgentFactory = Callable[[BaseChatModel, AnalystContext, Sequence[AgentMiddleware]], Runnable]
@@ -522,12 +539,15 @@ def build_graph(
             "steers_left": steers_left,
         }
         last: dict[str, Any] = {"messages": messages}
+        seen_todos: Any = _TODOS_UNSET
         with collect_summary_steps() as summary_steps:
             if resumed:
                 summary_steps.extend(paused_steps)
             try:
                 # Custom events (trace steps, tool progress) are re-emitted on the
                 # outer graph's stream; a nested astream keeps them to itself.
+                # Only the main inner agent's values stream here (subgraphs=False),
+                # so helpers and subagents never emit todos on the root stream.
                 async for mode, chunk in agent.astream(
                     inner_input,
                     config=config,
@@ -538,6 +558,22 @@ def build_graph(
                         runtime.stream_writer(chunk)
                     else:
                         last = chunk
+                        current_todos = _normalize_todos(chunk.get("todos"))
+                        if seen_todos is _TODOS_UNSET:
+                            # The first snapshot is the state before this run, so a plan
+                            # in it is an earlier turn's. The exception is a run resumed
+                            # after ask_user: a plan the outer state does not have yet
+                            # is this turn's own, and the page shows it again.
+                            seen_todos = current_todos or []
+                            if resumed and seen_todos and seen_todos != _normalize_todos(
+                                state.get("todos")
+                            ):
+                                runtime.stream_writer({"type": "todos", "todos": seen_todos})
+                        elif current_todos is not None and current_todos != seen_todos:
+                            seen_todos = current_todos
+                            runtime.stream_writer(
+                                {"type": "todos", "todos": current_todos}
+                            )
             except (StructuredOutputError, ValidationError, ValueError):
                 logger.warning("analyst gave no valid structured answer", exc_info=True)
                 last = {**last, "structured_response": None}

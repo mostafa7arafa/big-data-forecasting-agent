@@ -16,13 +16,14 @@ import Narrative from "./Narrative.vue";
 import Scorecard from "./Scorecard.vue";
 import QueryDetails from "./QueryDetails.vue";
 import FeedbackBar from "./FeedbackBar.vue";
+import PlanList from "./PlanList.vue";
 import QuestionCard from "./QuestionCard.vue";
 import type { ChartPayload, FanData } from "../../lib/payload";
 import type { LiveText } from "../../lib/live";
 import type { Question, QuestionAnswers, WaitingQuestion } from "../../lib/questions";
 import { isNothingToCheck, type Turn } from "../../lib/turns";
 import { swarmStateFor } from "../../lib/swarm/states";
-import { runningStep } from "../../lib/trace";
+import { runningStep, todosOf } from "../../lib/trace";
 
 const props = defineProps<{
   turn: Turn;
@@ -82,6 +83,7 @@ const swarmState = computed(() => swarmStateFor(props.events ?? [], props.turn, 
 const mode = computed<"streaming" | "interrupted" | "answered">(() =>
   props.streaming && !answer.value ? "streaming" : props.turn.interrupted ? "interrupted" : "answered",
 );
+const todos = computed(() => (mode.value === "streaming" ? todosOf(props.events ?? []) : []));
 // What the run is doing, said in the card itself: below 1100px the trace is a drawer,
 // so without this the chat reads only "working" for the whole run.
 const workingLabel = computed(() => {
@@ -139,6 +141,7 @@ const interruptedText = computed(() => answer.value?.narrative || props.partial 
     />
 
     <template v-if="mode === 'streaming'">
+      <PlanList v-if="todos.length" :todos="todos" />
       <Markdown v-if="live?.kind === 'narrative'" class="answer__live" :text="live.text" />
     </template>
 
