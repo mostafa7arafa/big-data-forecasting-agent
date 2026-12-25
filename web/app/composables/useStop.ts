@@ -1,19 +1,17 @@
 // Stopping an active run or an open ask_user wait on one thread.
+import type { Client } from "@langchain/langgraph-sdk";
 import { shallowRef, type ComputedRef, type Ref, type ShallowRef } from "vue";
 import type { Turn } from "../lib/turns";
 import { until } from "./useAskUser";
-import { isActiveRun, readRuns, STOP_POLL_MS, STOP_WAIT_MS, type OpenInterrupt } from "./useStopReclaim";
+import type { Sending } from "./useSend";
+import { holdsMessage, isActiveRun, readRunInputs, readRuns, STOP_POLL_MS, STOP_WAIT_MS, type OpenInterrupt, type RunInput } from "./useStopReclaim";
 
 /** Stop waits this long to learn which runs are running before it has the stream stop. */
 const STOP_LIST_MS = 2_000;
 
-type StopRunsClient = Parameters<typeof readRuns>[0] & {
-  cancel(threadId: string, runId: string): Promise<void>;
-};
-
 export function useStop(opts: {
   threadId: Ref<string | null>;
-  runs: StopRunsClient;
+  runs: Pick<Client["runs"], "list" | "cancel">;
   runStatus: {
     isLoading: ComputedRef<boolean>;
     awaitingRun: ShallowRef<boolean>;
@@ -32,6 +30,8 @@ export function useStop(opts: {
   reclaim: { afterStop: (threadId: string, runIds: string[], turnIds: string[]) => Promise<void> };
   stopped: ShallowRef<boolean>;
   stoppedTurnIds: ShallowRef<Set<string>>;
+  /** The questions sent from here that the stream is not done with. */
+  sending: (threadId: string) => Sending[];
   stopStream: () => Promise<unknown>;
   runChanges: () => number;
   lastTurn: () => Turn | undefined;
@@ -53,13 +53,32 @@ export function useStop(opts: {
 
   /** The runs a Stop ends: those running now, or else the next one to start. A question
    * queued behind them goes on. None once the run it was pressed on has ended by itself.
-   * Null when the server has not said within `ms`. `sentNow`: a run was sent from here
-   * that the server may not list yet. */
-  async function runsToStop(threadId: string, sentNow: boolean, press: { ended: boolean }, ms: number): Promise<string[] | null> {
+   * Null when the server has not said within `ms`. `sentNow`: a run was started for this
+   * page that the server may not list yet. `on.sent`: the questions on their way from here.
+   * Each is waited for until its run is listed or refused, and only their runs are ended.
+   * `on.read`: the last list said what each run was started with. */
+  async function runsToStop(
+    threadId: string, sentNow: boolean, on: { sent: Sending[]; looked: boolean; read?: boolean }, press: { ended: boolean }, ms: number,
+  ): Promise<string[] | null> {
     const deadline = Date.now() + ms;
     for (;;) {
       const one = Math.min(deadline, Date.now() + STOP_LIST_MS);
-      const runs = await until(one, readRuns(opts.runs, threadId)).catch(() => null);
+      const list: Promise<RunInput[]> = on.sent.length ? readRunInputs(opts.runs, threadId) : readRuns(opts.runs, threadId);
+      const runs = await until(one, list).catch(() => null);
+      on.read = !!runs?.every((r) => !!r.kwargs);
+      const runOf = (s: Sending) => runs?.find((r) => holdsMessage(r, s.id));
+      if (runs && !on.looked) {
+        on.looked = true;
+        // Over already, and the stream missed it: what runs now is on screen.
+        on.sent = on.sent.filter((s) => runOf(s) === undefined || isActiveRun(runOf(s)!));
+      }
+      if (on.sent.length) {
+        const own = on.sent.flatMap((s) => runOf(s) ?? []).filter(isActiveRun).flatMap((r) => r.run_id ?? []);
+        if (on.sent.every((s) => s.refused || runOf(s))) return own;
+        if (Date.now() >= deadline) return own.length ? own : null;
+        await new Promise((resolve) => setTimeout(resolve, STOP_POLL_MS));
+        continue;
+      }
       if (press.ended) return [];
       const now = (runs ?? []).filter((r) => r.status === "running");
       const next = (runs ?? []).filter((r) => r.status === "pending").at(-1);
@@ -127,6 +146,7 @@ export function useStop(opts: {
     if (last && last.answer === null) opts.stoppedTurnIds.value = new Set(opts.stoppedTurnIds.value).add(last.id);
     const turnId = threadState.steeredTurnId();
     const sentNow = runStatus.awaitingRun.value;
+    const on: { sent: Sending[]; looked: boolean; read?: boolean } = { sent: opts.sending(threadId), looked: false };
     opts.clearSentSinceStop(threadId);
     const pressedAt = opts.runChanges();
     opts.stopped.value = true;
@@ -134,16 +154,20 @@ export function useStop(opts: {
     ask.abandon(threadId);
     runStatus.forgetStatus();
     runStatus.setAwaiting(false);
-    let running = await runsToStop(threadId, sentNow, press, STOP_LIST_MS);
+    let running = await runsToStop(threadId, sentNow, on, press, STOP_LIST_MS);
+    // Stopping the stream now would hide what becomes of a question. `started` alone is
+    // no proof: another run's start sets it too.
+    const unborn = () => !running && on.sent.some((s) => !s.refused && (!s.started || on.read));
+    if (unborn()) running = await runsToStop(threadId, sentNow, on, press, STOP_WAIT_MS);
     // The user may be on another thread by now, or the stream on a later run.
-    if (opts.threadId.value === threadId) {
+    if (opts.threadId.value === threadId && !unborn()) {
       if (opts.runChanges() === pressedAt) {
         await opts.stopStream().catch(() => undefined);
         runStatus.follow.end();
       } else if (runStatus.isLoading.value) opts.stopped.value = false;
     }
     // The stream cancels only a run that was sent from here, so go on asking.
-    running ??= await runsToStop(threadId, false, press, STOP_WAIT_MS);
+    if (!unborn()) running ??= await runsToStop(threadId, false, on, press, STOP_WAIT_MS);
     if (running) {
       const ids = running;
       await Promise.all(ids.map((id) => opts.runs.cancel(threadId, id).catch(() => undefined)));

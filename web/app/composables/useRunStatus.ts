@@ -1,6 +1,7 @@
 // Run and thread status tracking for one thread: combines the stream's own loading
 // state with useRunFollow, tracks awaiting-run timeouts, and polls final thread/run
 // status plus open ask_user interrupts after runs end.
+import type { Client } from "@langchain/langgraph-sdk";
 import { computed, onScopeDispose, shallowRef, type ComputedRef, type Ref, type ShallowRef } from "vue";
 import { useRunFollow } from "./useRunFollow";
 import {
@@ -17,8 +18,8 @@ const STATUS_RETRY_MS = [100, 200, 400, 800, 1_600];
 
 export function useRunStatus(opts: {
   threadId: Ref<string | null>;
-  runs: Parameters<typeof readRuns>[0];
-  threads: Parameters<typeof readThread>[0];
+  runs: Pick<Client["runs"], "list">;
+  threads: Pick<Client["threads"], "search">;
   streamIsLoading: Ref<boolean>;
   streamIsThreadLoading: Ref<boolean>;
   failure: ComputedRef<string | null>;
@@ -26,6 +27,10 @@ export function useRunStatus(opts: {
   isStopping: () => boolean;
   closeQuestion: (threadId: string, leftover: boolean) => Promise<unknown>;
   onOpenInterrupt: (found: OpenInterrupt | null) => void;
+  /** The answer the server has taken, if its card is still locked. */
+  takenAnswer: () => object | null;
+  /** That answer's run is over. */
+  onAnswerOver: (threadId: string) => void;
   onIdle: (threadId: string) => void;
   onNotIdle: (threadId: string) => void;
 }) {
@@ -46,7 +51,6 @@ export function useRunStatus(opts: {
     // `values` events come on the root stream; without it nothing else re-reads the state.
     onProgress: () => void (!opts.streamIsLoading.value && opts.threadState.pullSoon()),
   });
-  onScopeDispose(follow.end);
 
   /** A run is going, whoever started it. The one value everything else reads.
    * After a failed dispatch the stream can stay "loading" with nothing coming: once a
@@ -66,6 +70,9 @@ export function useRunStatus(opts: {
   /** Thread status (W3a-R6) and the question it waits on; null until known. */
   const threadStatus = shallowRef<string | null>(null);
   const openInterrupt = shallowRef<OpenInterrupt | null>(null);
+  /** Why the status is not known. */
+  const statusProblem = shallowRef<string | null>(null);
+  let disposed = false;
   let statusGen = 0;
   let statusTimer: ReturnType<typeof setTimeout> | undefined;
   let catchUpTimer: ReturnType<typeof setTimeout> | undefined;
@@ -77,23 +84,39 @@ export function useRunStatus(opts: {
     lastRunStatus.value = null;
     threadStatus.value = null;
     openInterrupt.value = null;
+    statusProblem.value = null;
   }
 
   /** Read the last run's and the thread's status. Only on opening, when a run ends and
    * when a Stop has settled; the turns never wait for it. The server writes both a
-   * moment after the stream ends, so a status that is not final is read again. */
+   * moment after the stream ends, so a status that is not final is read again. So is one
+   * that could not be read: it says nothing about a question or an idle thread. */
   async function readStatus() {
     const id = opts.threadId.value;
-    if (!id) return;
+    if (!id || disposed) return;
     clearTimeout(statusTimer);
     const gen = ++statusGen;
     for (const wait of [...STATUS_RETRY_MS, null]) {
+      const answer = opts.takenAnswer();
       const [runs, thread] = await Promise.all([
-        readRuns(opts.runs, id).catch(() => null),
-        readThread(opts.threads, id).catch(() => null),
+        readRuns(opts.runs, id).catch(() => undefined),
+        readThread(opts.threads, id).catch(() => undefined),
       ]);
       if (gen !== statusGen) return;
-      lastRunStatus.value = latestRunStatus(runs);
+      if (runs) lastRunStatus.value = latestRunStatus(runs);
+      if (!runs || thread === undefined) {
+        if (wait === null || isLoading.value) {
+          if (!isLoading.value) statusProblem.value = "Could not read whether the analyst is waiting for you. Reload the page to try again.";
+          opts.onNotIdle(id);
+          return;
+        }
+        await new Promise<void>((resolve) => (statusTimer = setTimeout(resolve, wait)));
+        if (gen !== statusGen) return;
+        continue;
+      }
+      statusProblem.value = null;
+      // Taken before the runs were listed, and none goes: its run came and went.
+      if (answer && answer === opts.takenAnswer() && !runs.some(isActiveRun)) opts.onAnswerOver(id);
       threadStatus.value = thread?.status ?? null;
       const found = waitingOn(thread, runs);
       openInterrupt.value = found;
@@ -105,7 +128,7 @@ export function useRunStatus(opts: {
         if (idle && listsQuestion(thread)) await opts.closeQuestion(id, true).catch(() => undefined);
         if (gen !== statusGen) return;
         // A run is going that said nothing here: follow it by the run list.
-        if (!final && !isLoading.value && runs?.some(isActiveRun)) follow.begin();
+        if (!final && !isLoading.value && runs.some(isActiveRun)) follow.begin();
         if (idle) opts.onIdle(id);
         else opts.onNotIdle(id);
         return;
@@ -119,7 +142,7 @@ export function useRunStatus(opts: {
   function catchUp() {
     if (awaitingRun.value) {
       opts.threadState.pullSoon();
-      void settleAwaiting();
+      void settleAwaiting(STATUS_RETRY_MS);
       return;
     }
     clearTimeout(catchUpTimer);
@@ -141,23 +164,28 @@ export function useRunStatus(opts: {
     if (isLoading.value) return;
     forgetStatus();
     setAwaiting(true);
-    void settleAwaiting();
+    void settleAwaiting(STATUS_RETRY_MS);
   }
 
-  async function settleAwaiting() {
+  /** End the wait if no run is on its way. `again`: pauses before asking once more, for a
+   * run whose end the server has announced but not written yet. */
+  async function settleAwaiting(again: number[] = []) {
     const id = opts.threadId.value;
     if (!id) return setAwaiting(false);
-    try {
-      const runs = await opts.runs.list(id, { limit: 10, select: ["run_id", "status"] });
-      if (opts.threadId.value !== id || !awaitingRun.value) return;
-      if (!runs.some((r: { status?: string }) => r.status === "pending" || r.status === "running")) setAwaiting(false);
-    } catch {
-      /* the cap still ends the wait */
+    for (const wait of [...again, null]) {
+      const runs = await opts.runs.list(id, { limit: 10, select: ["run_id", "status"] }).catch(() => null);
+      if (disposed || opts.threadId.value !== id || !awaitingRun.value) return;
+      if (runs && !runs.some(isActiveRun)) return setAwaiting(false);
+      // Else the cap ends the wait.
+      if (wait === null) return;
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      if (disposed || opts.threadId.value !== id || !awaitingRun.value) return;
     }
   }
 
   onScopeDispose(() => {
     if (awaitTimer) clearTimeout(awaitTimer);
+    disposed = true;
     statusGen += 1;
     clearTimeout(statusTimer);
     clearTimeout(catchUpTimer);
@@ -177,6 +205,7 @@ export function useRunStatus(opts: {
     lastRunStatus,
     threadStatus,
     openInterrupt,
+    statusProblem,
     readStatus,
     forgetStatus,
   };

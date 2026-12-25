@@ -14,6 +14,9 @@
 //     after the answer leaves it there. A run.start on such a thread is a RESUME: its
 //     input is taken as the answer. A run the server creates never is.
 //   - threads.updateState and question/close refuse while a run is pending or running.
+//   - A run is created `createMs` after its request, while isLoading is true from the
+//     submit. stop() ends the submit at once: what the request then comes to is not
+//     reported, and the run is created all the same.
 //   - A run's and the thread's rows are written after the stream has ended.
 //   - Each page has its own stream. One that has sent nothing on an idle thread gets
 //     only channel events for a later run: isLoading stays false.
@@ -26,6 +29,8 @@ export type FakeRun = {
   status: string;
   created_at: string;
   question: string;
+  /** The message in its input, when that is not the question: a woken run's is a result. */
+  input?: string;
   text?: string;
   additional_kwargs?: Record<string, unknown>;
   config?: unknown;
@@ -69,8 +74,12 @@ export function fakeAgentServer(
   /** Requests that fail: the name, and how many times still. */
   const failures = new Map<string, number>();
   /** How long a cancelled run takes to end, and how long after the stream's end the
-   * server writes the run's and the thread's status. */
-  const server = { windDownMs: 300, rowMs: 40 };
+   * server writes the run's and the thread's status. `createMs`: from a request to its run.
+   * `listsKwargs`: runs.list says what each run was started with. */
+  const server = { windDownMs: 300, rowMs: 40, createMs: 0, listsKwargs: true };
+  const creating = async () => {
+    if (server.createMs) await new Promise((resolve) => setTimeout(resolve, server.createMs));
+  };
 
   const ending = new Set<FakeRun>();
   /** Items whose run the server refuses to create. */
@@ -246,9 +255,11 @@ export function fakeAgentServer(
   /** A run's row as runs.list sends it: `kwargs` holds what the run was started with. */
   const rowOf = (run: FakeRun): Record<string, unknown> => ({
     ...run,
-    kwargs: run.resumed
+    kwargs: !server.listsKwargs
+      ? undefined
+      : run.resumed
       ? { input: null, command: { resume: run.resumed.response } }
-      : { input: { messages: [{ type: "human", id: run.question, content: run.text }] }, command: null },
+      : { input: { messages: [{ type: "human", id: run.input ?? run.question, content: run.text }] }, command: null },
   });
 
   const client = {
@@ -352,6 +363,7 @@ export function fakeAgentServer(
     let streamed: FakeRun | null = null;
     const local = new Set<FakeRun>();
     let waits: ((status: string) => void)[] = [];
+    const drops: (() => void)[] = [];
     const settle = (status: string) => {
       const all = waits;
       waits = [];
@@ -404,28 +416,36 @@ export function fakeAgentServer(
             }
             isLoading.value = true;
             live = true;
-            try {
-              await request("stream.submit", m.id);
-              if (reject && runs.some(isActive)) throw Object.assign(new Error(CONFLICT), { code: "unknown_error" });
-            } catch (e) {
-              // As the SDK does: reported, not thrown.
-              isLoading.value = false;
-              page.stream.error.value = e;
-              options?.onError?.(e);
-              return;
-            }
-            const ask = listed()[0];
-            const run = ask
-              ? addResume(ask.id, input, { config: options?.config, swallowed: m.content ?? m.id })
-              : addRun(`run-${m.id}`, m.id, {
-                  text: m.content,
-                  additional_kwargs: m.additional_kwargs,
-                  config: options?.config,
-                });
-            local.add(run);
-            options?.onCreated?.({ run_id: run.run_id, thread_id: threadId });
-            const status = await new Promise<string>((resolve) => waits.push(resolve));
-            if (status === "error") options?.onError?.(new Error("model down"));
+            let dropped = false;
+            const stopped = new Promise<void>((resolve) => drops.push(() => ((dropped = true), resolve())));
+            const work = async () => {
+              try {
+                await request("stream.submit", m.id);
+                await creating();
+                if (reject && runs.some(isActive)) throw Object.assign(new Error(CONFLICT), { code: "unknown_error" });
+              } catch (e) {
+                if (dropped) return;
+                // As the SDK does: reported, not thrown.
+                isLoading.value = false;
+                page.stream.error.value = e;
+                options?.onError?.(e);
+                return;
+              }
+              const ask = listed()[0];
+              const run = ask
+                ? addResume(ask.id, input, { config: options?.config, swallowed: m.content ?? m.id })
+                : addRun(`run-${m.id}`, m.id, {
+                    text: m.content,
+                    additional_kwargs: m.additional_kwargs,
+                    config: options?.config,
+                  });
+              local.add(run);
+              options?.onCreated?.({ run_id: run.run_id, thread_id: threadId });
+              if (dropped) return;
+              const status = await new Promise<string>((resolve) => waits.push(resolve));
+              if (status === "error") options?.onError?.(new Error("model down"));
+            };
+            await Promise.race([work(), stopped]);
           },
         ),
         respond: vi.fn(async (response: unknown, options?: { interruptId?: string; config?: unknown }) => {
@@ -435,6 +455,7 @@ export function fakeAgentServer(
           if (!runs.some(isActive) && !listed().some((x) => x.id === interruptId)) {
             throw Object.assign(new Error(`Unknown or already-consumed interrupt: ${interruptId}`), { code: "no_such_interrupt" });
           }
+          await creating();
           local.add(addResume(interruptId, response, { config: options?.config }));
         }),
         // As the SDK does: cancel the run it is on, then stop loading at once.
@@ -444,6 +465,7 @@ export function fakeAgentServer(
           if (run && local.has(run)) await client.runs.cancel(threadId, run.run_id).catch(() => undefined);
           isLoading.value = false;
           settle("stopped");
+          drops.splice(0).forEach((drop) => drop());
         }),
       },
     };
@@ -458,7 +480,10 @@ export function fakeAgentServer(
   }
 
   function addRun(run_id: string, question: string, extra: Partial<FakeRun> = {}): FakeRun {
-    const run: FakeRun = { run_id, status: "pending", created_at: stamp(), question, ...extra };
+    const known = !extra.resumed && [...runs.map((r) => r.question), ...thread.messages.map((m) => m.id)].includes(question);
+    const run: FakeRun = {
+      run_id, status: "pending", created_at: stamp(), question, ...(known ? { input: `input-${run_id}` } : {}), ...extra,
+    };
     runs.push(run);
     startNext();
     return run;
@@ -490,7 +515,7 @@ export function fakeAgentServer(
     /** The running run's next model call: it drains its own turn's steers. */
     drain() {
       const run = runs.find((r) => r.status === "running");
-      if (!run) return;
+      if (!run || ending.has(run)) return;
       const mine = held.get(run.run_id) ?? new Map<string, Item>();
       for (const [key, value] of [...inbox]) {
         if (value.turn_id !== run.question || "returned" in value) continue;

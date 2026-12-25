@@ -14,11 +14,12 @@
 //   - A run stopped or failed after its answer leaves the question listed on the thread,
 //     and the server would take the next question sent from here as its answer. So
 //     `clearLeftover` runs before every start from this page.
+import type { Client } from "@langchain/langgraph-sdk";
 import { shallowRef, type Ref } from "vue";
 import type { QuestionAnswers } from "../lib/questions";
 import type { ClosedQuestion } from "../lib/api";
 import {
-  isActiveRun, readRuns, readThread, STOP_POLL_MS, STOP_WAIT_MS, waitingOn, type OpenInterrupt,
+  isActiveRun, isResume, readRunInputs, readRuns, readThread, STOP_POLL_MS, STOP_WAIT_MS, waitingOn, type OpenInterrupt,
 } from "./useStopReclaim";
 import type { RunContext } from "./useThreads";
 
@@ -30,7 +31,7 @@ export type AnsweringState = {
 };
 
 type AskClient = {
-  runs: Parameters<typeof readRuns>[0] & { cancel(threadId: string, runId: string): Promise<void> };
+  runs: Pick<Client["runs"], "list" | "cancel">;
   threads: Parameters<typeof readThread>[0] & {
     search(query: { ids: string[]; limit: number; select: ("status" | "interrupts" | "metadata")[] }): Promise<
       { status?: string; interrupts?: unknown; metadata?: Record<string, unknown> | null }[]
@@ -104,6 +105,10 @@ export function useAskUser(opts: {
   const answering = shallowRef<AnsweringState | null>(null);
   /** In-flight resume keys (`${threadId}:${interruptId}`) to block double sends. */
   const inflight = new Set<string>();
+  /** Threads with an answer on its way to the server: its run may not exist yet. */
+  const onTheWay = new Set<string>();
+  /** The thread and question whose answer the server has taken. */
+  let taken: AnsweringState | null = null;
   /** Per-thread run context captured when the turn started. */
   const turnContexts = new Map<string, RunContext>();
   /** Why the open question's last answer, skip or Stop did not go through. */
@@ -184,12 +189,18 @@ export function useAskUser(opts: {
       if (over()) return unlock(), "stopped";
       if (!ctx) return failed("No dataset and model for this thread yet.");
 
-      await opts.respond(payload, {
-        interruptId: open.interruptId,
-        config: { configurable: { dataset: ctx.dataset, cutoff: ctx.cutoff, model: ctx.model } },
-      });
+      onTheWay.add(threadId);
+      try {
+        await opts.respond(payload, {
+          interruptId: open.interruptId,
+          config: { configurable: { dataset: ctx.dataset, cutoff: ctx.cutoff, model: ctx.model } },
+        });
+      } finally {
+        onTheWay.delete(threadId);
+      }
       // Stop was pressed while it was on its way: `stopWait` cancels the run it started.
       if (over()) return unlock(), "stopped";
+      taken = answering.value;
       opts.onResumed();
       return "sent";
     } catch (e) {
@@ -217,17 +228,28 @@ export function useAskUser(opts: {
     abandon(threadId);
     const deadline = Date.now() + STOP_WAIT_MS;
     let problem = "a run is still going";
-    /** The runs that were on this question when Stop was pressed: only they are cancelled. */
+    /** The answers' runs there were when Stop was pressed: only they are cancelled. */
     let mine: Set<string> | null = null;
     const cancelled = new Set<string>();
+    let coming = onTheWay.has(threadId);
     while (Date.now() < deadline) {
       try {
+        // The server checks an answer, then creates its run: it may come after the close.
+        const came = coming;
+        coming = onTheWay.has(threadId);
         const status = await until(deadline, opts.close(threadId, false));
-        if (status !== "busy") return null;
-        const active = (await until(deadline, readRuns(opts.client.runs, threadId))).filter(isActiveRun).map((r) => r.run_id ?? "");
-        mine ??= new Set(active);
+        if (status !== "busy") {
+          if (!coming) return null;
+          problem = "the answer is still on its way";
+          await sleep(STOP_POLL_MS);
+          continue;
+        }
+        const going = (await until(deadline, readRunInputs(opts.client.runs, threadId))).filter(isActiveRun);
+        // A run the server says nothing about may be the answer's.
+        const active = going.filter((r) => !r.kwargs || isResume(r)).map((r) => r.run_id ?? "");
+        if (!mine || came) mine = new Set([...(mine ?? []), ...active]);
         // What was stopped is over, and something else has started since.
-        if (active.length && !active.some((id) => mine!.has(id))) return null;
+        if (!coming && going.length && !active.some((id) => mine!.has(id))) return null;
         for (const id of active) {
           if (!mine.has(id) || cancelled.has(id)) continue;
           await until(deadline, opts.client.runs.cancel(threadId, id));
@@ -291,6 +313,8 @@ export function useAskUser(opts: {
 
   return {
     answering,
+    /** The answer the server has taken and that is still locked. */
+    taken: () => (answering.value && taken === answering.value ? taken : null),
     rememberContext,
     failure,
     fail,

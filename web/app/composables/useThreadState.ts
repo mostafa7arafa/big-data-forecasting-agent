@@ -7,6 +7,7 @@
 // JSON included. The state is re-read on hydration, after each root `values` event
 // (debounced) and when a run ends. Questions just sent show as pending until the
 // state holds them.
+import type { Client } from "@langchain/langgraph-sdk";
 import { onScopeDispose, shallowRef, type Ref } from "vue";
 import type { RunTrace } from "../lib/trace";
 import {
@@ -87,15 +88,9 @@ export function withPending(messages: Message[], pending: Pending[]): Message[] 
   return out;
 }
 
-type ThreadStateClient = {
-  threads: {
-    getState<T = unknown>(threadId: string): Promise<{ values?: T }>;
-  };
-};
-
 export function useThreadState(opts: {
   threadId: Ref<string | null>;
-  client: ThreadStateClient;
+  client: { threads: Pick<Client["threads"], "getState"> };
   onPulled: (threadId: string, values: ThreadValues, messages: Message[]) => void;
   onError: (message: string) => void;
 }) {

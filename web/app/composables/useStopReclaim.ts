@@ -10,6 +10,7 @@
 //
 // The draft is saved before the item is deleted, with the steer's id, so a page that
 // dies in between neither loses the text nor adds it twice.
+import type { Client } from "@langchain/langgraph-sdk";
 import type { Drafts } from "./useDrafts";
 import type { Message } from "../lib/turns";
 
@@ -20,6 +21,7 @@ const INBOX_PAGE = 100;
 const RUNS_LIMIT = 20;
 
 type RunRow = { run_id?: string; status?: string; created_at?: string };
+export type RunInput = { run_id?: string; status?: string; kwargs?: unknown };
 type ThreadRow = { status?: string; interrupts?: unknown };
 type ThreadLookup = {
   search(query: { ids: string[]; limit: number; select: ("status" | "interrupts")[] }): Promise<ThreadRow[]>;
@@ -54,6 +56,17 @@ export async function readThread(threads: ThreadLookup, threadId: string): Promi
 /** The thread's newest runs. */
 export const readRuns = (runs: RunsLookup, threadId: string) =>
   runs.list(threadId, { limit: RUNS_LIMIT, select: ["run_id", "status", "created_at"] });
+
+/** The same with what each was started with. */
+export const readRunInputs = (runs: Pick<Client["runs"], "list">, threadId: string): Promise<RunInput[]> =>
+  runs.list(threadId, { limit: RUNS_LIMIT, select: ["run_id", "status", "kwargs"] });
+
+/** Whether the run was started with this message. */
+export const holdsMessage = (run: RunInput, id: string) => !!run.kwargs && JSON.stringify(run.kwargs).includes(id);
+
+/** Whether the run resumes a question that was answered or skipped. */
+export const isResume = (run: RunInput) =>
+  !!(run.kwargs as { command?: { resume?: unknown } | null } | undefined)?.command?.resume;
 
 export const isActiveRun = (r: { status?: string }) => r.status === "pending" || r.status === "running";
 
@@ -97,6 +110,8 @@ type Operation = {
   turnIds: Set<string>;
   /** A Stop is part of it, so a failure is reported even with no steer in sight. */
   stop: boolean;
+  /** A run ended or the thread was opened: steers of any turn are taken once no run goes. */
+  idle: boolean;
   deadline: number;
   /** Counts the triggers that joined; a pass that a trigger overtook runs again. */
   joined: number;
@@ -206,9 +221,13 @@ export function useStopReclaim(opts: {
       steers = found;
       runs = listed;
       active = listed.filter(isActiveRun);
-      if (!active.length || op.turnIds.size) break;
+      if (!active.length) break;
       // A run just reported as over can still be listed for a moment.
-      if (opts.following(threadId) || expired(op)) return "done";
+      const settling = (op.idle || !op.turnIds.size) && !opts.following(threadId) && !expired(op);
+      if (!settling) {
+        if (op.turnIds.size) break;
+        return "done";
+      }
       await sleep(STOP_POLL_MS);
       if (overtaken()) return "done";
     }
@@ -300,7 +319,7 @@ export function useStopReclaim(opts: {
       return op.promise;
     }
     op = {
-      runIds: new Set(), turnIds: new Set(), stop: false,
+      runIds: new Set(), turnIds: new Set(), stop: false, idle: false,
       deadline, joined: 0, promise: Promise.resolve(),
     };
     change(op);
@@ -318,7 +337,7 @@ export function useStopReclaim(opts: {
         turnIds.forEach((id) => op.turnIds.add(id));
       }),
     /** The thread was opened, or a run on it ended. */
-    whenIdle: (threadId: string) => trigger(threadId, () => {}),
+    whenIdle: (threadId: string) => trigger(threadId, (op) => void (op.idle = true)),
     /** A steer is being written: the inbox is not read before that is done. */
     track<T>(threadId: string, write: Promise<T>): Promise<T> {
       const set = writes.get(threadId) ?? new Set();

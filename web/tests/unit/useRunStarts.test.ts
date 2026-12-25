@@ -775,3 +775,367 @@ describe("a run from elsewhere that is over before the page follows it", () => {
     expect(agent.waiting.value).toMatchObject({ interruptId: "int-7" });
   });
 });
+
+describe("Stop pressed before the server has created the run", () => {
+  const sendThenStop = async (createMs: number, stopAfter: number) => {
+    const fake = fakeAgentServer();
+    const page = open(fake);
+    await tick(500);
+    fake.server.createMs = createMs;
+    void page.agent.submit("A", "new");
+    await tick(stopAfter);
+    expect(fake.runs).toHaveLength(0);
+    expect(page.agent.isLoading.value).toBe(true);
+    void page.agent.stop();
+    return { fake, ...page };
+  };
+
+  it.each([[20, 10], [60, 40], [300, 100], [2_600, 100], [6_000, 100]])("created after %s ms, Stop at %s ms: cancelled", async (createMs, at) => {
+    const { fake, agent } = await sendThenStop(createMs, at);
+    await tick(createMs + 3_000);
+    expect(fake.runs.map((r) => r.status)).toEqual(["interrupted"]);
+    expect(agent.turns.value.at(-1)).toMatchObject({ question: "A", stopped: true });
+    expect(agent.busy.value).toBe(false);
+    expect(agent.error.value).toBeNull();
+    // Nothing is left on: the next question runs, and one Stop ends it.
+    fake.server.createMs = 0;
+    void agent.submit("B", "new");
+    await tick(100);
+    void agent.stop();
+    await tick(2_000);
+    expect(fake.runs.map((r) => r.status)).toEqual(["interrupted", "interrupted"]);
+  });
+
+  it("the submit fails while Stop waits: the text comes back, and nothing stays on", async () => {
+    const fake = fakeAgentServer();
+    const { agent } = open(fake);
+    await tick(500);
+    fake.failures.set("stream.submit", 2);
+    void agent.submit("A", "new");
+    await tick(100);
+    void agent.stop();
+    await tick(5_000);
+    expect(places(fake, agent, "A")).toEqual(["composer"]);
+    expect(agent.busy.value).toBe(false);
+    void agent.submit("B", "new");
+    await tick(100);
+    expect(running(fake)?.text).toBe("B");
+    void agent.stop();
+    await tick(2_000);
+    expect(fake.runs.map((r) => r.status)).toEqual(["interrupted"]);
+  });
+
+  it("a run that is never created: not called stopped, and the wait ends", async () => {
+    const { agent } = await sendThenStop(60_000, 100);
+    await tick(15_000);
+    expect(agent.turns.value.at(-1)!.stopped).toBeFalsy();
+    expect(agent.error.value).toMatch(/could not stop/i);
+  });
+
+  it("the thread changes while Stop waits: that thread's run is still cancelled", async () => {
+    const { fake, agent, threadId } = await sendThenStop(300, 100);
+    await tick(50);
+    threadId.value = "t2";
+    await tick(3_000);
+    expect(fake.runs.map((r) => r.status)).toEqual(["interrupted"]);
+    expect(agent.busy.value).toBe(false);
+    expect(agent.error.value).toBeNull();
+  });
+
+  it("two presses", async () => {
+    const { fake, agent } = await sendThenStop(300, 100);
+    await tick(50);
+    void agent.stop();
+    await tick(3_000);
+    expect(fake.runs.map((r) => r.status)).toEqual(["interrupted"]);
+    expect(agent.turns.value.at(-1)).toMatchObject({ stopped: true });
+    expect(agent.busy.value).toBe(false);
+    expect(agent.error.value).toBeNull();
+  });
+
+  // The server can take up to 5 s to refuse a run on a busy thread.
+  it.each([300, 2_600, 4_000])("another tab's run got in first, refused after %s ms: that one is left alone", async (ms) => {
+    const { fake, agent } = await sendThenStop(ms, 100);
+    fake.addRun("other", "oq", { text: "Other tab" });
+    await tick(ms + 3_000);
+    expect(running(fake)?.run_id).toBe("other");
+    expect(places(fake, agent, "A")).toEqual(["composer"]);
+  });
+
+  it.each([20, 60, 300, 1_500])("an answer whose run is created after %s ms: cancelled", async (createMs) => {
+    const fake = fakeAgentServer();
+    const { agent } = await pausedTurn(fake);
+    fake.server.createMs = createMs;
+    void agent.respond(ANSWER);
+    await tick(createMs / 2);
+    expect(fake.runs).toHaveLength(1);
+    void agent.stop();
+    await tick(5_000);
+    expect(fake.runs.slice(1).map((r) => r.status)).toEqual(["interrupted"]);
+    expect(fake.thread.interrupts).toEqual({});
+    expect(agent.turns.value[0]).toMatchObject({ stopped: true });
+    expect(agent.busy.value).toBe(false);
+    expect(agent.answering.value).toBeNull();
+  });
+});
+
+describe("an answer whose run is over before the page follows it", () => {
+  /** The page is reloaded on the waiting question, with one more in the queue. */
+  async function reloaded(replyMs: number) {
+    const fake = fakeAgentServer();
+    const first = await pausedTurn(fake);
+    void first.agent.submit("Later", "queue");
+    await tick(500);
+    first.scope.stop();
+    const page = open(fake);
+    await tick(2_000);
+    const orig = fake.stream.respond.getMockImplementation()!;
+    fake.stream.respond.mockImplementation(async (r: unknown, o: any) => {
+      await orig(r, o);
+      await new Promise((x) => setTimeout(x, replyMs));
+    });
+    void page.agent.respond(ANSWER);
+    await tick(5);
+    return { fake, ...page };
+  }
+
+  it.each([[0, 5], [30, 5], [30, 30], [150, 5], [150, 50]])("reply after %s ms, failed after %s ms: the card unlocks and the queue goes on", async (replyMs, endsAfter) => {
+    const { fake, agent } = await reloaded(replyMs);
+    await tick(endsAfter);
+    fake.end(running(fake)!, "error");
+    await tick(3_000);
+    expect(agent.answering.value).toBeNull();
+    expect(running(fake)?.text).toBe("Later");
+    expect(fake.runs.filter((r) => r.resumed)).toHaveLength(1);
+  });
+
+  it("asks again at once: the new card shows", async () => {
+    const { fake, agent } = await reloaded(150);
+    fake.pause(running(fake)!, ASK_VALUE, { interruptId: "int-2", toolCallId: "call-2" });
+    await tick(3_000);
+    expect(agent.answering.value).toBeNull();
+    expect(agent.waiting.value).toMatchObject({ interruptId: "int-2" });
+  });
+
+  it("an answer still on its way stays locked, whatever the status says", async () => {
+    const { fake, agent } = await (async () => {
+      const fake = fakeAgentServer();
+      await pausedTurn(fake).then((p) => p.scope.stop());
+      const page = open(fake);
+      await tick(2_000);
+      return { fake, ...page };
+    })();
+    fake.server.createMs = 4_000;
+    void agent.respond(ANSWER);
+    await tick(100);
+    // Another run's end makes the page read the status meanwhile.
+    fake.emit("lifecycle", { event: "completed" });
+    await tick(2_000);
+    expect(agent.answering.value).toMatchObject({ interruptId: "int-1" });
+    void agent.respond(ANSWER);
+    await tick(5_000);
+    expect(fake.runs.filter((r) => r.resumed)).toHaveLength(1);
+    expect(agent.answering.value).toMatchObject({ interruptId: "int-1" });
+  });
+});
+
+describe("a status that can't be read", () => {
+  it.each(["threads.search", "runs.list"])("%s fails as the run asks: the card shows once it can be read", async (name) => {
+    const fake = fakeAgentServer();
+    const { agent } = open(fake);
+    await tick(500);
+    void agent.submit("A", "new");
+    await tick(100);
+    void agent.submit("Later", "queue");
+    await tick(100);
+    fake.failures.set(name, 4);
+    fake.pause(running(fake)!, ASK_VALUE, { interruptId: "int-1", toolCallId: "c1" });
+    await tick(8_000);
+    expect(agent.waiting.value).toMatchObject({ interruptId: "int-1" });
+    expect(agent.error.value).toBeNull();
+    expect(fake.log).not.toContain("queue.next");
+  });
+
+  it("never: bounded, said so, and no queued question is started on it", async () => {
+    const fake = fakeAgentServer();
+    const { agent } = open(fake);
+    await tick(500);
+    void agent.submit("A", "new");
+    await tick(100);
+    void agent.submit("Later", "queue");
+    await tick(100);
+    fake.failures.set("threads.search", 999);
+    fake.pause(running(fake)!, ASK_VALUE, { interruptId: "int-1", toolCallId: "c1" });
+    await tick(30_000);
+    const n = fake.log.length;
+    await tick(60_000);
+    expect(fake.log.length).toBe(n);
+    expect(fake.log).not.toContain("queue.next");
+    expect(agent.error.value).toMatch(/reload/i);
+    expect(agent.busy.value).toBe(false);
+  });
+});
+
+it("the thread is gone while a send's fate is unknown: the text comes back and the asking stops", async () => {
+  const fake = fakeAgentServer();
+  const { agent } = open(fake);
+  await tick(500);
+  fake.failures.set("stream.submit", 2);
+  void agent.submit("A", "new");
+  await tick(10);
+  const gone = async () => {
+    throw Object.assign(new Error("404 thread not found"), { status: 404 });
+  };
+  fake.client.runs.list.mockImplementation(gone);
+  fake.client.threads.getState.mockImplementation(gone);
+  await tick(30_000);
+  expect(agent.draft.value).toBe("A");
+  expect(agent.busy.value).toBe(false);
+  const n = fake.client.runs.list.mock.calls.length;
+  await tick(60_000);
+  expect(fake.client.runs.list.mock.calls.length).toBe(n);
+});
+
+it("leaving the page while a Stop is failing starts no follow", async () => {
+  const fake = fakeAgentServer();
+  const { agent, scope } = open(fake);
+  await tick(500);
+  void agent.submit("A", "new");
+  await tick(500);
+  fake.failures.set("runs.cancel", 99);
+  void agent.stop();
+  await tick(5);
+  scope.stop();
+  await tick(30_000);
+  const n = fake.log.length;
+  await tick(60_000);
+  expect(fake.log.length).toBe(n);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it("a steer for a question whose run fails while an earlier Stop still settles comes back", async () => {
+  const fake = fakeAgentServer();
+  const { agent } = open(fake);
+  await tick(500);
+  void agent.submit("A", "new");
+  await tick(500);
+  void agent.stop();
+  await tick(300);
+  void agent.stop();
+  await tick(60);
+  void agent.submit("B", "new");
+  await tick(60);
+  void agent.submit("steer B", "steer");
+  await tick(5);
+  fake.end(running(fake)!, "error");
+  await tick(5_000);
+  expect(places(fake, agent, "steer B")).toEqual(["composer"]);
+});
+
+it("Stop on an answer cancels its run even when the server does not say what runs were started with", async () => {
+  const fake = fakeAgentServer();
+  const { agent } = await pausedTurn(fake);
+  fake.server.listsKwargs = false;
+  fake.server.createMs = 60;
+  void agent.respond(ANSWER);
+  await tick(5);
+  void agent.stop();
+  await tick(5_000);
+  expect(fake.runs.slice(1).map((r) => r.status)).toEqual(["interrupted"]);
+  expect(agent.busy.value).toBe(false);
+});
+
+it("Stop on an answer whose run just ended: the queued question it started goes on", async () => {
+  const fake = fakeAgentServer();
+  const { agent } = await pausedTurn(fake);
+  fake.server.createMs = 60;
+  void agent.respond(ANSWER);
+  await tick(5);
+  void agent.stop();
+  await tick(120);
+  void agent.submit("Later", "queue");
+  await tick();
+  fake.end(running(fake)!, "success");
+  await tick(3_000);
+  expect(running(fake)?.text).toBe("Later");
+});
+
+describe("two questions sent around the end of a run, then Stop", () => {
+  it.each(
+    [60, 300, 1_500].flatMap((createMs) => [0, 60, 140, 200].map((gap) => [createMs, gap])),
+  )("created after %s ms, sent %s ms after the end: both are somewhere, and none runs on unseen", async (createMs, gap) => {
+    const fake = fakeAgentServer();
+    const { agent } = open(fake);
+    await tick(500);
+    void agent.submit("Old", "queue");
+    await tick();
+    void agent.submit("Old2", "queue");
+    await tick(6_000);
+    void agent.stop();
+    await tick(5);
+    void agent.submit("A", "steer");
+    await tick(1_500);
+    fake.server.createMs = createMs;
+    fake.end(running(fake)!, "success");
+    await tick(gap);
+    void agent.submit("B", "steer");
+    await tick(155 - Math.min(gap, 150) + createMs / 2);
+    void agent.stop();
+    await tick(300);
+    void agent.stop();
+    await tick(30_000);
+    expect(places(fake, agent, "A")).toHaveLength(1);
+    expect(places(fake, agent, "B")).toHaveLength(1);
+    // What still runs came from the queue, not from a submit that Stop missed.
+    const left = running(fake);
+    if (left) expect(left.additional_kwargs).toMatchObject({ source: "queue" });
+    expect(agent.error.value).toBeNull();
+  });
+});
+
+describe("Stop cancels only what it was pressed on", () => {
+  it.each([5, 20, 80, 140, 200])("an answer's run that ends by itself after %s ms: the queued question goes on", async (endsAfter) => {
+    const fake = fakeAgentServer();
+    const { agent } = await pausedTurn(fake);
+    fake.leave("later", "Later", { mode: "queue" });
+    fake.server.createMs = 60;
+    void agent.respond(ANSWER);
+    await tick(5);
+    void agent.stop();
+    await tick(55 + endsAfter);
+    fake.end(fake.runs[1]!, "success");
+    await tick(4_000);
+    expect(running(fake)?.text).toBe("Later");
+  });
+
+  it.each([5, 20, 80, 140])("a question's run that ends by itself after %s ms, on a thread that was left: same", async (endsAfter) => {
+    const fake = fakeAgentServer();
+    const { agent, threadId } = open(fake);
+    await tick(500);
+    fake.leave("later", "Later", { mode: "queue" });
+    fake.server.createMs = 200;
+    void agent.submit("A", "new");
+    await tick(20);
+    void agent.stop();
+    await tick(20);
+    threadId.value = "t2";
+    await tick(160 + endsAfter);
+    fake.end(fake.runs[0]!, "success");
+    await tick(4_000);
+    expect(running(fake)?.text).toBe("Later");
+  });
+
+  it("a later run on screen while the stream has missed the end of the question's: that one is cancelled", async () => {
+    const fake = fakeAgentServer();
+    const { agent } = open(fake);
+    await tick(500);
+    void agent.submit("A", "new");
+    await tick(100);
+    fake.runs[0]!.status = "success";
+    fake.addRun("next", "n", { text: "Next" });
+    await tick(500);
+    void agent.stop();
+    await tick(3_000);
+    expect(fake.runs[1]!.status).toBe("interrupted");
+  });
+});

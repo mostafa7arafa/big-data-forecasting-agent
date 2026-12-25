@@ -125,7 +125,7 @@ export function useAgent(opts: UseAgentOptions) {
 
   const threadState = useThreadState({
     threadId: opts.threadId,
-    client: stream.client as never,
+    client: stream.client,
     onPulled(id, values, held) {
       if (!sent) return;
       const { turnId, askedBefore } = sent;
@@ -143,8 +143,8 @@ export function useAgent(opts: UseAgentOptions) {
 
   const runStatus = useRunStatus({
     threadId: opts.threadId,
-    runs: stream.client.runs as never,
-    threads: stream.client.threads as never,
+    runs: stream.client.runs,
+    threads: stream.client.threads,
     streamIsLoading: stream.isLoading,
     streamIsThreadLoading: stream.isThreadLoading,
     failure,
@@ -152,6 +152,11 @@ export function useAgent(opts: UseAgentOptions) {
     isStopping: () => stopState.stopping.value > 0,
     closeQuestion: server.closeQuestion,
     onOpenInterrupt: (found) => void (ask.failure.value && ask.failure.value.interruptId !== found?.interruptId && (ask.failure.value = null)),
+    takenAnswer: () => ask.taken(),
+    onAnswerOver(id) {
+      ask.clearAnswering(id);
+      lockedCard.value = null;
+    },
     onIdle: (id) => void inboxQueue.kick(id),
     onNotIdle: (id) => void inboxQueue.refresh(id),
   });
@@ -222,7 +227,8 @@ export function useAgent(opts: UseAgentOptions) {
 
   const stopState = useStop({
     threadId: opts.threadId,
-    runs: stream.client.runs as never,
+    runs: stream.client.runs,
+    sending: (tid) => sendState.sending(tid),
     runStatus, threadState, ask, reclaim, stopped, stoppedTurnIds,
     stopStream: () => stream.stop(),
     runChanges: () => runChanges,
@@ -236,7 +242,7 @@ export function useAgent(opts: UseAgentOptions) {
 
   const sendState = useSend({
     threadId: opts.threadId,
-    client: stream.client as never,
+    client: stream.client,
     threadState, runStatus, ask, inboxQueue, reclaim, drafts, stopped, stoppedTurnIds,
     context: opts.context,
     ensureThread: opts.ensureThread,
@@ -343,7 +349,7 @@ export function useAgent(opts: UseAgentOptions) {
   const compacted = computed(() => Array.isArray(threadState.serverState.value?.messages) && compactedIn(threadState.serverState.value.messages));
   const liveNow = computed<LiveText | null>(() => liveText(live.value));
   const error = computed<string | null>(
-    () => failure.value ?? (runError.value && !runStatus.isLoading.value ? runError.value : null) ?? steerProblem.value ?? queueProblem.value,
+    () => failure.value ?? (runError.value && !runStatus.isLoading.value ? runError.value : null) ?? steerProblem.value ?? queueProblem.value ?? runStatus.statusProblem.value,
   );
   /** Queued questions from the inbox (W3a-R4), in order, excluding ones already in state. */
   const queued = computed(() => {
@@ -364,6 +370,7 @@ export function useAgent(opts: UseAgentOptions) {
         if (d.event === "running" || d.event === "started") {
           resetRun();
           runError.value = null;
+          sendState.markStarted();
           runStatus.follow.onRunning();
         } else if (d.event === "failed" || d.event === "completed" || d.event === "interrupted") {
           if (d.event === "failed") runError.value = d.error || "The run failed.";

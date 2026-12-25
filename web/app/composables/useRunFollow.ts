@@ -8,7 +8,7 @@
 //
 // The page joins this with `stream.isLoading` into the one "a run is going" value; a
 // run both of them see starts and ends once.
-import { shallowRef } from "vue";
+import { onScopeDispose, shallowRef } from "vue";
 import { isActiveRun, readRuns } from "./useStopReclaim";
 
 /** A thread that is opened replays its old runs' events in one go. Only a start that no
@@ -31,11 +31,12 @@ export function useRunFollow(opts: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   /** Drops a check in flight. */
   let gen = 0;
+  let disposed = false;
 
   function wait(ms: number, then: () => void) {
     gen += 1;
     clearTimeout(timer);
-    timer = setTimeout(then, ms);
+    if (!disposed) timer = setTimeout(then, ms);
   }
 
   async function check(failed = 0) {
@@ -50,6 +51,7 @@ export function useRunFollow(opts: {
   }
 
   function begin() {
+    if (disposed) return;
     if (!following.value) opts.onProgress();
     following.value = true;
     wait(QUIET_MS, () => void check());
@@ -60,6 +62,11 @@ export function useRunFollow(opts: {
     clearTimeout(timer);
     following.value = false;
   }
+
+  onScopeDispose(() => {
+    disposed = true;
+    end();
+  });
 
   return {
     following,
