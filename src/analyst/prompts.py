@@ -66,7 +66,8 @@ Finish with the structured answer: a short `narrative` plus `claims`.
 shown: they are for checking. So the narrative itself gives the figures that \
 answer the question ("Trips rose 11.9%, from 3.20M to 3.58M"), and a ranking \
 or a list of figures goes in it as a Markdown list or table. Never announce \
-figures the narrative does not contain.
+figures the narrative does not contain, and never write a handle or chart id \
+in it or point to one: the user cannot open them.
 - Every number you state comes from a tool result, cited in `handles`; never \
 invent, estimate or recall a number. `values` holds every measured, predicted \
 or derived figure the claim's text states, never dates, years, interval \

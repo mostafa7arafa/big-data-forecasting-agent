@@ -196,13 +196,8 @@ export function textOf(content: Message["content"]): string {
 /** Old threads: the final content is "narrative\n\n<label chip>"; drop the chip paragraph. */
 const CHIP = /\n\n(?:Verified|Not verified)[^\n]*$/;
 
-function normalizeAnswer(raw: Record<string, unknown>, seenCharts: Set<string>): Answer {
-  const rawCharts = Array.isArray(raw.charts) ? raw.charts.filter((c): c is string => typeof c === "string") : [];
-  const charts = rawCharts.filter((c) => {
-    if (seenCharts.has(c)) return false;
-    seenCharts.add(c);
-    return true;
-  });
+function normalizeAnswer(raw: Record<string, unknown>): Answer {
+  const charts = Array.isArray(raw.charts) ? raw.charts.filter((c): c is string => typeof c === "string") : [];
   const remaining = Array.isArray(raw.remaining)
     ? raw.remaining.filter((r): r is string => typeof r === "string" && r.trim().length > 0)
     : [];
@@ -222,7 +217,6 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
   const turns: Turn[] = [];
   let cur: Turn | null = null;
   let pendingAsks = new Map<string, Question[]>();
-  let seenCharts = new Set<string>();
   // The backend (graph.py `compact`) saves one interrupted record (interrupted, no run id)
   // at the start of every run that follows an unanswered run, in thread order. A run
   // boundary after an unanswered turn consumes one; a notification that deepagents
@@ -243,7 +237,6 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
       if (isCompactionSummary(m)) {
         cur = null;
         pendingAsks = new Map();
-        seenCharts = new Set();
         continue;
       }
       // A background task's notification opens its result turn; its text is for the model.
@@ -265,7 +258,6 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
           answer: null, trace: null, interrupted: false, runId: null, taskId,
         };
         pendingAsks = new Map();
-        seenCharts = new Set();
         turns.push(cur);
         continue;
       }
@@ -328,7 +320,6 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
         runId: null,
       };
       pendingAsks = new Map();
-      seenCharts = new Set();
       turns.push(cur);
       continue;
     }
@@ -356,7 +347,7 @@ export function turnsFrom(messages: Message[], traces: RunTrace[]): Turn[] {
     }
     const record = m.additional_kwargs?.analyst_answer as Record<string, unknown> | undefined;
     if (record && typeof record === "object") {
-      cur.answer = normalizeAnswer(record, seenCharts);
+      cur.answer = normalizeAnswer(record);
       const run = m.additional_kwargs?.analyst_run_id;
       cur.runId = typeof run === "string" ? run : null;
     } else {

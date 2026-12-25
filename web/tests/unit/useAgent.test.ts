@@ -217,6 +217,17 @@ describe("useAgent", () => {
     expect(agent.customEvents.value).toEqual([{ n: 1 }]);
   });
 
+  it("a question sent from here shows all its steps, whatever an earlier connection counted", async () => {
+    // The server numbers events per connection, and a background result was counted on the last one.
+    const { agent } = setup();
+    h.stream.submit.mockImplementation(() => new Promise(() => {}));
+    void agent.submit("Next question", "new");
+    await vi.waitFor(() => expect(h.stream.submit).toHaveBeenCalled());
+    emit("custom", { ...lifecycle("running"), seq: 60 });
+    emit("custom", { ...custom({ n: 1 }), seq: 3 });
+    expect(agent.customEvents.value).toEqual([{ n: 1 }]);
+  });
+
   it("another thread's events are not measured against the last one's run", async () => {
     const { agent, threadId } = setup();
     emit("custom", { ...lifecycle("running"), seq: 500 });

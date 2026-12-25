@@ -34,6 +34,8 @@ const props = withDefaults(
     compactionTrigger?: number | null;
     /** The chosen turn was interrupted. */
     interrupted?: boolean;
+    /** It was interrupted because the user stopped it. */
+    stopped?: boolean;
     /** The chosen turn is waiting for the user's answer (clock stops). */
     waiting?: boolean;
     /** The chosen turn is a background task's result. */
@@ -48,6 +50,7 @@ const props = withDefaults(
     contextWindow: null,
     compactionTrigger: null,
     interrupted: false,
+    stopped: false,
     waiting: false,
     taskResult: false,
   },
@@ -265,10 +268,11 @@ const counters = computed(() => {
 
 const status = computed(() => {
   if (props.waiting) return "waiting for you";
+  const cutShort = props.stopped ? "stopped" : "interrupted";
   switch (source.value) {
     case "live": return "live";
-    case "saved": return view.value.interrupted ? "interrupted" : "saved";
-    case "kept": return props.interrupted ? "interrupted" : "last run";
+    case "saved": return view.value.interrupted ? cutShort : "saved";
+    case "kept": return props.interrupted ? cutShort : "last run";
     default: return null;
   }
 });
@@ -296,6 +300,7 @@ const status = computed(() => {
       :now="source === 'live' ? now : null"
       :events="view.events"
       :interrupted="view.interrupted"
+      :stopped="stopped"
       :task-result="source === 'saved' && taskResult"
     />
 

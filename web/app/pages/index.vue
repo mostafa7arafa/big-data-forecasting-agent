@@ -293,6 +293,7 @@ function onNew() {
         :context-window="contextWindow"
         :compaction-trigger="compactionTrigger"
         :interrupted="!!shown?.interrupted"
+        :stopped="!!shown?.stopped"
         :waiting="!!shown?.waiting"
         :task-result="!!shown?.taskId"
       />

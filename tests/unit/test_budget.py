@@ -737,6 +737,21 @@ def test_partial_answer_standalone_and_answer_null_coercion():
     assert model.bound and set(model.bound[-1]) <= {"Answer"}
 
 
+def test_partial_answer_is_told_that_only_its_text_is_read():
+    """The user reads the partial narrative, and Continue then adds only what is new."""
+    seen = []
+
+    class Capturing(ScriptedModel):
+        def _generate(self, messages, *args, **kwargs):
+            seen.extend(messages)
+            return super()._generate(messages, *args, **kwargs)
+
+    model = Capturing(script=[answer_turn("Partial findings.", [])])
+    asyncio.run(partial_answer(model, [HumanMessage("question")]))
+    assert "reads only the `narrative`" in seen[-1].content
+    assert "never write a handle" in seen[-1].content
+
+
 def test_worker_keeps_plain_runaway_guard():
     worker = build_worker(model=ScriptedModel(script=[]))
     assert "budget_state" not in worker.channels

@@ -98,7 +98,7 @@ export function useAgent(opts: UseAgentOptions) {
   /** Every custom stream chunk of the current run, in order (Tasks 8 and 9). */
   const customEvents = shallowRef<unknown[]>([]);
   const live = shallowRef<LiveState>(emptyLive());
-  /** Where the current run starts in the thread's event log. After a reload the server
+  /** Where the current run starts in the connection's event count. After a reload the server
    * replays every run, and all the starts arrive before the text of any of them. */
   let runSeq = 0;
   const isEarlierRuns = (e: ProtocolEvent) => typeof e.seq === "number" && e.seq < runSeq;
@@ -438,7 +438,8 @@ export function useAgent(opts: UseAgentOptions) {
       if (e.method === "lifecycle") {
         const d = (e.params?.data ?? {}) as { event?: string; error?: string };
         if (d.event === "running" || d.event === "started") {
-          runSeq = e.seq ?? 0;
+          // A run sent from here may count on a new connection, whose count leaves out background runs.
+          runSeq = sendState.sending(opts.threadId.value ?? "").length ? 0 : (e.seq ?? 0);
           resetRun();
           runError.value = null;
           sendState.markStarted();

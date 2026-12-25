@@ -413,7 +413,7 @@ describe("turnsFrom partial answers and Continue (W3a Task 5)", () => {
     expect(turns[0]!.earlier).toEqual([]);
   });
 
-  it("merges partial -> continue -> final into one turn with earlier part, separate labels, traces, and deduplicated charts", () => {
+  it("merges partial -> continue -> final into one turn with earlier part, separate labels and traces", () => {
     const part1 = {
       ...answer,
       narrative: "Part one.",
@@ -425,7 +425,7 @@ describe("turnsFrom partial answers and Continue (W3a Task 5)", () => {
     const part2 = {
       ...answer,
       narrative: "Part two.",
-      // Server collect_artifacts includes the whole turn's charts; c_1 belongs to part 1.
+      // The server lists the whole turn's charts; AnswerCard shows each on its first part.
       charts: ["c_1", "c_2"],
       verification: verified,
       partial: false,
@@ -454,7 +454,7 @@ describe("turnsFrom partial answers and Continue (W3a Task 5)", () => {
       runId: "r1",
       trace: tr1,
     });
-    expect(t.answer).toEqual({ ...part2, charts: ["c_2"] });
+    expect(t.answer).toEqual(part2);
     expect(t.runId).toBe("r2");
     expect(t.trace).toBe(tr2);
   });
@@ -480,10 +480,10 @@ describe("turnsFrom partial answers and Continue (W3a Task 5)", () => {
     expect(turns).toHaveLength(1);
     expect(turns[0]!.earlier.map((e) => [e.answer.narrative, e.runId, e.trace, e.answer.charts])).toEqual([
       ["P1", "r1", tr1, ["c_1"]],
-      ["P2", "r2", tr2, ["c_2"]],
+      ["P2", "r2", tr2, ["c_1", "c_2"]],
     ]);
     expect(turns[0]!.answer!.narrative).toBe("P3");
-    expect(turns[0]!.answer!.charts).toEqual(["c_3"]);
+    expect(turns[0]!.answer!.charts).toEqual(["c_1", "c_2", "c_3"]);
     expect(turns[0]!.runId).toBe("r3");
     expect(turns[0]!.trace).toBe(tr3);
   });

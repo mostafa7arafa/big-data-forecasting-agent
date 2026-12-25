@@ -92,7 +92,9 @@ _PARTIAL_SYSTEM_PROMPT = (
 _PARTIAL_USER_PROMPT = (
     "The run hit its hard step limit before finishing. Write your partial structured "
     "Answer now with partial=true, citing handles for any numbers from tool results "
-    "already gathered, and listing what work remains in `remaining`."
+    "already gathered, and listing what work remains in `remaining`. The user reads "
+    "only the `narrative` and the charts, so the narrative itself gives the figures "
+    "found so far; never write a handle or chart id in it."
 )
 
 #: Per-run sink collecting stamped ``partial_answer`` AI messages for ``RunTrace``.

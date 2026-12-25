@@ -229,10 +229,10 @@ GPT-6 Luna, DeepSeek V4.1 Flash 1214 and Claude Haiku 5.5 on the same 55 + 6 que
 
 | | GPT-6 Luna | DeepSeek V4.1 Flash | Claude Haiku 5.5 |
 |---|---:|---:|---:|
-| Correct, and the text shows a figure, of 55 | 23.7 (23, 24, 24) | 31.3 (31, 36, 27) | **32.7** (32, 34, 32) |
+| Correct, and no figures hidden, of 55 | 23.7 (23, 24, 24) | 31.3 (31, 36, 27) | **32.7** (32, 34, 32) |
 | Answers that hide all their figures, three rounds | 74 | 22 | 13 |
 
-So as the app was on `aef71e0`, Luna was the worst of the three to use, not the best. The prompt never said that the user reads only the text and the charts. With that rule added, Luna hides its figures in 0 of 51 answers and gets 41 of 55 correct with the figures shown (one round, 2026-12-25; median 10.8 s, $0.0015 per question). DeepSeek and Haiku have not been rerun with the new prompt, so there is no fair ranking under it yet. The eval now reports "Figures shown in the text".
+So as the app was on `aef71e0`, Luna was the worst of the three to use, not the best. The prompt never said that the user reads only the text and the charts. With that rule added, Luna hides its figures in 0 of 51 answers and gets 41 of 55 correct with none hidden (one round, 2026-12-25; median 10.8 s, $0.0015 per question). DeepSeek and Haiku have not been rerun with the new prompt, so there is no fair ranking under it yet. The eval now reports "Figures shown in the text"; an answer that claims no figure is not counted there.
 
 **Luna stays the default** for its cost and its score after the fix.
 

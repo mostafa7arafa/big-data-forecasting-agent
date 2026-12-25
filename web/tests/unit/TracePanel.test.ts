@@ -239,6 +239,12 @@ describe("TracePanel, events as survey ticks", () => {
     expect(w.find('[data-event="interrupted"]').text()).toMatch(/interrupted/);
   });
 
+  it("a run the user stopped says stopped, as its card does", () => {
+    const w = mountPanel({ running: false, interrupted: true, stopped: true, events: [finished(model1), started(fc)] });
+    expect(w.find(".trace-panel__status").text()).toBe("stopped");
+    expect(w.find('[data-event="interrupted"]').text()).toBe("stopped");
+  });
+
   it("an interrupted run with no saved trace keeps its last live fold, marked interrupted", () => {
     const w = mountPanel({ running: false, interrupted: true, events: [finished(model1), started(fc)] });
     expect(counter(w, "tokens_in")).toBe("18,000");

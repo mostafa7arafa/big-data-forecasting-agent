@@ -24,6 +24,8 @@ const props = defineProps<{
   now: number | null;
   events: Record<string, unknown>[];
   interrupted?: boolean;
+  /** The user stopped the last run, so its mark says so. */
+  stopped?: boolean;
   taskResult?: boolean;
   /** Multiple runs of a continued turn; when set, rendered with "continued" dividers. */
   runs?: ProfileRun[];
@@ -52,8 +54,8 @@ const rows = computed<Row[]>(() => {
   const runSecs = runs.map((r, rIdx) => r.steps.map((s) => stepSeconds(s, rIdx === lastRunIdx ? props.now : null)));
   const sum = runSecs.flat().reduce<number>((a, b) => a + (b ?? 0), 0);
   const out: Row[] = [];
-  const tick = (event: string, key: string) =>
-    out.push({ type: "event", key, event, label: LABELS[event] ?? event });
+  const tick = (event: string, key: string, label = LABELS[event] ?? event) =>
+    out.push({ type: "event", key, event, label });
   if (props.taskResult) tick("background_finished", "background_finished-0");
   runs.forEach((run, rIdx) => {
     if (rIdx > 0) tick("continued", `continued-${rIdx}`);
@@ -77,7 +79,7 @@ const rows = computed<Row[]>(() => {
     });
     // Starts the record lists without a matching step stay visible, after the steps.
     while (placed < starts) tick("background_started", `background_started-${rIdx}-${placed++}`);
-    if (run.interrupted) tick("interrupted", `interrupted-${rIdx}`);
+    if (run.interrupted) tick("interrupted", `interrupted-${rIdx}`, props.stopped && rIdx === lastRunIdx ? "stopped" : undefined);
   });
   return out;
 });

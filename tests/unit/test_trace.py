@@ -666,7 +666,7 @@ def test_timed_model_call_prices_from_the_model_spec(monkeypatch):
 def test_trace_includes_summarization_model_call(monkeypatch):
     from analyst.graph import build_graph
 
-    monkeypatch.setenv("ANALYST_COMPACTION_TRIGGER_TOKENS", "12000")
+    monkeypatch.setenv("ANALYST_COMPACTION_TRIGGER_TOKENS", "13000")
     get_settings.cache_clear()
 
     class PricedSummarizingModel(ScriptedModel):

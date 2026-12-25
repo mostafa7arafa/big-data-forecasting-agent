@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // The input pinned under the chat. Idle: Enter (or Send) asks a new question. While a
-// run streams: Steer restarts the answer with this message, Queue answers it after the
+// run streams: Steer adds this message to the running answer, Queue answers it after the
 // running one, Stop cancels the run. Enter while streaming queues, so a stray Enter
 // never throws away a running answer. Shift+Enter is a newline.
 import { computed, ref } from "vue";
