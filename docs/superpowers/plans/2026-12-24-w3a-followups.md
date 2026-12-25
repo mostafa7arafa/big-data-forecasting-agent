@@ -17,7 +17,7 @@ It found two bugs that the separate tests had missed. Both are fixed:
 - After a reload, a stopped question showed the previous question's answer as its own.
 - Titles in the question card touched their options.
 
-And one that is open: after the steer to Manhattan, "How many trips were there in May 2026?" was answered for Manhattan. See "Next".
+And a third, fixed afterwards and rerun: after the steer to Manhattan, "How many trips were there in May 2026?" was answered for Manhattan. See "Next".
 
 ## Known limits
 - **Switching threads while a question is still being sent:** the server can accept it while its text also goes back to the composer. Sent again, it runs twice.
@@ -34,7 +34,7 @@ And one that is open: after the steer to Manhattan, "How many trips were there i
 - Plain Enter queues while the agent works, and only the Steer button changes the running answer. The page does not say so.
 
 ## Next
-1. A narrow scope from one question must not carry silently into the next one, and the agent asks first on vague questions (target: at least 5 of 6).
+1. Mostly done 2026-12-25: a narrow scope rarely carries into a question that stands on its own (12 of 15 right, from 6 of 15), and the agent asks first on 5 of 6 vague questions. Numbers in `docs/results/agent-baseline.md`. Left over: it still keeps the old area now and then, and sometimes asks its question in the answer's text instead of on a card, or assumes a reading (eval question a061).
 2. A blank answer when the model breaks the answer format: retry once, or say so plainly.
 3. Four eval questions fail for every model in every round: a003, a009, a037, a055.
 4. Plan V1.

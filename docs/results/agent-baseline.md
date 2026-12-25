@@ -244,3 +244,24 @@ So as the app was on `aef71e0`, Luna was the worst of the three to use, not the 
 - Luna scores lower here than in the H1 runs (44 to 49), which went to OpenAI directly at the default (medium) thinking. The code changed in between too, so this does not show which of the two is the reason.
 
 Run locally without LangSmith, so there is no experiment link.
+
+## Scope and asking first, 2026-12-25
+
+After two or more questions about one area, GPT-6 Luna treated that area as a standing filter: "How many trips were there in May 2026?" got Manhattan's number. One earlier question was not enough to cause it. Two prompt rules (`WORKFLOW_POLICY`) now say when a filter carries over, and that the agent asks before it queries and only through `ask_user`. The `pickup_borough` description says what "in Queens" means.
+
+Small live samples, GPT-6 Luna, "before" is the prompt of `6f77dcf`:
+
+| | Before | After |
+|---|---:|---:|
+| Question on its own after several about one area: answered for the whole dataset | 6/15 | 12/15 |
+| Question on its own after one about an area: answered for the whole dataset | 8/8 | 12/12 |
+| Follow-up that points back: keeps the area | 8/8 | 12/12 |
+| New vague questions, not from the eval set: asks first | 11/12 | 16/18 |
+| New clear questions: does not ask | 12/12 | 18/18 |
+
+- **The three misses in the first row:** two kept Manhattan and one asked which was meant. A longer wording got 14/15, which is within the noise of a sample this small, and wrote more per question.
+- **The two vague misses** asked their question in the text of the answer, so the user got no question card. The one in the full eval (a061) is worse: it assumed which change was meant and answered.
+- **Full eval, one round:** 46/55 correct, asks on 5/6 vague and 0/55 clear questions. A round earlier that day, on a slightly older prompt, got 41/55 and 4/6. Rounds differ by several questions, so this shows no harm rather than a gain.
+- **Cost of the rules:** 18 questions, three rounds each, old and new prompt at the same time: median 14.6 s against 13.6 s, mean output 1,619 tokens against 1,462.
+- **The rule's two examples resemble three of the five cases in the first row.** Those went from 3/9 to 7/9, the other two from 3/6 to 5/6.
+- **The conversation that showed the bug** (forecast, steer to Manhattan, queued follow-up, a stopped question, then "How many trips were there in May 2026?") was rerun twice in the browser: 4.09M both times, for the whole dataset.

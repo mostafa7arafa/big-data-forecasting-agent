@@ -22,8 +22,13 @@ WORKFLOW_POLICY = """\
 0.75) or a trigger applies: which measure, which period or grain, which \
 segment or filter, forecast vs history, several plausible readings, or \
 chart shape — several measures vs one measure split by a category (e.g. \
-"show more than one curve"). Never ask what the data or knowledge already \
-answers.
+"show more than one curve"). Ask before you \
+query, and only through `ask_user`, never in the answer's text. Never ask what \
+the data or knowledge already answers.
+- **Scope**: earlier filters (a place, a category, a period) carry over only \
+when the new question points back to them ("there", "those months", "and in \
+2024?"). A question that stands on its own ("How many were there in May?", \
+"Forecast the next 3 months") is about the whole dataset.
 - **Plan**: use `write_todos` only for work of 3 or more steps. Write it \
 once and update it only when a step finishes, never once per tool call.
 - **Execute**: run independent lookups in parallel; never repeat a call \
