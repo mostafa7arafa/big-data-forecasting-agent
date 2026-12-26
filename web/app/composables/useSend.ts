@@ -230,8 +230,10 @@ export function useSend(opts: {
     }
     if (opts.stopCount() !== stopsAtStart) return giveBack(threadId, question);
     const runActive = runStatus.isLoading.value || runStatus.awaitingRun.value;
-    // Only an idle thread takes a new question at once.
-    const mode = asked === "new" && runActive ? "queue" : asked;
+    // Only an idle thread takes a new question at once. A steer that no run can read any
+    // more (the last one ended and the page is still reading its state) is the next question.
+    const tooLate = asked === "steer" && !runActive && runStatus.busy.value;
+    const mode = (asked === "new" && runActive) || tooLate ? "queue" : asked;
     if (mode === "queue") return queueQuestion(threadId, question, ctx);
     if (runStatus.openInterrupt.value && !runStatus.busy.value) return steerTheWait(threadId, question);
     if (mode === "steer" && runActive) {

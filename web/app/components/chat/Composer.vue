@@ -1,14 +1,14 @@
 <script setup lang="ts">
 // The input pinned under the chat. Idle: Enter (or Send) asks a new question. While a
-// run streams: Steer adds this message to the running answer, Queue answers it after the
-// running one, Stop cancels the run. Enter while streaming queues, so a stray Enter
-// never throws away a running answer. Shift+Enter is a newline.
+// run streams: Enter (or Steer) gives this message to the agent between its steps, without
+// throwing away its work; Queue asks it after the running answer; Stop cancels the run.
+// Shift+Enter is a newline.
 import { computed, ref } from "vue";
 import type { SubmitMode } from "../../composables/useSend";
 
 const props = withDefaults(
   defineProps<{
-    /** A run is pending, streaming or settling: Enter queues, Steer and Queue show. */
+    /** A run is pending, streaming or settling: Enter steers, Steer and Queue show. */
     busy: boolean;
     /** The agent is waiting on an ask_user question: Enter steers and skips the question. */
     waiting?: boolean;
@@ -33,6 +33,9 @@ const draft = computed({
 const empty = computed(() => draft.value.trim() === "");
 const blocked = computed(() => !!props.disabledReason);
 
+/** The line under the box: why nothing can be sent, or what Enter does during a run. */
+const describedBy = computed(() => (props.disabledReason ? "composer-why" : props.busy ? "composer-hint" : undefined));
+
 const placeholder = computed(() => {
   if (props.busy) return "Steer the running answer, or queue the next question…";
   if (props.waiting) return "Answer above, or tell the agent something else…";
@@ -48,12 +51,12 @@ function send(mode: SubmitMode) {
 function onKey(e: KeyboardEvent) {
   if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
   e.preventDefault();
-  send(props.busy ? "queue" : "new");
+  send(props.busy ? "steer" : "new");
 }
 </script>
 
 <template>
-  <form class="composer" :data-busy="busy || undefined" :data-waiting="waiting || undefined" @submit.prevent="send(busy ? 'queue' : 'new')">
+  <form class="composer" :data-busy="busy || undefined" :data-waiting="waiting || undefined" @submit.prevent="send(busy ? 'steer' : 'new')">
     <label class="visually-hidden" for="composer-input">Ask the analyst</label>
     <textarea
       id="composer-input"
@@ -61,7 +64,7 @@ function onKey(e: KeyboardEvent) {
       class="composer__input"
       rows="1"
       :placeholder="placeholder"
-      :aria-describedby="disabledReason ? 'composer-why' : undefined"
+      :aria-describedby="describedBy"
       @keydown="onKey"
     />
     <template v-if="busy">
@@ -77,6 +80,7 @@ function onKey(e: KeyboardEvent) {
     <button v-else type="submit" class="composer__btn composer__btn--send" :disabled="empty || blocked">Send</button>
   </form>
   <p v-if="disabledReason" id="composer-why" class="composer__why">{{ disabledReason }}</p>
+  <p v-else-if="busy" id="composer-hint" class="composer__why">Enter: tell the agent now · Queue: ask after this answer</p>
 </template>
 
 <style scoped>

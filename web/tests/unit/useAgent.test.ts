@@ -340,6 +340,25 @@ describe("useAgent", () => {
     expect(turns[0]!.id).not.toBe(key);
   });
 
+  it("a steer sent while the ended run's state is still being read waits in the queue instead of racing it", async () => {
+    const { agent } = setup();
+    await flushPromises();
+    let release!: (v: unknown) => void;
+    h.stream.client.threads.getState.mockImplementationOnce(() => new Promise((r) => (release = r)));
+    await agent.submit("Trips?", "new");
+    h.stream.isLoading.value = true;
+    await nextTick();
+    h.stream.isLoading.value = false;
+    await nextTick();
+    expect(agent.busy.value).toBe(true);
+    const submits = h.stream.submit.mock.calls.length;
+    await agent.submit("Then April?", "steer");
+    expect(h.stream.submit.mock.calls.length).toBe(submits);
+    expect(h.stream.client.store.putItem.mock.calls[0][2]).toMatchObject({ text: "Then April?", mode: "queue" });
+    release({ values: { messages: [], trace: [] } });
+    await flushPromises();
+  });
+
   it("a steer tags the question already stored on the open turn", async () => {
     h.stream.client.threads.getState.mockResolvedValue({
       values: { messages: [{ type: "human", content: "Trips?", id: "q-open" }], trace: [] },
@@ -543,7 +562,7 @@ describe("useAgent turn ids and compaction", () => {
 });
 
 // Final review M2: in the gap after a submit (awaitingRun) or while the end-of-run read
-// settles, the composer is busy and Enter queues. A question queued with no run in the
+// settles, the composer is busy and Enter steers. A question queued with no run in the
 // client's view is dispatched directly, so the SDK's queue never lists it: it must
 // still show, as a queued question, until the state holds it.
 describe("useAgent queue in the gap after a submit", () => {

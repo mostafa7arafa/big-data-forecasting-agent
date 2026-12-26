@@ -206,6 +206,7 @@ def test_charts_kept_when_no_draft():
             tool_turn(call("query_metrics", COUNT, "q_nodraft")),
             make_kpi,
             json_turn({"narrative": {"bad": 1}, "claims": "invalid"}),
+            json_turn({"narrative": {"bad": 1}, "claims": "invalid"}),
         ]
     )
     out = run(model, [HumanMessage("how many events? chart it")])

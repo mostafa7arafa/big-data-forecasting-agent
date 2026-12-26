@@ -33,11 +33,14 @@ And a third, fixed afterwards and rerun: after the steer to Manhattan, "How many
 - **Small leftovers from the merge review:** `Hairline.vue`, two functions in `_ask_user_types.py` and five web exports are unused. Nothing sets `RunTrace.interrupted` any more, though the W1 rulings R10 and R11 describe it. The README screenshots are from before H1.
 
 ## For the owner's review
-- Plain Enter queues while the agent works, and only the Steer button changes the running answer. The page does not say so.
+- Changed 2026-12-26 (owner): plain Enter steers while the agent works; Queue is a button, and a line under the box says so. It used to queue. A separate question sent with Enter joins the running answer. Known limits, all of which the Steer button already had:
+  - A steer can miss the answer when the page has not yet read which question is running (a reload, a queued run or another tab's run that just started), or right after Continue. It then comes back to the box once the run ends.
+  - A steer sent just as the agent asks a question is read only after that question is answered or skipped.
+  - New: a screen reader reads the hint only when focus enters the box.
 
 ## Next
 1. Mostly done 2026-12-25: a narrow scope rarely carries into a question that stands on its own (12 of 15 right, from 6 of 15), and the agent asks first on 5 of 6 vague questions. Numbers in `docs/results/agent-baseline.md`. Left over: it still keeps the old area now and then, and sometimes asks its question in the answer's text instead of on a card, or assumes a reading (eval question a061).
-2. A blank answer when the model breaks the answer format: retry once, or say so plainly.
+2. Done 2026-12-26: when the model breaks the answer format and leaves no text, it is asked once more, through the same single retry as a failed verification. If that fails too, the answer says so plainly. The cost of the broken reply is now in the trace.
 3. Four eval questions fail for every model in every round: a003, a009, a037, a055.
 4. Done 2026-12-25: "Verified" now checks that a figure in a table sits on its own row. Before, a table with two months swapped was still Verified, and one live answer gave January the February revenue. Rule and limits: `2026-12-25-plan-verifier-table-rows.md`.
 5. Plan V1.

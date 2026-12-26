@@ -16,7 +16,7 @@
 //     are read from GET /threads/{id}/state (see `useThreadState`), not stream.values.
 //   - A steer while a run is active is written to the Agent Server inbox
 //     (["inbox", threadId]); it does not cancel the run. With no run active, steer
-//     is a normal new question. A queued question waits in the same inbox, and the
+//     is a normal new question, or a queued one while the page is still busy. A queued question waits in the same inbox, and the
 //     server starts it (useInboxQueue).
 //   - `stream.isLoading` misses runs the page did not submit itself (useRunFollow), so
 //     only `isLoading` below says whether a run is going.

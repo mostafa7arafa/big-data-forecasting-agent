@@ -62,6 +62,7 @@ from analyst.middleware.budget import (
     empty_budget_state,
     partial_answer,
 )
+from analyst.middleware.cost import _with_cost
 from analyst.providers import get_model
 from analyst.state import AnalystState, Answer, Verification
 from analyst.trace import build_trace, run_id_of
@@ -127,6 +128,18 @@ RETRY_TEXT = (
     "the handle or the fact or quirk id it rests on, never an unrelated one; "
     "otherwise remove it or state it in the narrative. Write quantities in digits "
     '("12%", "2.1 times"). Put each table figure beside its own row.'
+)
+
+#: Sent when a run ends without an :class:`Answer` and without readable prose.
+FORMAT_RETRY_TEXT = (
+    "Your last reply could not be read as an answer. Give the final answer again in "
+    "the required format, using the results you already have."
+)
+
+#: Shown when the second try gives nothing either: a turn never ends blank.
+NO_ANSWER_TEXT = (
+    "I could not finish an answer to this question, even on a second try. "
+    "Please ask it again."
 )
 
 LABEL_CHIPS = {
@@ -290,6 +303,18 @@ def _prefix_repaired(sent: Sequence[BaseMessage], prefix: Sequence[BaseMessage])
     return len(prefix) != len(sent) or any(
         a.id != b.id for a, b in zip(sent, prefix, strict=True)
     )
+
+
+def _prose_reply(turn: Sequence[BaseMessage]) -> str:
+    """The turn's latest prose reply, or "" when it has none.
+
+    A Continue or a background result goes on with a turn that already has a saved
+    answer. That answer is not this run's reply, so the search stops there.
+    """
+    for m in reversed(turn):
+        if isinstance(m, AIMessage) and not m.tool_calls:
+            return "" if ANSWER_KEY in m.additional_kwargs else message_text(m).strip()
+    return ""
 
 
 def _is_guard_exit(produced: Sequence[BaseMessage]) -> bool:
@@ -542,6 +567,8 @@ def build_graph(
             "steers_left": steers_left,
         }
         last: dict[str, Any] = {"messages": messages}
+        broken: list[AIMessage] = []  # a reply that failed to parse: only its cost is kept
+        prose: list[AIMessage] = []  # one that is plain text: the reader can still use it
         seen_todos: Any = _TODOS_UNSET
         with collect_summary_steps() as summary_steps:
             if resumed:
@@ -577,9 +604,18 @@ def build_graph(
                             runtime.stream_writer(
                                 {"type": "todos", "todos": current_todos}
                             )
-            except (StructuredOutputError, ValidationError, ValueError):
+            except (StructuredOutputError, ValidationError, ValueError) as exc:
                 logger.warning("analyst gave no valid structured answer", exc_info=True)
-                last = {**last, "structured_response": None}
+                reply = getattr(exc, "ai_message", None)
+                if isinstance(reply, AIMessage):
+                    text = message_text(reply)
+                    readable = bool(text.strip()) and "{" not in text and not reply.tool_calls
+                    (prose if readable else broken).append(_with_cost(reply))
+                last = {
+                    **last,
+                    "messages": [*last["messages"], *prose],
+                    "structured_response": None,
+                }
             except GraphBubbleUp:
                 if thread_id:
                     paused_runs[thread_id] = (
@@ -599,7 +635,8 @@ def build_graph(
         # A retry that gives no answer keeps the first one, with its verification.
         first_draft = state.get("draft") if is_retry else None
         draft = last.get("structured_response")
-        if not isinstance(draft, Answer):
+        blank = isinstance(draft, Answer) and not draft.narrative.strip()
+        if blank or not isinstance(draft, Answer):
             draft = None
         out_messages = list(last["messages"])
         prefix_end = _prefix_end(messages, out_messages)
@@ -629,7 +666,8 @@ def build_graph(
             draft = first_draft
 
         new = _drop_structured_response(
-            produced, structured=keeps_first or (draft is not None and not guard_exit)
+            produced,
+            structured=keeps_first or blank or (draft is not None and not guard_exit),
         )
         if keeps_first and runtime.store is not None:
             # The kept answer never saw the steers this pass drained: they go back
@@ -708,6 +746,7 @@ def build_graph(
         hidden = [
             *summary_steps,
             *partial_steps,
+            *broken,
             *(m for m in produced if isinstance(m, AIMessage) and m.id not in kept_ids),
         ]
         if not is_retry:
@@ -742,6 +781,13 @@ def build_graph(
         state: AnalystState, runtime: Runtime[AnalystContext]
     ) -> Command[Literal["analyst", "answer"]]:
         draft = state.get("draft")
+        if draft is None and not state.get("retries") and not _prose_reply(_turn(_scopes(state))):
+            feedback = HumanMessage(
+                FORMAT_RETRY_TEXT, additional_kwargs={SOURCE_KEY: _VERIFY_SOURCE}
+            )
+            return Command(
+                goto="analyst", update={"messages": [feedback], "retries": 1}
+            )
         if draft is None or state.get("verification") is not None:
             return Command(goto="answer")  # nothing to check, or a kept first answer
         ctx = await asyncio.to_thread(_context, runtime, state.get("wake_context"))
@@ -799,19 +845,11 @@ def build_graph(
         turn_charts = await asyncio.to_thread(resolve_charts)
         if draft is None:
             # The latest prose reply of this turn, never an earlier turn's answer.
-            last_ai = next(
-                (
-                    m
-                    for m in reversed(turn)
-                    if isinstance(m, AIMessage) and not m.tool_calls
-                ),
-                None,
-            )
             verification = Verification(
                 label="not_verified", reason="no structured answer"
             )
             final = Answer(
-                narrative=message_text(last_ai) if last_ai is not None else "",
+                narrative=_prose_reply(turn) or NO_ANSWER_TEXT,
                 claims=[],
                 charts=turn_charts,
                 verification=verification,

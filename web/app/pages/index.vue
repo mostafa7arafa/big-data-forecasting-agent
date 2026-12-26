@@ -270,7 +270,7 @@ function onNew() {
     </template>
 
     <template #composer>
-      <!-- The mode follows busy (a run pending, streaming or settling), so Enter queues
+      <!-- The mode follows busy (a run pending, streaming or settling), so Enter steers
            in the gap after a submit or steer; Stop works while streaming or waiting. -->
       <Composer
         v-model="composerDraft"

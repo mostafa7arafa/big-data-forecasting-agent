@@ -25,7 +25,7 @@ from analyst.config import get_settings
 from analyst.context import AnalystContext
 from analyst.data import registry
 from analyst.data.service import DataService
-from analyst.graph import build_graph
+from analyst.graph import FORMAT_RETRY_TEXT, NO_ANSWER_TEXT, build_graph
 from analyst.memory.knowledge import TOPICS
 from analyst.prompts import build_system_prompt
 from analyst.semantic.compiler import MetricQuery
@@ -598,9 +598,12 @@ def test_unrepairable_structured_output_is_not_verified():
         [
             tool_turn(call("query_metrics", COUNT, "c1")),
             json_turn(bad),
+            json_turn(bad),
         ]
     )
     out = run(model, [HumanMessage("how many events?")])
+    assert out["retries"] == 1
+    assert out["answer"].narrative == NO_ANSWER_TEXT
     verification = out["answer"].verification
     assert verification.label == "not_verified"
     assert verification.reason == "no structured answer"
@@ -610,6 +613,111 @@ def test_unrepairable_structured_output_is_not_verified():
     assert any(
         isinstance(m, ToolMessage) and m.tool_call_id == "c1" for m in out["messages"]
     )
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        AIMessage(
+            '{"narrative": "cut off',
+            usage_metadata={"input_tokens": 700, "output_tokens": 77, "total_tokens": 777},
+        ),
+        AIMessage(""),
+        AIMessage('{"narrative": " ", "claims": []}'),
+    ],
+    ids=["cut-off", "empty", "blank-narrative"],
+)
+def test_a_broken_answer_is_asked_for_once_more(broken):
+    model = provider_model(
+        [
+            tool_turn(call("query_metrics", COUNT, "c1")),
+            broken,
+            cite_total_json_with_nulls,
+        ]
+    )
+    out = run(model, [HumanMessage("how many events?")])
+    assert out["retries"] == 1
+    assert out["answer"].verification.label == "verified", out["answer"].verification
+    assert FORMAT_RETRY_TEXT in [message_text(m) for m in out["messages"]]
+    assert not any("cut off" in message_text(m) for m in out["messages"])
+    assert not any('"narrative"' in message_text(m) for m in out["messages"])
+    if broken.usage_metadata:  # the reply the thread drops was still paid for, once
+        assert [s["tokens_out"] for s in out["trace"][-1]["steps"]].count(77) == 1
+
+
+def test_a_blank_answer_call_is_asked_for_once_more():
+    blank = tool_turn(call("Answer", {"narrative": "", "claims": []}, "a1"))
+    model = ScriptedModel(script=[blank, tool_turn(call("Answer", {"narrative": "Hi.", "claims": []}, "a2"))])
+    out = run(model, [HumanMessage("hello")])
+    assert out["retries"] == 1
+    assert out["answer"].narrative == "Hi."
+
+
+def test_plain_text_from_a_json_model_is_shown():
+    model = provider_model([AIMessage("Lots of events happened.")])
+    out = run(model, [HumanMessage("how many events?")])
+    assert out["answer"].narrative == "Lots of events happened."
+    assert out["answer"].verification.label == "not_verified"
+    assert not out["retries"]
+
+
+@pytest.mark.parametrize("follow_up", ["continue", "background"])
+@pytest.mark.parametrize("second", ["good", "broken"])
+def test_an_earlier_answer_never_stands_in_for_a_broken_one(follow_up, second):
+    earlier = Answer(
+        narrative="Old text.", claims=[], partial=follow_up == "continue", remaining=["more"]
+    )
+    note = (
+        HumanMessage("Continue", id="n1", additional_kwargs={"source": "continue"})
+        if follow_up == "continue"
+        else HumanMessage(
+            "[Async subagent 'worker' has completed]\ntask_id: t1",
+            id="n1",
+            additional_kwargs={"lc_source": "async_subagent"},
+        )
+    )
+    history = [
+        HumanMessage("how many events?", id="h1"),
+        AIMessage(
+            "Old text.\n\nNot verified",
+            id="a1",
+            additional_kwargs={"analyst_answer": earlier.model_dump(mode="json")},
+        ),
+        note,
+    ]
+    bad = AIMessage('{"narrative": "cut off')
+    script = [bad, json_turn({"narrative": "New text.", "claims": []}) if second == "good" else bad]
+    out = run(provider_model(script), history)
+    assert out["retries"] == 1
+    assert out["answer"].narrative == ("New text." if second == "good" else NO_ANSWER_TEXT)
+
+
+def test_plain_text_on_a_verification_retry_keeps_the_first_answer():
+    first = "There were 987,654,321 events."
+    claim = {"text": first, "type": "descriptive", "values": [987654321], "handles": []}
+    prose = AIMessage(
+        "Lots of events.",
+        usage_metadata={"input_tokens": 700, "output_tokens": 77, "total_tokens": 777},
+    )
+    out = run(
+        provider_model([json_turn({"narrative": first, "claims": [claim]}), prose]),
+        [HumanMessage("how many events?")],
+    )
+    assert out["retries"] == 1
+    assert out["answer"].narrative == first
+    assert not any(message_text(m) == "Lots of events." for m in out["messages"])
+    assert [s["tokens_out"] for s in out["trace"][-1]["steps"]].count(77) == 1
+
+
+def test_a_provider_failure_on_the_second_try_says_so():
+    def down(messages):
+        raise RuntimeError("provider down")
+
+    out = run(
+        provider_model([AIMessage('{"narrative": "cut off'), down, down, down]),
+        [HumanMessage("hi")],
+    )
+    assert out["answer"].narrative == NO_ANSWER_TEXT
 
 
 def _is_answer_json(text: str) -> bool:

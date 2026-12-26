@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 // Composer (Plan W2 Task 7): Enter sends a new question while idle. While a run
-// streams it offers Steer (restart with the new message), Queue (answer after) and
-// Stop (cancel). Shift+Enter is a newline.
+// streams it offers Steer (Enter does the same: the agent reads the message between
+// steps), Queue (answer after) and Stop (cancel). Shift+Enter is a newline.
 import { mount } from "@vue/test-utils";
 import { describe, expect, it } from "vitest";
 import Composer from "../../app/components/chat/Composer.vue";
@@ -58,11 +58,26 @@ describe("Composer", () => {
     expect(w.emitted("stop")).toHaveLength(1);
   });
 
-  it("while a run streams, Enter queues (it never cancels the running answer)", async () => {
+  it("while a run streams, Enter steers the running answer", async () => {
     const w = mount(Composer, { props: { busy: true } });
     await w.find("textarea").setValue("Next one");
     await w.find("textarea").trigger("keydown", { key: "Enter" });
-    expect(w.emitted("submit")).toEqual([["Next one", "queue"]]);
+    expect(w.emitted("submit")).toEqual([["Next one", "steer"]]);
+  });
+
+  it("says what Enter and Queue do, only while a run is going", async () => {
+    const hint = "Enter: tell the agent now · Queue: ask after this answer";
+    const w = mount(Composer, { props: { busy: true } });
+    expect(w.text()).toContain(hint);
+    expect(w.find("textarea").attributes("aria-describedby")).toBe("composer-hint");
+    await w.setProps({ busy: false });
+    expect(w.text()).not.toContain(hint);
+    expect(w.find("textarea").attributes("aria-describedby")).toBeUndefined();
+    await w.setProps({ waiting: true });
+    expect(w.text()).not.toContain(hint);
+    await w.setProps({ waiting: false, busy: true, disabledReason: "No models." });
+    expect(w.text()).not.toContain(hint);
+    expect(w.find("textarea").attributes("aria-describedby")).toBe("composer-why");
   });
 
   it("Stop works with an empty draft; Steer and Queue need text", async () => {
@@ -72,12 +87,12 @@ describe("Composer", () => {
     expect(button(w, "Queue").attributes("disabled")).toBeDefined();
   });
 
-  it("busy before its run streams (final review M2): Enter queues and Stop waits for the run", async () => {
+  it("busy before its run streams (final review M2): Enter steers and Stop waits for the run", async () => {
     const w = mount(Composer, { props: { busy: true, canStop: false } });
     expect(button(w, "Stop").attributes("disabled")).toBeDefined();
     await w.find("textarea").setValue("Next one");
     await w.find("textarea").trigger("keydown", { key: "Enter" });
-    expect(w.emitted("submit")).toEqual([["Next one", "queue"]]);
+    expect(w.emitted("submit")).toEqual([["Next one", "steer"]]);
   });
 
   it("disabled (no run context yet) says why and sends nothing", async () => {

@@ -248,7 +248,7 @@ Small, quiet radii on interactive things only: 6px on buttons, toggles and list 
 - Panel label "Threads" with a quiet "New thread" action; each thread a full-width button with a title of up to two lines (full title on hover) and a meta line ("latest data" or "through YYYY-MM-DD" · model). Hover water tint, current thread woodland tint with `aria-current="page"`.
 
 ### Inputs / Fields
-- **Composer:** a 10px-radius ink hairline box, auto-growing textarea (max 160px), ink caret, focus shown as a water ring on the whole box. While a run streams it offers Steer, Queue and Stop; Enter queues.
+- **Composer:** a 10px-radius ink hairline box, auto-growing textarea (max 160px), ink caret, focus shown as a water ring on the whole box. While a run streams it offers Steer, Queue and Stop; Enter steers, and a line under the box says so.
 - **Pickers:** underlined selects in the top bar (rule underline, ink on hover); the cutoff reads "latest data" or "data through…" plus an ISO-bounded date.
 
 ### Formatted text
