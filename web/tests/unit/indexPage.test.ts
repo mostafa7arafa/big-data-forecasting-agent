@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 // The workspace page's wiring (final review M2): the composer's mode follows the
 // agent's `busy` (a run pending, streaming or the end-of-run read settling), not only
-// `isLoading`, so Enter in the gap after a submit queues instead of sending a second
+// `isLoading`, so Enter in the gap after a submit steers instead of sending a second
 // question with no multitask strategy. Stop is offered only while a run streams.
 import { flushPromises, mount } from "@vue/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -109,7 +109,7 @@ function mountPage() {
 }
 
 describe("index page", () => {
-  it("in the gap after a submit (no run streaming yet) the composer is busy, so Enter queues; Stop waits for the run", async () => {
+  it("in the gap after a submit (no run streaming yet) the composer is busy, so Enter steers; Stop waits for the run", async () => {
     const w = mountPage();
     await flushPromises();
     const composer = () => w.findComponent(Composer);
