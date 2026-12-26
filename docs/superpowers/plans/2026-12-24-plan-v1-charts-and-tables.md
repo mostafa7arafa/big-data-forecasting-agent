@@ -14,7 +14,7 @@
 
 ## Global Constraints
 
-- Exact pins: `vega-lite` 6.5.0, `vega` 6.4.0, `vega-interpreter` 2.3.2, `vl-convert-python` 1.9.0.post1, `@tanstack/vue-table` 9.3.1, `@tanstack/vue-virtual` 3.13.59. Every added package is at least two weeks old. Task 1 may lower the Vega pins to match what `vl-convert` bundles.
+- Exact pins (lowered by Ruling V1-R1): `vega-lite` 6.4.1, `vega` 6.2.0, `vega-interpreter` 2.2.1, `vl-convert-python` 1.9.0.post1, `@tanstack/vue-table` 9.3.1, `@tanstack/vue-virtual` 3.13.59. Every added package is at least two weeks old. The Vega pins match what `vl-convert` bundles.
 - `src/analyst/` and `web/app/` contain no dataset words; the existing tests enforce it.
 - The engine's security boundary and the AST guard are not touched.
 - Tool text is ≤ 4,096 characters. Tools return cards, ids and handles, never raw rows.
@@ -120,6 +120,7 @@ REJECTED = {
   - `test_transform_output_columns_usable`: a field named in `as` can be encoded later.
   - `test_layout_numbers_free`: `size: 60`, `opacity: 0.4`, `bin: {maxbins: 20}`, `scale: {domain: [0, 100]}` pass.
   - `test_bar_nonzero_baseline_warns`: returns one warning.
+  - `test_removed_axis_title_warns` (added by Ruling V1-R1): a quantitative x or y whose title is null or empty returns one warning.
   - `test_years_in_title_pass`: "Trips in 2025" passes; the title "Up 37%" with no matching cell is rejected.
   - `test_row_limit`: 5,001 rows → error whose hint mentions aggregating.
   - `test_awkward_column_names`: columns `a.b`, `a[0]` and `avg(fare)` → an error telling the agent to rename the column with `run_sql` (Review Focus 2).
@@ -156,7 +157,7 @@ REJECTED = {
   - `test_png_timeout_kills_process`: a worker that sleeps is killed and raises; no process remains.
   - `test_png_makes_no_request`: with a local listener on a free port, a hostile spec passed straight to the worker (skipping the validator) causes no connection.
 - [ ] **Step 2:** Run (FAIL).
-- [ ] **Step 3: Implement.** The worker is `python -I -m`-style: read the resolved spec on stdin, write PNG bytes to stdout, with an empty allowed-URL list for `vl-convert`. Start it in its own process group so a timeout kills everything.
+- [ ] **Step 3: Implement.** Ship Public Sans as TTF with its licence and register it in the worker (added by Ruling V1-R1). The worker is `python -I -m`-style: read the resolved spec on stdin, write PNG bytes to stdout, with an empty allowed-URL list for `vl-convert`. Start it in its own process group so a timeout kills everything.
 - [ ] **Step 4:** Run (PASS). Commit `feat(v1): chart theme, custom payload and PNG render`.
 
 ### Task 4: Tables

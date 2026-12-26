@@ -54,6 +54,7 @@ class ModelInfo(BaseModel):
     context_window: int | None = Field(default=None, gt=0)
     prices: Prices | None = None
     reasoning_summary: bool = False
+    vision: bool | None = None
 
     @property
     def has_prices(self) -> bool:

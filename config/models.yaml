@@ -1,5 +1,5 @@
-# Model catalogue: label, context window, prices (USD per 1M tokens) and the
-# reasoning-summary opt-in per model spec ("<provider>:<model id>").
+# Model catalogue: label, context window, prices (USD per 1M tokens), the
+# reasoning-summary opt-in and image input (vision) per model spec ("<provider>:<model id>").
 #
 # Numbers are copied from the provider's own model/pricing page for the exact
 # model id, with the page and date recorded per entry; anything not stated
@@ -14,6 +14,7 @@
 #     requests (> 272K input) are billed higher ($0.20 / $0.02 / $0.75), which
 #     this flat table does not model.
 #   reasoning_summary: true (owner ruling; Task 9's live eval is the gate).
+#   vision: the model page lists "Input modalities: text, image", read 2026-12-24.
 - spec: openai:gpt-6-luna
   label: GPT-6 Luna
   context_window: 1050000
@@ -22,12 +23,14 @@
     cached_input: 0.01
     output: 0.50
   reasoning_summary: true
+  vision: true
 
 # openrouter:deepseek/deepseek-v4.1-flash-1214
 #   context_window and prices: https://openrouter.ai/api/v1/models, read
 #     2026-12-25; they differ by upstream host and change often. A trace uses the
 #     cost OpenRouter reports for each call when it has one; these prices are
 #     the fallback.
+#   vision: input_modalities in the same list, read 2026-12-26.
 #   "@none" and "@low" set the thinking effort. Without either, the model's own
 #     default is "high", so only these two are listed.
 - spec: openrouter:deepseek/deepseek-v4.1-flash-1214@none
@@ -37,6 +40,7 @@
     input: 0.013
     cached_input: 0.006
     output: 0.21
+  vision: true
 - spec: openrouter:deepseek/deepseek-v4.1-flash-1214@low
   label: DeepSeek V4.1 Flash (low thinking)
   context_window: 1048576
@@ -44,11 +48,13 @@
     input: 0.013
     cached_input: 0.006
     output: 0.21
+  vision: true
 
 # openrouter:openai/gpt-6-luna and openrouter:anthropic/claude-haiku-5.5
 #   context_window and prices: https://openrouter.ai/api/v1/models, read
 #     2026-12-25. A trace uses the cost OpenRouter reports for each call when it
 #     has one; these prices are the fallback.
+#   vision: input_modalities in the same list, read 2026-12-26.
 #   Not modelled by this flat table: cache writes cost $0.125 for both, and long
 #     prompts cost more. Luna from 272K input tokens: $0.20 / $0.02 / $0.75.
 #     Haiku from 100K input tokens: $0.50 / $0.05 / $2.50, five times as much.
@@ -59,6 +65,7 @@
     input: 0.10
     cached_input: 0.01
     output: 0.50
+  vision: true
 - spec: openrouter:anthropic/claude-haiku-5.5@low
   label: Claude Haiku 5.5 (low thinking)
   context_window: 1000000
@@ -66,3 +73,4 @@
     input: 0.10
     cached_input: 0.01
     output: 0.50
+  vision: true
