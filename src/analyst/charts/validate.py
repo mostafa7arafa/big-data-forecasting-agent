@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from analyst.charts._inner import InnerArea, InnerBar, InnerFan, InnerLine, InnerSpec
+from analyst.charts.custom import CustomChart, validate_custom
 from analyst.charts.spec import (
     AreaChart,
     BarChart,
@@ -35,6 +36,9 @@ def validate_spec(
     store: ResultStore,
     geometries: Mapping[str, GeometrySpec],
 ) -> None:
+    if isinstance(spec, CustomChart):
+        validate_custom(spec, store)
+        return
     for handle_id in chart_handles(spec):
         card = _require_handle(store, handle_id)
         if isinstance(spec, ForecastFanChart) and handle_id == spec.forecast_handle:

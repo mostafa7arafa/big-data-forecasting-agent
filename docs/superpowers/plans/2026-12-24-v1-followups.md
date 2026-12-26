@@ -28,6 +28,29 @@ Seconds and cost are for the tool result. One look with the default model is abo
 
 Task 10 compares with 51 and 52 of 55 by the corrected rules (`docs/results/agent-baseline.md`), not with the H1 scores, which used the old rules.
 
+## Rulings from Task 2: what a custom chart may contain
+
+The first version checked which keys a spec used, but not their values. My probe got 34 of 37 bad specs accepted, and an independent review ran injected code through a date object. The validator was rebuilt over four fix rounds and four reviews.
+
+- **V1-R3: every allowed key has a value checker.** A test sweeps bad values through the rule tables, and removing any refusal from the code fails a test.
+- **V1-R4: a smaller surface than the spec allows.** `repeat` is refused, and so are the transforms `pivot`, `flatten`, `impute`, `quantile`, `loess`, `sample` and `stack`. Layers, concat, facets and `run_sql` cover them. **For the owner to confirm.**
+- **V1-R5: no pan or zoom bound to scales** in custom charts. Selections by click, hover or brush stay. **For the owner to confirm.**
+- **V1-R6: one place per setting.** A view has exactly one of mark, layer, concat or facet, and a channel is set on a parent or on its child, never both. Vega-Lite has its own merge rules, and reading them differently let history be drawn in red.
+- **V1-R7: `predicted` in a colour scale** only when the whole chart uses forecast data. Otherwise the colour is set on the forecast layer.
+- **V1-R8: numbers a text may state without a trace:** durations up to 366 with a unit, "Top N" up to 50, Q1 to Q4, H1, H2, and years. "80% interval" passes only if a bound forecast has that level.
+- **V1-R9: size limits:** 4,000 x 4,000 px, 60 panels, 12 views, 50,000 estimated rows.
+- **V1-R10: a second check in Task 3.** The compiled chart, its laid-out size and the renderer's memory limit must all pass before a chart is stored or sent to the browser. A check of the input alone cannot fully mirror Vega-Lite.
+- **Question for the owner:** may a filter or formula use whole numbers up to 100, such as "before 12 is AM" or "top 30"? The spec says only traced numbers and five constants, so today the agent does this in SQL.
+
+**Known limits:**
+
+- Text: a year used as an amount ("Total 2099 trips", "€2025"), numbers in words, "N% confidence" in any sentence when that level is bound, and column names such as `rev_2099`.
+- A formula can combine the allowed constants with a column into a new number.
+- On a time axis shared by layers, a number format on a layer typed as a category can be printed literally (`.1%`).
+- A zero line on a time axis stretches it back to 1970.
+- Repeated joining of date columns can grow long text. The renderer's memory limit has to stop it.
+- A text filter inside a channel that has a time unit is refused, although it would be safe.
+
 ## Open items
 
 - None yet.

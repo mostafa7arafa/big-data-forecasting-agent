@@ -1,12 +1,12 @@
 from langchain.tools import ToolRuntime
 
-from analyst.charts import ChartSpec, chart_handles, validate_spec
+from analyst.charts import BuiltinChartSpec, chart_handles, validate_spec
 from analyst.charts.spec import ForecastFanChart, SmallMultiplesChart
 from analyst.context import AnalystContext
 from analyst.tools._common import Result, data_tool, run_tool, service_for
 
 
-def _facts(spec: ChartSpec, handles: list[str]) -> list[str]:
+def _facts(spec: BuiltinChartSpec, handles: list[str]) -> list[str]:
     """One line per derived fact the model should know about the stored chart."""
     if isinstance(spec, ForecastFanChart):
         series = f"series {spec.series_id}" if spec.series_id else "all series"
@@ -18,7 +18,7 @@ def _facts(spec: ChartSpec, handles: list[str]) -> list[str]:
 
 
 @data_tool("make_chart")
-def make_chart(spec: ChartSpec, runtime: ToolRuntime[AnalystContext]) -> Result:
+def make_chart(spec: BuiltinChartSpec, runtime: ToolRuntime[AnalystContext]) -> Result:
     """Declare a chart over result handles; the UI renders it. `spec` is one
     chart kind (its `kind` field picks the shape) whose handles and columns
     come from data tool results. Returns a chart id to list in the answer's

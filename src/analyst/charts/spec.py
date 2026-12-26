@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from analyst.charts._inner import InnerSpec
+from analyst.charts.custom import CustomChart
 
 _EXTRA_FORBID = ConfigDict(extra="forbid")
 
@@ -161,7 +162,7 @@ class SmallMultiplesChart(BaseModel):
         return self
 
 
-ChartSpec = Annotated[
+BuiltinChartSpec = Annotated[
     LineChart
     | AreaChart
     | ForecastFanChart
@@ -176,6 +177,22 @@ ChartSpec = Annotated[
     Field(discriminator="kind"),
 ]
 
+ChartSpec = Annotated[
+    LineChart
+    | AreaChart
+    | ForecastFanChart
+    | BarChart
+    | HeatmapChart
+    | MapChart
+    | HistogramChart
+    | BoxChart
+    | ScatterChart
+    | KpiChart
+    | SmallMultiplesChart
+    | CustomChart,
+    Field(discriminator="kind"),
+]
+
 
 def chart_handles(spec: ChartSpec) -> list[str]:
     seen: set[str] = set()
@@ -186,7 +203,10 @@ def chart_handles(spec: ChartSpec) -> list[str]:
             seen.add(handle)
             out.append(handle)
 
-    if isinstance(spec, LineChart | AreaChart | BarChart | HeatmapChart | MapChart):
+    if isinstance(spec, CustomChart):
+        for handle in spec.data.values():
+            add(handle)
+    elif isinstance(spec, LineChart | AreaChart | BarChart | HeatmapChart | MapChart):
         add(spec.handle)
     elif isinstance(spec, ForecastFanChart):
         add(spec.forecast_handle)
