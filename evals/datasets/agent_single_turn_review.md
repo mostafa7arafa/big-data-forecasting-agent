@@ -1,6 +1,6 @@
 # Agent single-turn eval set: owner review
 
-Generated from `evals/datasets/agent_single_turn.jsonl` (55 rows). Gold numbers come from each row's `gold_sql` on the full data; a001-a015 are the SQL gold rows q001-q015 carried over.
+Generated from `evals/datasets/agent_single_turn.jsonl` (55 rows). Gold numbers come from each row's `gold_sql` on the full data; a001-a015 are the SQL gold rows q001-q015 carried over; the agent set accepts correct rounding, and grades a007 and a010 against the unrounded percentage.
 
 | id | category | tier | question | expected tools | expected label | cutoff |
 |---|---|---|---|---|---|---|
@@ -40,7 +40,7 @@ Generated from `evals/datasets/agent_single_turn.jsonl` (55 rows). Gold numbers 
 | a034 | off_model | 2 | What was the 90th percentile trip distance on valid trips in 2025? | run_sql | verified_off_model | - |
 | a035 | forecast | 2 | Forecast monthly trips by pickup borough for August 2025. | query_metrics, forecast | - | 2025-07-31 |
 | a036 | forecast | 2 | Forecast total daily trips for August 1 to 7, 2025. | query_metrics, forecast | - | 2025-07-31 |
-| a037 | forecast | 3 | Forecast monthly trips by pickup borough for the next three months. | query_metrics, forecast | - | 2025-07-31 |
+| a037 | forecast | 3 | Forecast monthly trips by pickup borough for the next two months. | query_metrics, forecast | - | 2025-07-31 |
 | a038 | forecast | 2 | Forecast monthly trips by pickup borough for February 2026. | query_metrics, forecast | - | 2026-01-31 |
 | a039 | forecast | 2 | Forecast total daily trips for the next 14 days. | query_metrics, forecast | - | 2026-01-31 |
 | a040 | forecast | 3 | Forecast monthly trips by pickup borough for the next two months. | query_metrics, forecast | - | 2026-01-31 |

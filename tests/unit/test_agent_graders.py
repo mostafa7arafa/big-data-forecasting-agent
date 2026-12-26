@@ -424,13 +424,66 @@ def test_eval_set_rows_have_a_gate():
             assert row["key_values"], row["id"]
 
 
+#: The agent set grades these two against the unrounded percentage, so that "7.99%",
+#: "8.0%" and "7.995%" are all right for 7.99479.
+UNROUNDED_GOLD = {"a007", "a010"}
+
+
+@pytest.mark.parametrize(
+    "row_id, narrative, good",
+    [
+        ("a003", "The average fare was $19.82.", True),
+        ("a003", "The average fare was $19.83.", False),
+        ("a003", "The average fare was $20.", False),
+        ("a007", "Trips fell 5.2%, from 3,578,943 to 3,391,937.", True),
+        ("a007", "Trips fell 5.225%, from 3,578,943 to 3,391,937.", True),
+        ("a007", "Trips rose 5.2%, from 3,578,943 to 3,391,937.", False),
+        ("a010", "7.995% of trips: 3,291,430 of 41,169,691.", True),
+        ("a010", "8.0% of trips: 3,291,430 of 41,169,691.", True),
+        ("a010", "7.9% of trips: 3,291,430 of 41,169,691.", False),
+        ("a009", "Credit card 22.06%, other 3.889%, dispute 0.06098%, no charge 0.02818%, cash 0.0013%.", True),
+        ("a009", "Credit card 22.06%, other 3.889%, dispute 0.06098%, no charge 0.02818%, cash 0.0031%.", False),
+        ("a012", "The share fell from 87.98% to 86.61%, down 1.37 percentage points.", True),
+        ("a012", "The share fell from 87.98% to 86.61%, up 1.37 percentage points.", False),
+        ("a014", "It went from $27.03 to $29.58.", True),
+        ("a014", "It went from $27.03 to $29.85.", False),
+        ("a015", "The fee brought in $43.89 million.", True),
+        ("a015", "The fee brought in $43.98 million.", False),
+    ],
+)
+def test_a_correctly_rounded_figure_passes_and_a_wrong_one_fails(row_id, narrative, good):
+    row = next(r for r in load_rows(EVAL_SET) if r["id"] == row_id)
+    out = outputs_with(narrative=narrative, claims=[])
+    assert bool(grade_answer_values(out, row)["score"]) is good
+
+
+@pytest.mark.parametrize("off, good", [(0, True), (1, False)])
+def test_a013_takes_whole_number_averages_but_not_wrong_ones(off, good):
+    row = next(r for r in load_rows(EVAL_SET) if r["id"] == "a013")
+    text = ", ".join(f"{round(k['value']) + off:,}" for k in row["key_values"])
+    out = outputs_with(narrative=f"Average daily trips: {text}.", claims=[])
+    assert bool(grade_answer_values(out, row)["score"]) is good
+
+
+@pytest.mark.parametrize("value, good", [(19.82, True), (19.83, False)])
+def test_a_rounded_claim_value_follows_the_same_rule(value, good):
+    row = next(r for r in load_rows(EVAL_SET) if r["id"] == "a003")
+    out = outputs_with(narrative="See the claim.", claims=[claim("The average fare.", values=[value])])
+    assert bool(grade_answer_values(out, row)["score"]) is good
+
+
 def test_eval_set_carries_sql_gold_rows():
     sql_rows = [json.loads(line) for line in (EVAL_SET.parent / "sql_golden.jsonl").read_text().splitlines()]
     agent = {r["id"]: r for r in load_rows(EVAL_SET)}
     for old in sql_rows:
         new = agent["a" + old["id"][1:]]
-        for field in ("tier", "question", "gold_sql", "tolerance", "notes"):
+        same = ("tier", "question") if new["id"] in UNROUNDED_GOLD else ("tier", "question", "gold_sql", "notes")
+        for field in same:
             assert new[field] == old[field], (old["id"], field)
+        if new["id"] in UNROUNDED_GOLD:
+            assert new["gold_sql"] == old["gold_sql"].replace("round(", "").replace(", 2) AS", " AS")
+        # The SQL set compares unrounded query results; an answer in prose is rounded.
+        assert new["tolerance"] is None
         assert new["category"] == "lookup" and new["cutoff"] is None
 
 

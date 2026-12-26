@@ -517,6 +517,31 @@ def test_question_number_words_excluded():
     assert [n.value for n in extract_numbers("The top 5 zones", exclude="top zones")] == [5]
 
 
+def test_the_asked_standard_deviation_threshold_is_not_a_result():
+    question = "What share of days was above the mean plus one sample standard deviation (ddof=1)?"
+
+    def left(answer, asked=question):
+        return [n.raw for n in extract_numbers(answer, exclude=asked)]
+
+    assert left("16.99% of days were above the mean plus 1 sample standard deviation (ddof=1).") == ["16.99%"]
+    assert left("above the mean plus 1 standard deviation") == []
+    # The same number used any other way, or another number of deviations, is checked.
+    assert left("only 1 trip was above it") == ["1"]
+    assert left("above the mean plus 2 standard deviations") == ["2"]
+    assert left("the threshold is 1 above the mean (ddof=0)") == ["1", "0"]
+    # The question must ask for it, in that sense.
+    assert left("plus 1 standard deviation", "How many days were unusual?") == ["1"]
+    assert left("plus 1 standard deviation", "Use ddof=1.") == ["1"]
+    # The size of a deviation is a result, whatever the question says.
+    assert left("the standard deviation is 1") == ["1"]
+    # So is a measured distance, also when it equals the asked threshold.
+    assert left("Sales moved 1 standard deviation") == ["1"]
+    assert left("the gap is 2 standard deviations", "Is it more than 2 standard deviations away?") == ["2"]
+    assert left("the mean minus 1 standard deviation") == ["1"]
+    for other in ("ddof=1.5", "ddof=1,234", "plus 11 standard deviations", "plus 1.5 standard deviations"):
+        assert left(other) != [], other
+
+
 def test_month_name_does_not_swallow_numbers():
     def raws(text):
         return [n.raw for n in extract_numbers(text)]

@@ -278,3 +278,21 @@ The verifier now also checks that a figure in a Markdown table sits on its own r
 | Answers with a table in that round that it rejected, of 17 | 0 |
 
 It does not cover lists and sentences, tables keyed by hour, rank or id, or a whole column shifted by one period.
+
+## Eval questions corrected, 2026-12-26
+
+**The score rises from 46 to 51 and 52 of 55 because the test changed, not the agent.** Scores above this section use the old rules and can't be compared with later ones.
+
+| Live round, GPT-6 Luna | Old rules | Corrected rules |
+|---|---:|---:|
+| 2026-12-25 | 46/55 | 51/55 |
+| 2026-12-26 | 46/55 | 52/55 |
+
+The same saved answers were graded under both. The second round ran on an earlier version of this change and was graded with the final rows. No answer that passed before fails now. In the second round the agent also asked first on 6 of 6 vague questions and 0 of 55 clear ones. The questions that change are a003, a009, a010, a012, a014 and a037.
+
+- **Rounding (a003, a007, a009, a010, a012 to a015):** these eight rows allowed an error of one in a million, so "$19.82" failed for 19.81995. They now follow the rule the other rows already used: a correctly rounded figure with enough digits passes, and a wrong one fails. All eight changed, not only the ones that failed.
+- **a007 and a010** compared against a percentage already rounded to two decimals, so "7.995%" failed for 7.99479%. They now use the unrounded value.
+- **a037** asked for three months. With a cutoff of 2025-07-31 there are 31 months of history, and the forecast tool needs 33 for three. The agent said so and forecast two, which counted as a failure. The question now asks for two. The 2026-12-25 round was asked the old wording. The 2026-12-26 round was asked the new one, so the old rules fail it there by construction: without a037 that round is 46 against 51 of 54. The refusal itself is now tested only in `tests/unit/test_forecasting.py`.
+- **Verifier:** in "the mean plus 1 standard deviation" the 1 no longer counts as a figure without a source, if the question sets that same threshold. The same goes for "ddof=1". This often cost a055 its label with Luna and DeepSeek; it passed in both rounds here. The table keeps the labels saved at the time, so it leaves out one effect: a053 failed on 2026-12-25 only because of "ddof=1", and should pass now.
+- **"Strict number matching" changes too,** because it reads the same rule for figures in the text.
+- **Still open:** eleven other rows (a021 to a028, a045 to a047) compare against a percentage rounded to two decimals, so a more precise correct answer can fail there.
