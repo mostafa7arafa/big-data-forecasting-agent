@@ -737,6 +737,17 @@ def test_partial_answer_standalone_and_answer_null_coercion():
     assert model.bound and set(model.bound[-1]) <= {"Answer"}
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [answer_turn("", []), AIMessage('{"narrative": "cut off')],
+    ids=["blank", "broken"],
+)
+def test_partial_answer_is_never_blank_or_raw_json(reply):
+    ans = asyncio.run(partial_answer(RecordingModel(script=[reply]), [HumanMessage("q")]))
+    assert ans.narrative.startswith("Reached the run step limit")
+    assert ans.partial is True
+
+
 def test_partial_answer_is_told_that_only_its_text_is_read():
     """The user reads the partial narrative, and Continue then adds only what is new."""
     seen = []

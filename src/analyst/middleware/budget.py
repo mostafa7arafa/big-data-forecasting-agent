@@ -400,7 +400,7 @@ async def partial_answer(
         sink.append(stamped)
 
     parsed, raw_ai = _extract_answer(result)
-    if parsed is not None:
+    if parsed is not None and parsed.narrative.strip():
         return parsed.model_copy(
             update={
                 "partial": True,
@@ -413,7 +413,8 @@ async def partial_answer(
 
     prose = ""
     if raw_ai is not None and not raw_ai.tool_calls:
-        prose = message_text(raw_ai).strip()
+        text = message_text(raw_ai).strip()
+        prose = "" if "{" in text else text  # never show broken JSON
     return Answer(
         narrative=prose or _FALLBACK_NARRATIVE,
         claims=[],

@@ -40,7 +40,7 @@ And a third, fixed afterwards and rerun: after the steer to Manhattan, "How many
 
 ## Next
 1. Mostly done 2026-12-25: a narrow scope rarely carries into a question that stands on its own (12 of 15 right, from 6 of 15), and the agent asks first on 5 of 6 vague questions. Numbers in `docs/results/agent-baseline.md`. Left over: it still keeps the old area now and then, and sometimes asks its question in the answer's text instead of on a card, or assumes a reading (eval question a061).
-2. A blank answer when the model breaks the answer format: retry once, or say so plainly.
+2. Done 2026-12-26: when the model breaks the answer format and leaves no text, it is asked once more, through the same single retry as a failed verification. If that fails too, the answer says so plainly. The cost of the broken reply is now in the trace.
 3. Four eval questions fail for every model in every round: a003, a009, a037, a055.
 4. Done 2026-12-25: "Verified" now checks that a figure in a table sits on its own row. Before, a table with two months swapped was still Verified, and one live answer gave January the February revenue. Rule and limits: `2026-12-25-plan-verifier-table-rows.md`.
 5. Plan V1.
