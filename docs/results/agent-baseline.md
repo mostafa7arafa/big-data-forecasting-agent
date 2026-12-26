@@ -281,7 +281,7 @@ It does not cover lists and sentences, tables keyed by hour, rank or id, or a wh
 
 ## Eval questions corrected, 2026-12-26
 
-**The score rises from 46 to 52 of 55 because the test changed, not the agent.** Scores above this section use the old rules and can't be compared with later ones.
+**The score rises from 46 to 51 and 52 of 55 because the test changed, not the agent.** Scores above this section use the old rules and can't be compared with later ones.
 
 | Live round, GPT-6 Luna | Old rules | Corrected rules |
 |---|---:|---:|
