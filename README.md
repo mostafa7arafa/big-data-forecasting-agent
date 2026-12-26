@@ -206,6 +206,8 @@ Three full runs on 2026-12-24 with a small, cheap model (`gpt-6-luna`). The code
 
 **These runs graded the structured claims, not the text the user reads.** Later the same model turned out to leave its figures out of the text in 74 of 156 answers that had some, so some "correct" answers here may not have shown them. The prompt now requires them. One run with the current code, on 2026-12-25: 46 of 55 correct, figures in the text of 52 of the 52 answers that claim any, and it asked first on 5 of 6 vague questions.
 
+**Some of the test questions were wrong.** They rejected correctly rounded answers such as "$19.82", and one asked for a forecast longer than the data allows. With those corrected on 2026-12-26, two saved runs score 51 and 52 of 55. By the old rules both score 46, so the gain is in the test, not the agent. The table above uses the old rules.
+
 By the strict rule, the last of the three runs is no better than before the harness. They met the target of asking on 5 of the 6 vague questions once. Every category, every row that always fails and why: [`agent-baseline.md`](docs/results/agent-baseline.md).
 
 ## The dashboard

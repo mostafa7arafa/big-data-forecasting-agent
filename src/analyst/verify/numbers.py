@@ -256,6 +256,16 @@ _RANK_COUNT = [
     re.compile(r"\b(\d+)\s+(?:[A-Za-z-]+\s+)?(?:zones?|hours?|days?|months?|charts?)\b", re.IGNORECASE),
 ]
 
+# A threshold a question sets ("the mean plus one sample standard deviation", "ddof=1")
+# is its wording, not a result. Exempt only where the answer sets the same threshold:
+# "2 standard deviations away" is a measured distance and stays checked.
+_STD_DEV_THRESHOLD = re.compile(
+    r"\b(?P<side>plus|minus)\s+(?P<count>\d+(?:\.\d+)?)(?:[-\s]+(?:sample|population))?"
+    r"[-\s]+(?:standard[-\s]+deviations?|std\.?\s+devs?)\b"
+    r"|\b(?P<kind>ddof)\s*=\s*(?P<ddof>\d+)(?![.,]?\d)",
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True)
 class StatedNumber:
@@ -516,18 +526,31 @@ def extract_label_values(text: str) -> set[int]:
     return labels
 
 
+def _std_dev_thresholds(text: str) -> dict[int, tuple[str, float]]:
+    """Offset of the number in each standard-deviation threshold -> kind and value."""
+    found = {}
+    for m in _STD_DEV_THRESHOLD.finditer(text):
+        kind, number = ("side", "count") if m.group("side") else ("kind", "ddof")
+        found[m.start(number)] = (m.group(kind).lower(), float(m.group(number)))
+    return found
+
+
 def extract_numbers(text: str, *, exclude: str = "") -> list[StatedNumber]:
     """Numbers stated in ``text``, minus calendar tokens and the rank/count
     numbers of ``exclude`` (the question): "top five zones" in the question
-    exempts "top 5" in the answer, but "Was revenue $100?" exempts nothing."""
+    exempts "top 5" in the answer, but "Was revenue $100?" exempts nothing.
+    "The mean plus one standard deviation" exempts only "plus 1 standard deviation"."""
     numbers = _extract(text)
     if not exclude:
         return numbers
     exclude = _NUMBER_WORD.sub(lambda m: _NUMBER_WORDS[m.group(0).lower()], exclude)
     skip = {float(m.group(1)) for pattern in _RANK_COUNT for m in pattern.finditer(exclude)}
+    asked = set(_std_dev_thresholds(exclude).values())
+    thresholds = {at for at, t in _std_dev_thresholds(text).items() if t in asked}
     return [
         n for n in numbers
         if not (n.scale == 1 and not n.percent and n.value > 0 and _key(n) in skip)
+        and n.span[0] not in thresholds
     ]
 
 
