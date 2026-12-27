@@ -1118,8 +1118,10 @@ def test_draw_limit_six_charts_per_turn(monkeypatch):
     assert "select_chart_version" in by_id["d7"].content
     assert len(calls) == 6
 
-    # A new question resets the per-turn cap.
+    # A new question resets the per-turn cap. The data is that of an earlier chart, so
+    # the first call is asked whether it changes that one; the same call again passes.
     model.script = [
+        tool_turn(_draw_call("d8a", handle, "Chart 8", None)),
         tool_turn(_draw_call("d8", handle, "Chart 8", None)),
         answer_turn("Done.", []),
     ]
@@ -1135,6 +1137,7 @@ def test_draw_limit_six_charts_per_turn(monkeypatch):
         for m in out2["messages"]
         if isinstance(m, ToolMessage) and m.name == "draw_chart"
     }
+    assert by_id2["d8a"].content.startswith("ERROR: revises is missing")
     assert by_id2["d8"].status == "success", by_id2["d8"].content
     assert len(calls) == 7
 

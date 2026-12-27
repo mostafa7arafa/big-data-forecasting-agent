@@ -654,8 +654,11 @@ def test_note_conditions():
     assert not note_allowed([])
 
 
-def test_note_not_sent_after_tool_results():
-    """I5: a second model call right after a tool result gets no note."""
+def test_note_keeps_its_place_and_text_for_the_whole_turn():
+    """The model draws after its first tool results: the note must still be there then.
+
+    Same text at the same place, not a new note at the end (V1-R24, V1-R46).
+    """
     service = registry.get_service("events", None)
     handle = service.query_metrics(
         MetricQuery(metrics=["event_count"], grain="month")
@@ -685,9 +688,316 @@ def test_note_not_sent_after_tool_results():
             answer_turn("Done.", []),
         ]
     )
-    _graph_run(model, store, thread_id, [HumanMessage("chart it")])
-    assert _note_messages(model.seen[0])  # the user's turn start gets the note
-    assert not _note_messages(model.seen[1])  # after the tool result: no note
+    out = _graph_run(model, store, thread_id, [HumanMessage("chart it")])
+    first, second = model.seen
+    assert first[-1] is _note_messages(first)[0]
+    assert [m.content for m in second[: len(first)]] == [m.content for m in first]
+    assert len(_note_messages(second)) == 1  # the new version writes no second note
+    assert isinstance(second[-1], ToolMessage)
+    assert not _note_messages(out["messages"])
+
+
+def test_the_next_turn_gets_a_fresh_note():
+    service = registry.get_service("events", None)
+    handle = service.query_metrics(
+        MetricQuery(metrics=["event_count"], grain="month")
+    ).handle_id
+    old, new = (_save_chart(service, handle, t) for t in ("Old", "New"))
+    store = InMemoryStore()
+    thread_id = "t-next-turn"
+
+    async def versions():
+        await add_version(store, thread_id, chart=old, revises=None, by="agent")
+        await add_version(
+            store, thread_id, chart=new, revises=old.chart_id, by="agent", charts=service.charts
+        )
+
+    asyncio.run(versions())
+    model = ScriptedModel(script=[answer_turn("One.", []), answer_turn("Two.", [])])
+    graph = build_graph(model=model, store=store)
+
+    async def talk():
+        config = {"configurable": {"thread_id": thread_id, "dataset": "events"}}
+        first = await graph.ainvoke({"messages": [HumanMessage("a")]}, config, context=CTX)
+        _put_selected(store, ("charts", thread_id), old.chart_id, old.chart_id)
+        await graph.ainvoke(
+            {"messages": [*first["messages"], HumanMessage("b")]}, config, context=CTX
+        )
+
+    asyncio.run(talk())
+    (before,), (after,) = _note_messages(model.seen[0]), _note_messages(model.seen[1])
+    assert "version 2 of 2; selected" in before.content
+    # The user undid: the note says so, and names the id to change.
+    assert "version 1 of 2 (the user went back to it); selected" in after.content
+    assert f"to change it: revises={old.chart_id}" in after.content
+    assert model.seen[1][-1] is after
+
+
+def test_the_note_names_the_marks_of_a_custom_chart():
+    from analyst.middleware.chart_versions import _form
+
+    vega = {"layer": [{"mark": {"type": "line"}}, {"mark": "text"}, {"mark": "line"}]}
+    assert _form(SimpleNamespace(kind="custom", vega=vega)) == "custom (line, text)"
+    assert _form(SimpleNamespace(kind="bar")) == "bar"
+
+
+def _line_call(handle, title, call_id, **extra):
+    spec = {"kind": "line", "title": title, "handle": handle, "x": "period", "y": "event_count"}
+    return call("make_chart", {"spec": spec, **extra}, call_id)
+
+
+def _tool_results(messages):
+    return [m for m in messages if isinstance(m, ToolMessage) and m.name == "make_chart"]
+
+
+def test_a_chart_over_the_shown_data_without_revises_is_asked_once():
+    service = registry.get_service("events", None)
+    handle = service.query_metrics(
+        MetricQuery(metrics=["event_count"], grain="month")
+    ).handle_id
+    base = _save_chart(service, handle, "Base chart")
+    store = InMemoryStore()
+    thread_id = "t-ask-revises"
+    asyncio.run(add_version(store, thread_id, chart=base, revises=None, by="agent"))
+    model = ScriptedModel(
+        script=[
+            tool_turn(_line_call(handle, "Beside it", "a")),
+            tool_turn(_line_call(handle, "Beside it", "b")),
+            answer_turn("Done.", []),
+        ]
+    )
+    out = _graph_run(model, store, thread_id, [HumanMessage("a second chart")])
+    asked, passed = _tool_results(out["messages"])
+    assert asked.status == "error"
+    assert asked.content.startswith("ERROR: revises is missing")
+    assert f"revises={base.chart_id}" in asked.content
+    assert passed.status != "error"  # the same call again: a separate chart was meant
+    assert len(asyncio.run(list_versions(store, thread_id))) == 2
+
+
+def _ask_case(thread_id, *, versions, selected, script, cutoff_chart=None):
+    """Run one turn over a chart whose versions are (title, grain); returns results, ids."""
+    service = registry.get_service("events", None)
+    handles = {
+        g: service.query_metrics(MetricQuery(metrics=["event_count"], grain=g)).handle_id
+        for g in ("month", "day")
+    }
+    store = InMemoryStore()
+    saved = [_save_chart(service, handles[g], title) for title, g in versions]
+    for i, chart in enumerate(saved):
+        _put_version(
+            store, ("charts", thread_id), saved[0].chart_id, chart.chart_id,
+            created_at=f"2026-12-27T01:00:0{i}.000Z",
+        )
+    if saved:
+        _put_selected(
+            store, ("charts", thread_id), saved[0].chart_id, saved[selected].chart_id
+        )
+    if cutoff_chart:
+        chart = _save_chart(service, handles[cutoff_chart], "Other cutoff")
+        _put_version(
+            store, ("charts", thread_id), chart.chart_id, chart.chart_id,
+            created_at="2026-12-27T02:00:00.000Z", segment="2024-01-01",
+        )
+    model = ScriptedModel(
+        script=[*(tool_turn(*calls) for calls in script(handles, saved)), answer_turn("Done.", [])]
+    )
+    out = _graph_run(model, store, thread_id, [HumanMessage("go")])
+    results = [
+        m for m in out["messages"]
+        if isinstance(m, ToolMessage) and m.name in ("make_chart", "make_table")
+    ]
+    return results, [c.chart_id for c in saved]
+
+
+def _statuses(results):
+    return [m.status for m in results]
+
+
+def test_other_data_and_charts_of_the_same_turn_are_not_asked_about():
+    results, _ = _ask_case(
+        "t-not-asked", versions=[("Base", "month")], selected=0,
+        script=lambda h, saved: [
+            [_line_call(h["day"], "Other data", "a")],
+            [_line_call(h["day"], "Same turn", "b")],
+            [_line_call(h["month"], "A revision", "c", revises=saved[0].chart_id)],
+        ],
+    )
+    assert _statuses(results) == ["success"] * 3
+
+
+def test_two_new_charts_in_one_step_are_not_asked_about():
+    """The second call of a step already finds the first one's version in the Store."""
+    results, _ = _ask_case(
+        "t-one-step", versions=[], selected=0,
+        script=lambda h, saved: [
+            [_line_call(h["day"], "One", "a"), _line_call(h["day"], "Two", "b")],
+        ],
+    )
+    assert _statuses(results) == ["success"] * 2
+
+
+def test_the_rows_of_a_chart_are_not_asked_about():
+    results, _ = _ask_case(
+        "t-rows", versions=[("Base", "month")], selected=0,
+        script=lambda h, saved: [
+            [call("make_table", {"handle": h["month"], "title": "The rows"}, "a")],
+        ],
+    )
+    assert _statuses(results) == ["success"]
+
+
+def test_the_question_is_about_the_selected_version_only():
+    versions = [("Monthly", "month"), ("Daily", "day")]
+    results, ids = _ask_case(
+        "t-selected-1", versions=versions, selected=0,
+        script=lambda h, saved: [[_line_call(h["month"], "New", "a")]],
+    )
+    assert _statuses(results) == ["error"] and f"revises={ids[0]}" in results[0].content
+    results, _ = _ask_case(
+        "t-selected-2", versions=versions, selected=0,
+        script=lambda h, saved: [[_line_call(h["day"], "New", "a")]],
+    )
+    assert _statuses(results) == ["success"]
+
+
+def test_charts_of_another_cutoff_are_not_asked_about():
+    results, _ = _ask_case(
+        "t-cutoff", versions=[], selected=0, cutoff_chart="day",
+        script=lambda h, saved: [[_line_call(h["day"], "New", "a")]],
+    )
+    assert _statuses(results) == ["success"]
+
+
+def test_the_note_survives_compaction_in_the_middle_of_a_turn():
+    from analyst.middleware.chart_versions import ChartVersions
+
+    service = registry.get_service("events", None)
+    handle = service.query_metrics(
+        MetricQuery(metrics=["event_count"], grain="month")
+    ).handle_id
+    base = _save_chart(service, handle, "Base chart")
+    store = InMemoryStore()
+    thread_id = "t-compacted"
+    asyncio.run(add_version(store, thread_id, chart=base, revises=None, by="agent"))
+    middleware = ChartVersions()
+    question = HumanMessage("go", id="q1")
+    step = AIMessage("", id="a1", tool_calls=[{"name": "x", "args": {}, "id": "c1"}])
+    result = ToolMessage("r", tool_call_id="c1", id="r1")
+    summary = HumanMessage(
+        "summary", additional_kwargs={"lc_source": "summarization"}
+    )
+
+    def notes(state, messages):
+        request = SimpleNamespace(
+            messages=messages,
+            state={"messages": state},
+            runtime=SimpleNamespace(
+                store=store, context=CTX, config={"configurable": {"thread_id": thread_id}}
+            ),
+        )
+        return asyncio.run(middleware._with_notes(request))
+
+    first = notes([question], [question])
+    assert _note_messages(first) == [first[1]]
+    later = notes([question, step, result], [summary, step, result])
+    # Before the first answer that is left, never between a call and its result.
+    assert later == [summary, first[1], step, result]
+
+    # A steer writes a newer note. Once both messages are gone, only that one is kept.
+    steer = HumanMessage("no, this one", id="s1", additional_kwargs={"source": "steer"})
+    state = [question, step, result, steer]
+    steered = notes(state, [summary, step, result, steer])
+    assert steered[:-1] == [summary, step, result, steer]  # the older note is superseded
+    newer = steered[-1]
+    assert newer is not first[1]
+    step2 = AIMessage("", id="a2", tool_calls=[{"name": "x", "args": {}, "id": "c2"}])
+    result2 = ToolMessage("r", tool_call_id="c2", id="r2")
+    after = notes([*state, step2, result2], [summary, step2, result2])
+    assert len(after) == 4 and after[1] is newer
+
+
+def test_a_steer_does_not_make_this_turns_chart_one_to_ask_about():
+    from analyst.middleware.chart_versions import ChartVersions
+
+    service = registry.get_service("events", None)
+    handle = service.query_metrics(
+        MetricQuery(metrics=["event_count"], grain="month")
+    ).handle_id
+    store = InMemoryStore()
+    thread_id = "t-steer-roots"
+    middleware = ChartVersions()
+    question = HumanMessage("go", id="q1")
+    steer = HumanMessage("also", id="s1", additional_kwargs={"source": "steer"})
+    runtime = SimpleNamespace(
+        store=store, context=CTX, config={"configurable": {"thread_id": thread_id}}
+    )
+
+    async def scenario():
+        def request(messages):
+            return SimpleNamespace(
+                messages=messages, state={"messages": messages}, runtime=runtime
+            )
+
+        assert await middleware._with_notes(request([question])) is None
+        chart = _save_chart(service, handle, "Made this turn")
+        await add_version(store, thread_id, chart=chart, revises=None, by="agent")
+        noted = await middleware._with_notes(request([question, steer]))
+        assert len(_note_messages(noted)) == 1  # the steer's note does name it
+        ask = SimpleNamespace(
+            tool_call=_line_call(handle, "Another", "b"),
+            state={"messages": [question, steer]},
+            runtime=runtime,
+        )
+        assert await middleware._ask_revises(ask, thread_id) is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("shown", "tool", "asked"),
+    [
+        ("line", "draw_chart", True),
+        ("forecast_fan", "draw_chart", False),  # a fan takes no custom revision
+        ("table", "make_chart", False),  # a chart of a table is a follow-up of its own
+        ("table", "make_table", True),
+    ],
+)
+def test_which_charts_are_asked_about(monkeypatch, shown, tool, asked):
+    from analyst.middleware import chart_versions as module
+
+    service = registry.get_service("events", None)
+    handle = service.query_metrics(
+        MetricQuery(metrics=["event_count"], grain="month")
+    ).handle_id
+    base = _save_chart(service, handle, "Base")
+    store = InMemoryStore()
+    thread_id = "t-which"
+    question = HumanMessage("go", id="q1")
+    runtime = SimpleNamespace(
+        store=store, context=CTX, config={"configurable": {"thread_id": thread_id}}
+    )
+    monkeypatch.setattr(
+        ChartStore, "get",
+        lambda self, _id: SimpleNamespace(spec=SimpleNamespace(kind=shown, title="Base")),
+    )
+    monkeypatch.setattr(module, "chart_handles", lambda spec: [handle])
+    middleware = module.ChartVersions()
+
+    async def scenario():
+        await add_version(store, thread_id, chart=base, revises=None, by="agent")
+        messages = [question]
+        await middleware._with_notes(
+            SimpleNamespace(messages=messages, state={"messages": messages}, runtime=runtime)
+        )
+        ask = SimpleNamespace(
+            tool_call=call(tool, {"title": "New", "data": {"d": handle}}, "a"),
+            state={"messages": messages},
+            runtime=runtime,
+        )
+        return await middleware._ask_revises(ask, thread_id)
+
+    assert (asyncio.run(scenario()) is not None) is asked
 
 
 class PausedSelectionStore(InMemoryStore):
@@ -1463,8 +1773,10 @@ def test_note_kind_cut_and_store_marker(monkeypatch):
             state={"messages": [HumanMessage("q")]},
             runtime=runtime,
         )
-        note = await mw._note(request)
-        assert note is not None
+        found = await mw._note(request)
+        assert found is not None
+        note, roots = found
+        assert roots == {chart.chart_id}
         assert "data from the Store" in note.content
         line = next(
             line
@@ -1472,7 +1784,7 @@ def test_note_kind_cut_and_store_marker(monkeypatch):
             if line.startswith("- root ") and chart.chart_id in line
         )
         kind_json = line.split("kind ", 1)[1].split("; title ", 1)[0]
-        assert len(json.loads(kind_json)) == 40
+        assert len(json.loads(kind_json)) == 80
 
     asyncio.run(scenario())
     del _InMemoryStore
