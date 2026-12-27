@@ -58,9 +58,20 @@ def test_artifacts_in_order_distinct():
             status="success",
             artifact={"chart_id": "c_2222222222", "kind": "kpi", "handles": ["r_1111111111"]},
         ),
+        ToolMessage(
+            content="table c_3333333333 queued",
+            name="make_table",
+            tool_call_id="m5",
+            status="success",
+            artifact={"chart_id": "c_3333333333", "kind": "table", "handles": ["r_1111111111"]},
+        ),
         AIMessage("Done."),
     ]
-    assert collect_artifacts(messages) == ["c_1111111111", "c_2222222222"]
+    assert collect_artifacts(messages) == [
+        "c_1111111111",
+        "c_2222222222",
+        "c_3333333333",
+    ]
 
 
 def test_answer_attaches_dropped_chart():
@@ -218,6 +229,44 @@ def test_charts_kept_when_no_draft():
     assert out["draft"] is None
     assert out["answer"].verification.reason == "no structured answer"
     assert out["answer"].charts == [expected_id]
+
+
+def test_answer_attaches_make_table_id():
+    """Fix round 1 C1: a make_table id is kept in Answer.charts like a make_chart id."""
+
+    def make_table_step(messages):
+        hid = handles_in(messages)[-1]
+        return tool_turn(
+            call("make_table", {"handle": hid, "title": "Event rows"}, "mt1")
+        )
+
+    def answer_dropping_table(messages):
+        hid = handles_in(messages)[-1]
+        n = int(total(hid))
+        text = f"There were {n:,} events."
+        turn = answer_turn(
+            text,
+            [{"text": text, "type": "descriptive", "values": [n], "handles": [hid]}],
+        )
+        turn.tool_calls[0]["args"]["charts"] = []
+        return turn
+
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("query_metrics", COUNT, "q1")),
+            make_table_step,
+            answer_dropping_table,
+        ]
+    )
+    out = run(model, [HumanMessage("show me the rows")])
+    table_msgs = [
+        m for m in out["messages"] if isinstance(m, ToolMessage) and m.name == "make_table"
+    ]
+    assert len(table_msgs) == 1
+    expected_id = table_msgs[0].artifact["chart_id"]
+    assert out["answer"].verification.label == "verified", out["answer"].verification
+    assert out["answer"].charts == [expected_id]
+    assert out["messages"][-1].additional_kwargs["analyst_answer"]["charts"] == [expected_id]
 
 
 def test_worker_charts_line_last_and_markdown_forms():

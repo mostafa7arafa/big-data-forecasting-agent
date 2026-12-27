@@ -29,6 +29,7 @@ from langgraph.types import Command
 from analyst.state import merge_dedupe_cache
 from analyst.tools import _common as _tool_common
 from analyst.turns import message_text, turn_start_index
+from analyst.verify.artifacts import ARTIFACT_TOOLS
 
 __all__ = [
     "DEDUPE_TOOLS",
@@ -40,8 +41,8 @@ __all__ = [
 
 #: Read-only data tools whose successful results are deduplicated within a turn.
 DEDUPE_TOOLS: frozenset[str] = frozenset(
-    {"describe", "read_knowledge", "query_metrics", "make_chart"}
-)
+    {"describe", "read_knowledge", "query_metrics"}
+) | ARTIFACT_TOOLS
 
 
 def _normalize_cutoff(cutoff: date | str | None) -> str | None:

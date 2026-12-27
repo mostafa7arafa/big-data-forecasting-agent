@@ -186,6 +186,11 @@ def test_prompt_has_core_workflow():
     assert "placeholder categories" in lower
     assert "unknown" in lower and "not applicable" in lower
     assert "several measures" in lower and "several charts" in lower
+    assert (
+        "When the user wants to see rows, call `make_table` on the handle; "
+        "never type a data table into the narrative."
+    ) in prompt
+    assert "- List the chart ids `make_chart` and `make_table` returned in `charts`." in prompt
 
 
 def test_simple_lookup_reads_no_skill():

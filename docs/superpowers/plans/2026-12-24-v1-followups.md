@@ -61,6 +61,7 @@ The first version checked which keys a spec used, but not their values. My probe
 - **V1-R16: refused with a hint instead of guessed:** a plain number (a year, for example) used as a date, and a text date that was changed inside the chart and then used as a date.
 - **V1-R18: a filter by time unit** takes year, month, yearmonth, quarter, date and day. Other units are refused with a hint to use a date range.
 - **V1-R19: ordered colours** are spread by the number of values, and more groups than colours gives a warning.
+- **V1-R20: impossible dates are refused when a result is stored.** Infinity and years outside 1 to 9999 (for times with a zone, one day less at each end) give an error that names the column and says to filter or cast, as intervals already do. Showing them produced wrong dates that looked real.
 - **V1-R17: joins on a date** use a hidden text copy of the key on both sides.
 
 ### Known limits from Task 3
@@ -77,4 +78,5 @@ From the last review of Task 3, none of them blocking; to do with the chart tool
 - The warning about too many colour groups is wrong for binned colours and for a field filtered to a few values.
 - A copied date without a type on the x axis is refused as "draws no data".
 - Five or six ordered values are hard to tell apart as lines.
+- A `TIMESTAMP WITH TIME ZONE` column is shown in the server's zone, because the engine never sets one. Found in Task 4, older than V1. The dataset's own times have no zone, so only a query that casts to one is affected.
 - `width: "container"` is refused late with a poor hint, `tickCount: "month"` is refused, and sorting by a count needs a field.

@@ -162,6 +162,15 @@ class SmallMultiplesChart(BaseModel):
         return self
 
 
+class TableChart(BaseModel):
+    model_config = _EXTRA_FORBID
+
+    kind: Literal["table"] = "table"
+    title: str = Field(min_length=1, max_length=120)
+    handle: str
+    columns: list[str] | None = None
+
+
 BuiltinChartSpec = Annotated[
     LineChart
     | AreaChart
@@ -189,6 +198,7 @@ ChartSpec = Annotated[
     | ScatterChart
     | KpiChart
     | SmallMultiplesChart
+    | TableChart
     | CustomChart,
     Field(discriminator="kind"),
 ]
@@ -215,6 +225,8 @@ def chart_handles(spec: ChartSpec) -> list[str]:
     elif isinstance(spec, KpiChart):
         add(spec.handle)
         add(spec.trend_handle)
+    elif isinstance(spec, TableChart):
+        add(spec.handle)
     elif isinstance(spec, SmallMultiplesChart):
         inner = spec.inner
         if inner.kind == "line" or inner.kind == "bar" or inner.kind == "area":

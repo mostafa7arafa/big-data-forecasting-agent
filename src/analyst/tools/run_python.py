@@ -163,6 +163,10 @@ def _ingest(
                 )
             finally:
                 frame.path.unlink(missing_ok=True)
+        except InvalidRequestError as exc:  # refused by the store: say how to fix it
+            hint = f" (hint: {exc.hint})" if exc.hint else ""
+            lines.append(f"note: saved frame {frame.name!r} was refused: {exc.message}{hint}")
+            continue
         except Exception as exc:  # noqa: BLE001 - a bad frame must not lose the rest
             lines.append(
                 f"note: saved frame {frame.name!r} could not be read ({type(exc).__name__})"

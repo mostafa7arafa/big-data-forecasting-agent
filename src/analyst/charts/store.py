@@ -160,5 +160,5 @@ def _chart_id(spec: ChartSpec, *, dataset: str, cutoff: date | None) -> str:
 def _unknown_chart(chart_id: str) -> UnknownNameError:
     return UnknownNameError(
         f"unknown chart {chart_id}",
-        hint="use a chart id returned by make_chart",
+        hint="use a chart id returned by make_chart or make_table",
     )

@@ -6,6 +6,7 @@ import math
 import os
 import re
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -160,11 +161,24 @@ class ResultStore:
     ) -> SummaryCard:
         """Persist a result; ``index=False`` keeps it out of lookup() (no caching)."""
         meta = meta or {}
+        names = table.schema.names
+        duplicate = next((name for name in names if names.count(name) > 1), None)
+        if duplicate is not None:
+            raise InvalidRequestError(
+                f"result columns must have unique names; duplicate {duplicate!r}",
+                hint="alias duplicate columns in the query",
+            )
         intervals = [f.name for f in table.schema if _has_interval(f.type)]
         if intervals:  # Parquet cannot store intervals (DuckDB INTERVAL)
             raise InvalidRequestError(
                 f"column {intervals[0]!r} is an interval, which results cannot store",
                 hint=INTERVAL_HINT,
+            )
+        bad_temporal = _bad_temporal_column(table)
+        if bad_temporal is not None:
+            raise InvalidRequestError(
+                f"column {bad_temporal!r} has a date or timestamp outside the years 1 to 9999",
+                hint="filter those rows out or cast the column to text",
             )
         handle_id = _make_handle(source, produced_by, meta)
         card = _build_card(
@@ -339,6 +353,75 @@ def _has_interval(dtype: pa.DataType) -> bool:
     if pa.types.is_interval(dtype):
         return True
     return any(_has_interval(dtype.field(i).type) for i in range(dtype.num_fields))
+
+
+_EPOCH = datetime(1970, 1, 1)
+_DAY_SECONDS = 86_400
+_TIMESTAMP_SCALE = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}
+
+
+#: 0001-01-01 and 10000-01-01 (exclusive), in days since the epoch.
+_FIRST_DAY = (datetime(1, 1, 1) - _EPOCH).days
+_END_DAY = (datetime(9999, 12, 31) - _EPOCH).days + 1
+
+
+def _temporal_bounds(dtype: pa.DataType) -> tuple[int, int] | None:
+    """Numeric [lower, upper) bounds of the years 1 to 9999 in the type's own unit.
+
+    Values with a time zone are stored in UTC and shown in their zone, so they
+    keep one day of room at both ends. 9999-12-31 without a zone is a common
+    "no end date" value and is fine.
+    """
+    if pa.types.is_date32(dtype):
+        return _FIRST_DAY, _END_DAY
+    if pa.types.is_date64(dtype):
+        return _FIRST_DAY * _DAY_SECONDS * 1_000, _END_DAY * _DAY_SECONDS * 1_000
+    if pa.types.is_timestamp(dtype):
+        room = 0 if dtype.tz is None else 1
+        scale = _DAY_SECONDS * _TIMESTAMP_SCALE[dtype.unit]
+        return (_FIRST_DAY + room) * scale, (_END_DAY - room) * scale
+    return None
+
+
+def _bad_temporal_path(column, dtype: pa.DataType, path: str) -> str | None:
+    if pa.types.is_dictionary(dtype):
+        expanded = pc.cast(column, dtype.value_type)
+        return _bad_temporal_path(expanded, dtype.value_type, path)
+    bounds = _temporal_bounds(dtype)
+    if bounds is not None:
+        lower, upper = bounds
+        extremes = pc.min_max(column)
+        low, high = extremes["min"], extremes["max"]
+        if not low.is_valid:
+            return None
+        raw_type = pa.int32() if pa.types.is_date32(dtype) else pa.int64()
+        if low.cast(raw_type).as_py() < lower or high.cast(raw_type).as_py() >= upper:
+            return path
+        return None
+    if pa.types.is_list(dtype) or pa.types.is_large_list(dtype) or pa.types.is_fixed_size_list(dtype):
+        flat = pc.list_flatten(column)
+        return _bad_temporal_path(flat, dtype.value_type, f"{path}[]")
+    if pa.types.is_map(dtype):
+        entry_type = pa.struct([("key", dtype.key_type), ("value", dtype.item_type)])
+        as_list = pc.cast(column, pa.list_(entry_type))
+        return _bad_temporal_path(as_list, pa.list_(entry_type), path)
+    if pa.types.is_struct(dtype):
+        for index, child_field in enumerate(dtype):
+            child = pc.struct_field(column, index)
+            bad = _bad_temporal_path(child, child_field.type, f"{path}.{child_field.name}")
+            if bad is not None:
+                return bad
+        return None
+    return None
+
+
+def _bad_temporal_column(table: pa.Table) -> str | None:
+    for field in table.schema:
+        column = table.column(field.name)
+        bad = _bad_temporal_path(column, field.type, field.name)
+        if bad is not None:
+            return bad
+    return None
 
 
 def _type_key(type_str: str) -> str:

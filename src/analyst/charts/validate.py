@@ -17,8 +17,10 @@ from analyst.charts.spec import (
     MapChart,
     ScatterChart,
     SmallMultiplesChart,
+    TableChart,
     chart_handles,
 )
+from analyst.charts.tables import resolve_columns
 from analyst.data.dataset import GeometrySpec
 from analyst.data.results import (
     INTERVAL_HINT,
@@ -112,6 +114,9 @@ def validate_spec(
             _require_numeric(trend_card, spec.trend_handle, spec.trend_y, role="trend_y")  # type: ignore[arg-type]
     elif isinstance(spec, SmallMultiplesChart):
         _validate_inner(spec.inner, store, facet=spec.facet)
+    elif isinstance(spec, TableChart):
+        card = _require_handle(store, spec.handle)
+        resolve_columns(_column_names(card), spec)
 
 
 def _validate_inner(

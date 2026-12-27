@@ -175,8 +175,9 @@ def test_store_rejects_bad_ids(tmp_path):
     only_file = charts_dir / f"{stored.chart_id}.json"
 
     for bad in ("../x", "c_ZZ", "c_" + "a" * 11):
-        with pytest.raises(UnknownNameError):
+        with pytest.raises(UnknownNameError) as exc:
             store.get(bad)
+        assert "make_table" in exc.value.hint
         with pytest.raises(UnknownNameError):
             store.exists(bad)
     assert list(charts_dir.iterdir()) == [only_file]

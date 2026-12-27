@@ -10,7 +10,10 @@ from langchain_core.messages import BaseMessage, ToolMessage
 from analyst.background import message_field, worker_report
 from analyst.charts.store import CHART_ID_RE, ChartStore
 
-__all__ = ["collect_artifacts"]
+__all__ = ["ARTIFACT_TOOLS", "collect_artifacts"]
+
+#: Tools that return a stored chart/table id as their artifact.
+ARTIFACT_TOOLS: frozenset[str] = frozenset({"make_chart", "make_table"})
 
 _CHARTS_LINE = re.compile(
     r"^\s*(?:[-*]\s+)?(?:\*\*)?charts(?:\*\*)?:(?:\*\*)?\s*(.+?)\s*$",
@@ -34,7 +37,7 @@ def _valid_chart_id(cid: str, charts: ChartStore | None) -> bool:
 def collect_artifacts(
     messages: Sequence[BaseMessage], charts: ChartStore | None = None
 ) -> list[str]:
-    """Distinct chart/table ids from successful ``make_chart`` calls and worker reports.
+    """Distinct chart/table ids from successful artifact tools and worker reports.
 
     Worker ``charts:`` lines are accepted only when ``charts`` is provided and
     each id matches :data:`CHART_ID_RE` and exists in ``charts``.
@@ -48,7 +51,7 @@ def collect_artifacts(
             out.append(aid)
 
     for message in messages:
-        if _is_tool_message(message) and message_field(message, "name") == "make_chart":
+        if _is_tool_message(message) and message_field(message, "name") in ARTIFACT_TOOLS:
             if message_field(message, "status") == "error":
                 continue
             artifact = message_field(message, "artifact")

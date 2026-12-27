@@ -33,8 +33,10 @@ from analyst.charts.spec import (
     MapChart,
     ScatterChart,
     SmallMultiplesChart,
+    TableChart,
 )
 from analyst.charts.store import StoredChart
+from analyst.charts.tables import build_table_data
 from analyst.charts.theme import prepare_dates, resolve_theme
 from analyst.data.dataset import GeometrySpec, contained_geometry_path
 from analyst.data.results import ResultStore
@@ -80,11 +82,26 @@ def build_payload(
     x_to: datetime | None = None,
     geometries: Mapping[str, GeometrySpec] | None = None,
     geometry_dir: Path | None = None,
+    page: int = 0,
+    sort: str | None = None,
+    desc: bool = False,
+    units: Mapping[str, str] | None = None,
 ) -> dict:
     ctx = _Ctx(store, max(MIN_WIDTH, min(MAX_WIDTH, int(width))), x_from, x_to)
     spec = stored.spec
-    data = _build_data(spec, ctx, geometries, geometry_dir)
-    downsampled = {"from": ctx.n_from, "to": ctx.n_to} if ctx.n_to < ctx.n_from else None
+    if isinstance(spec, TableChart):
+        data = build_table_data(
+            store.load(spec.handle),
+            spec,
+            units=units or {},
+            page=page,
+            sort=sort,
+            desc=desc,
+        )
+        downsampled = None
+    else:
+        data = _build_data(spec, ctx, geometries, geometry_dir)
+        downsampled = {"from": ctx.n_from, "to": ctx.n_to} if ctx.n_to < ctx.n_from else None
     return {
         "version": PAYLOAD_VERSION,
         "chart_id": stored.chart_id,

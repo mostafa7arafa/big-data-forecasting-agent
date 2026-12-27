@@ -13,6 +13,7 @@ from analyst.tools import (
     describe,
     forecast,
     make_chart,
+    make_table,
     query_metrics,
     read_knowledge,
     run_sql,
@@ -65,6 +66,7 @@ def test_tool_names():
         "describe",
         "forecast",
         "make_chart",
+        "make_table",
         "read_knowledge",
     ]
 
@@ -100,6 +102,27 @@ def test_run_sql_rejected_query_is_error_not_raise():
 def test_unknown_handle_is_tool_error():
     msg = invoke(describe, {"target": "r_0000000000"})
     assert msg.status == "error"
+
+
+def test_run_sql_refuses_infinite_dates_with_error_and_hint():
+    for expr, column in (
+        ("'infinity'::timestamp", "ts"),
+        ("'infinity'::date", "d"),
+    ):
+        msg = invoke(
+            run_sql,
+            {
+                "sql": f"SELECT {expr} AS {column} UNION ALL SELECT "
+                + ("TIMESTAMP '2024-01-01'" if column == "ts" else "DATE '2024-01-01'")
+            },
+        )
+        assert msg.status == "error", msg.content
+        assert msg.content.startswith("ERROR: ")
+        assert column in msg.content
+        assert "outside the years 1 to 9999" in msg.content
+        assert "HINT: " in msg.content
+        lower = msg.content.lower()
+        assert "filter" in lower and "cast" in lower and "text" in lower
 
 
 def test_describe_text_and_handle():
@@ -215,6 +238,60 @@ def test_make_chart_schema_is_openai_valid():
     assert len(branches) == 11
     for node in _array_nodes(schema):
         assert "items" in node and "prefixItems" not in node, node
+
+
+def test_make_table_returns_short_card_and_artifact():
+    handle = _handle()
+    service = registry.get_service("events", None)
+    card = service.store.card(handle)
+    msg = invoke(make_table, {"handle": handle, "title": "Monthly rows"})
+    assert msg.status == "success", msg.content
+    chart_id = msg.artifact["chart_id"]
+    assert set(msg.artifact) == {"chart_id", "kind", "handles"}
+    assert msg.artifact["kind"] == "table"
+    assert msg.artifact["handles"] == [handle]
+    stored = service.charts.get(chart_id)
+    assert stored.spec.kind == "table"
+    assert stored.spec.columns is None
+    assert msg.content.startswith(f"table {chart_id} queued")
+    assert "Monthly rows" in msg.content
+    assert f"{card.rows} rows" in msg.content
+    assert "period" in msg.content and "total_amount" in msg.content
+    assert len(msg.content) <= 500
+    assert "\n" not in msg.content and "|" not in msg.content
+
+
+def test_make_table_columns_and_errors():
+    handle = _handle()
+    msg = invoke(
+        make_table,
+        {"handle": handle, "title": "Amounts", "columns": ["total_amount"]},
+    )
+    assert msg.status == "success", msg.content
+    service = registry.get_service("events", None)
+    stored = service.charts.get(msg.artifact["chart_id"])
+    assert stored.spec.columns == ["total_amount"]
+    assert "total_amount" in msg.content and "period" not in msg.content
+
+    bad = invoke(make_table, {"handle": handle, "title": "T", "columns": ["nope"]})
+    assert bad.status == "error"
+    assert "nope" in bad.content and "period" in bad.content and "HINT" in bad.content
+
+    empty = invoke(make_table, {"handle": handle, "title": "T", "columns": []})
+    assert empty.status == "error" and "empty" in empty.content.lower()
+
+    duplicate = invoke(
+        make_table,
+        {"handle": handle, "title": "T", "columns": ["period", "period"]},
+    )
+    assert duplicate.status == "error"
+    assert "duplicate" in duplicate.content.lower()
+
+    unknown = invoke(make_table, {"handle": "r_0000000000", "title": "T"})
+    assert unknown.status == "error"
+
+    too_long = invoke(make_table, {"handle": handle, "title": "x" * 121})
+    assert too_long.status == "error" and "title" in too_long.content.lower()
 
 
 def test_read_knowledge_respects_cutoff():
