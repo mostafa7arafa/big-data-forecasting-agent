@@ -1,6 +1,6 @@
 // HTTP client for the backend's /meta, /charts, /geo, /feedback and /threads routes.
 
-import { parsePayload, type ChartPayload, type RevealPayload } from "./payload";
+import { PayloadError, parsePayload, type ChartPayload, type RevealPayload, type TablePayload } from "./payload";
 
 export class ApiError extends Error {
   constructor(
@@ -98,6 +98,33 @@ export function api(baseUrl: string) {
       if (opts.from) q.set("from", opts.from);
       if (opts.to) q.set("to", opts.to);
       return parsePayload(await getJson(`/charts/${enc(dataset)}/${enc(segment)}/${enc(id)}?${q}`));
+    },
+    async table(
+      dataset: string,
+      segment: string,
+      id: string,
+      opts: { page: number; sort?: string; desc?: boolean },
+    ): Promise<TablePayload> {
+      const q = new URLSearchParams({ page: String(opts.page) });
+      if (opts.sort) {
+        q.set("sort", opts.sort);
+        if (opts.desc !== undefined) q.set("desc", String(opts.desc));
+      }
+      const p = parsePayload(await getJson(`/charts/${enc(dataset)}/${enc(segment)}/${enc(id)}?${q}`));
+      if (p.kind !== "table") throw new PayloadError(`expected table payload, got ${p.kind}`);
+      return p;
+    },
+    csvUrl(
+      dataset: string,
+      segment: string,
+      id: string,
+      opts?: { sort?: string; desc?: boolean },
+    ): string {
+      const path = `${base}/charts/${enc(dataset)}/${enc(segment)}/${enc(id)}/csv`;
+      if (!opts?.sort) return path;
+      const q = new URLSearchParams({ sort: opts.sort });
+      if (opts.desc !== undefined) q.set("desc", String(opts.desc));
+      return `${path}?${q}`;
     },
     reveal: (dataset: string, segment: string, id: string) =>
       getJson(`/charts/${enc(dataset)}/${enc(segment)}/${enc(id)}/reveal`) as Promise<RevealPayload>,

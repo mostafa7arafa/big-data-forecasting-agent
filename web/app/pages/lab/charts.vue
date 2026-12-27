@@ -113,6 +113,12 @@ const views = computed(() => {
           <span class="lab-charts__kind">{{ k }}</span>
           <ChartCard :payload="views.fixtures[k]" />
         </div>
+
+        <h2 class="lab-charts__theme">Tables</h2>
+        <div class="lab-charts__frame" data-kind="table">
+          <span class="lab-charts__kind">table</span>
+          <ChartCard :payload="views.fixtures.table" />
+        </div>
       </section>
     </div>
   </main>
@@ -129,6 +135,11 @@ const views = computed(() => {
 .lab-charts__head p { color: var(--ink-2); }
 .lab-charts__label { color: var(--ink); font-weight: 600; }
 .lab-charts__themes { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 0; }
+@media (max-width: 500px) {
+  .lab-charts { padding: 12px; }
+  .lab-charts__themes { grid-template-columns: minmax(0, 1fr); }
+  .lab-charts__sheet { padding: 14px 12px; }
+}
 .lab-charts__sheet {
   display: flex;
   flex-direction: column;

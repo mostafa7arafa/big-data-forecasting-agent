@@ -22,8 +22,9 @@
 import { onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import Line from "../../components/charts/renderers/Line.vue";
 import ForecastFan from "../../components/charts/renderers/ForecastFan.vue";
+import TableChart from "../../components/charts/renderers/Table.vue";
 import ChartCard from "../../components/charts/ChartCard.vue";
-import type { FanData, LineData } from "../../lib/payload";
+import type { FanData, LineData, TableCell, TableData } from "../../lib/payload";
 import { rememberGeometry } from "../../lib/geo";
 
 interface FrameStats {
@@ -55,9 +56,19 @@ const labEnabled = Boolean(useRuntimeConfig().public.lab);
 const route = useRoute();
 const threadParam = Number(route.query.thread ?? NaN);
 const threadCount = Number.isFinite(threadParam) && threadParam > 0 ? Math.min(200, Math.floor(threadParam)) : 0;
-const rendererKind = route.query.renderer === "fan" ? "fan" : "line";
-const pointsParam = Number(route.query.points ?? 100_000);
+const rendererKind =
+  route.query.renderer === "fan"
+    ? "fan"
+    : route.query.renderer === "table"
+      ? "table"
+      : route.query.renderer === "table-live"
+        ? "table-live"
+        : "line";
+const tallMode = route.query.tall === "1";
+const pointsParam = Number(route.query.points ?? route.query.rows ?? 100_000);
 const pointCount = Number.isFinite(pointsParam) && pointsParam >= 2 ? Math.floor(pointsParam) : 100_000;
+const colsParam = Number(route.query.cols ?? 5);
+const colCount = Number.isFinite(colsParam) && colsParam >= 1 ? Math.min(120, Math.floor(colsParam)) : 5;
 
 const HEIGHT = 360;
 const START_MS = Date.UTC(2023, 10, 14, 22, 13, 0); // fixed origin so runs are identical
@@ -127,9 +138,52 @@ function fanPayload(n: number): FanData {
   } as unknown as FanData;
 }
 
+function tablePayload(n: number, cols = 5): TableData {
+  const next = rng(20261224);
+  if (cols > 5) {
+    const columns = Array.from({ length: cols }, (_, c) => ({
+      name: `c_${c}`,
+      type: "number" as const,
+      unit: null,
+    }));
+    const rows = new Array<TableCell[]>(n);
+    for (let i = 0; i < n; i++) {
+      const row = new Array<TableCell>(cols);
+      for (let c = 0; c < cols; c++) row[c] = Math.round((i * 1.5 + c + next()) * 100) / 100;
+      rows[i] = row;
+    }
+    return { columns, rows, page: 0, page_size: n, total: n, shown: n };
+  }
+  const rows = new Array<TableCell[]>(n);
+  for (let i = 0; i < n; i++) {
+    rows[i] = [
+      2023 + (i % 4),
+      `Regional Station Corridor Segment ${i + 1}`,
+      iso(START_MS + i * STEP_MS).slice(0, 10),
+      Math.round(next() * 2_500_000 * 100) / 100,
+      i % 5 !== 0,
+    ];
+  }
+  return {
+    columns: [
+      { name: "year", type: "integer", unit: null },
+      { name: "station", type: "text", unit: null },
+      { name: "date", type: "date", unit: null },
+      { name: "revenue", type: "number", unit: "USD" },
+      { name: "ok", type: "boolean", unit: null },
+    ],
+    rows,
+    page: 0,
+    page_size: n,
+    total: n,
+    shown: n,
+  };
+}
+
 // --- renderer modes -------------------------------------------------------------
 const lineData = shallowRef<LineData | null>(null);
 const fanData = shallowRef<FanData | null>(null);
+const tableData = shallowRef<TableData | null>(null);
 const host = ref<HTMLDivElement | null>(null);
 const status = ref("rendering…");
 
@@ -164,7 +218,12 @@ function onDrawn(): void {
 
 async function runRenderer(): Promise<void> {
   const g0 = performance.now();
-  const payload = rendererKind === "fan" ? fanPayload(pointCount) : linePayload(pointCount);
+  const payload =
+    rendererKind === "fan"
+      ? fanPayload(pointCount)
+      : rendererKind === "table"
+        ? tablePayload(pointCount, colCount)
+        : linePayload(pointCount);
   const genMs = performance.now() - g0;
   const record: PerfRecord = {
     renderer: rendererKind,
@@ -193,6 +252,7 @@ async function runRenderer(): Promise<void> {
   const drawn = new Promise<number>((r) => (firstDraw = r));
   const t0 = performance.now();
   if (rendererKind === "fan") fanData.value = payload as FanData;
+  else if (rendererKind === "table") tableData.value = payload as TableData;
   else lineData.value = payload as LineData;
   record.renderMs = (await drawn) - t0;
   record.ready = true;
@@ -235,7 +295,7 @@ async function runThread(): Promise<void> {
 onMounted(() => {
   if (!labEnabled) return;
   if (threadCount) void runThread();
-  else void runRenderer();
+  else if (rendererKind !== "table-live") void runRenderer();
 });
 
 onBeforeUnmount(() => {
@@ -259,12 +319,20 @@ onBeforeUnmount(() => {
       </div>
     </div>
   </main>
+  <main v-else-if="labEnabled && rendererKind === 'table-live'" class="lab-perf" :class="{ 'lab-perf--tall': tallMode }">
+    <h1>Live table harness</h1>
+    <p class="label">illustrative data — served through ChartCard and Table</p>
+    <div class="lab-live-card" data-testid="live-table-host">
+      <ChartCard dataset="demo" segment="full" chart-id="c_live" kind="table" api-url="" />
+    </div>
+  </main>
   <main v-else-if="labEnabled" class="lab-perf">
     <h1>Renderer perf</h1>
     <p class="label">illustrative data — a seeded random walk generated in the browser</p>
     <div ref="host" class="chart-host" data-testid="chart-host">
       <Line v-if="lineData" :data="lineData" :height="HEIGHT" zoomable @drawn="onDrawn" />
       <ForecastFan v-else-if="fanData" :data="fanData" :height="HEIGHT" @drawn="onDrawn" />
+      <TableChart v-else-if="tableData" :data="tableData" title="Perf table" @drawn="onDrawn" />
     </div>
     <p class="status" data-testid="status">{{ status }}</p>
   </main>
@@ -281,6 +349,13 @@ onBeforeUnmount(() => {
   padding: 24px;
   background: var(--paper);
   color: var(--ink);
+}
+.lab-perf--tall {
+  min-height: 8000px;
+}
+.lab-live-card {
+  width: min(560px, 100%);
+  min-width: 0;
 }
 .label {
   font-size: 12px;

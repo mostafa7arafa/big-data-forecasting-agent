@@ -383,6 +383,18 @@ def test_custom_payload_fixtures_match_code(tmp_path):
         assert path.read_text(encoding="utf-8") == text, name
 
 
+def test_table_payload_fixture_matches_code(tmp_path):
+    from tests.unit.custom_chart_fixtures import build_table_fixture_text
+
+    store = ResultStore(tmp_path / "table_g")
+    text = build_table_fixture_text(store)
+    path = FIXTURES / "table.json"
+    if os.environ.get("UPDATE_FIXTURES"):
+        path.write_text(text, encoding="utf-8")
+    assert path.is_file(), "table.json"
+    assert path.read_text(encoding="utf-8") == text, "table.json"
+
+
 def test_payloads_match_golden_fixtures(tmp_path):
     store = ResultStore(tmp_path / "g")
     ds = pd.date_range("2024-01-01", periods=6, freq="D")

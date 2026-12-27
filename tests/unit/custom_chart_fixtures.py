@@ -10,7 +10,9 @@ import pyarrow as pa
 
 from analyst.charts.custom import CustomChart, validate_custom
 from analyst.charts.payload import build_payload
+from analyst.charts.spec import TableChart
 from analyst.charts.store import StoredChart
+from analyst.charts.validate import validate_spec
 from analyst.data.results import ResultStore
 
 _MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -211,3 +213,93 @@ def build_custom_fixture_texts(store: ResultStore) -> dict[str, str]:
         payload: dict[str, Any] = build_payload(stored, store, width=1200)
         texts[name] = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
     return texts
+
+
+def table_chart_spec(store: ResultStore) -> TableChart:
+    """Create a validated TableChart over realistic made-up rows."""
+    table = pa.table(
+        {
+            "year": pa.array(
+                [2024, 2024, 2025, 2025, 2025, 2025, 2026, 2026, 2026, 2026],
+                type=pa.int64(),
+            ),
+            "station": pa.array(
+                [
+                    "Northbound Regional Distribution Hub — Bay 14",
+                    "Westside Transfer Depot",
+                    "Central Rail Interchange Terminal Building 08",
+                    "",
+                    "Harbor Freight Annex",
+                    None,
+                    "South Corridor Cold-Storage Facility Section B",
+                    "East Valley Logistics Yard",
+                    "Midtown Parcel Sorting Center",
+                    "Airport Cargo Perimeter Gate 3",
+                ],
+                type=pa.string(),
+            ),
+            "date": pa.array(
+                [
+                    date(2024, 3, 15),
+                    date(2024, 9, 30),
+                    date(2025, 1, 10),
+                    date(2025, 4, 22),
+                    date(2025, 7, 19),
+                    date(2025, 11, 5),
+                    date(2026, 1, 18),
+                    date(2026, 3, 2),
+                    date(2026, 5, 14),
+                    date(2026, 6, 28),
+                ],
+                type=pa.date32(),
+            ),
+            "revenue": pa.array(
+                [
+                    2_500_000.5,
+                    1_842_310.0,
+                    945_120.75,
+                    123_456.7891234,
+                    None,
+                    612_040.2,
+                    2_104_890.0,
+                    87_654.321,
+                    1_420_000.0,
+                    315_900.125,
+                ],
+                type=pa.float64(),
+            ),
+            "ok": pa.array(
+                [True, True, False, True, None, True, True, False, True, True],
+                type=pa.bool_(),
+            ),
+        }
+    )
+    handle = _save(store, table, "table_demo")
+    return TableChart(
+        title="Facility revenue summary",
+        handle=handle,
+        columns=None,
+    )
+
+
+def build_table_fixture_text(store: ResultStore) -> str:
+    """Return the golden table payload file as text, after real validation and payload building."""
+    spec = table_chart_spec(store)
+    validate_spec(spec, store, {})
+    stored = StoredChart(
+        chart_id="c_0123456789",
+        dataset="demo",
+        cutoff=date(2026, 6, 30),
+        spec=spec,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    payload: dict[str, Any] = build_payload(
+        stored,
+        store,
+        width=1200,
+        page=0,
+        sort=None,
+        desc=False,
+        units={"revenue": "USD"},
+    )
+    return json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"

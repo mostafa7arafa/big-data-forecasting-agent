@@ -44,6 +44,7 @@ import Heatmap from "./renderers/Heatmap.vue";
 import MapChart from "./renderers/Map.vue";
 import Scatter from "./renderers/Scatter.vue";
 import Custom from "./renderers/Custom.vue";
+import TableChart from "./renderers/Table.vue";
 
 type HistogramData = Extract<ChartPayload, { kind: "histogram" }>["data"];
 type BoxData = Extract<ChartPayload, { kind: "box" }>["data"];
@@ -85,7 +86,7 @@ const p = computed(() => chart.payload.value);
 
 const IMPLEMENTED = new Set([
   "line", "area", "forecast_fan", "small_multiples", "kpi",
-  "bar", "histogram", "box", "heatmap", "map", "scatter", "custom",
+  "bar", "histogram", "box", "heatmap", "map", "scatter", "custom", "table",
 ]);
 const drawn = ref(false);
 const renderFailure = ref<ChartError | null>(null);
@@ -94,7 +95,7 @@ const cardState = computed(() => (renderFailure.value ? "error" : chart.state.va
 const memory = new Map<string, unknown>();
 provide(CHART_MEMORY, memory);
 const plotBox = ref<HTMLElement | null>(null);
-const freeze = useFreeze(plotBox, () => chart.state.value === "ready" && drawn.value);
+const freeze = useFreeze(plotBox, () => chart.state.value === "ready" && drawn.value && p.value?.kind !== "table");
 const theme = useTheme();
 let offTheme: (() => void) | null = null;
 const frozen = computed(() => freeze.frozen.value);
@@ -134,6 +135,7 @@ const meta = computed(() => {
 let ro: ResizeObserver | null = null;
 onMounted(() => {
   const measure = () => {
+    if (width.value !== null && (p.value?.kind === "table" || props.kind === "table")) return;
     const b = widthBucket(root.value?.clientWidth ?? 0);
     if (b !== width.value) width.value = b;
   };
@@ -287,6 +289,16 @@ const statements = computed<{ name: string | null; text: string }[]>(() => {
               :title="p.title"
               @drawn="onDrawn"
               @error="onCustomError"
+            />
+            <TableChart
+              v-else-if="p.kind === 'table'"
+              :data="p.data"
+              :title="p.title"
+              :dataset="fixture ? undefined : props.dataset"
+              :segment="fixture ? undefined : props.segment"
+              :chart-id="fixture ? undefined : props.chartId"
+              :api-url="fixture ? undefined : apiUrl"
+              @drawn="onDrawn"
             />
           </template>
           <template v-else>

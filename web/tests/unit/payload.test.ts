@@ -10,9 +10,9 @@ const load = (f: string) => JSON.parse(readFileSync(join(DIR, f), "utf8"));
 const kindOf = (f: string) => (f.startsWith("custom") ? "custom" : f.replace(".json", ""));
 
 describe("parsePayload", () => {
-  it("covers all 12 kinds across 14 fixtures", () => {
-    expect(new Set(files.map(kindOf)).size).toBe(12);
-    expect(files.length).toBe(14);
+  it("covers all 13 kinds across 15 fixtures", () => {
+    expect(new Set(files.map(kindOf)).size).toBe(13);
+    expect(files.length).toBe(15);
   });
 
   it.each(files)("parses %s", (f) => {
@@ -80,5 +80,49 @@ describe("parsePayload", () => {
     const hostile = load("custom.json");
     hostile.data.datasets.monthly[0].month = '<img src=x onerror="window.__hit=1">';
     expect(() => parsePayload(hostile)).not.toThrow();
+  });
+
+  it("checks the table payload form: columns, rows, page, page_size, total, shown", () => {
+    const base = () => ({
+      version: 1,
+      chart_id: "c_0123456789",
+      kind: "table",
+      dataset: "demo",
+      cutoff: null,
+      title: "Rows",
+      notes: [],
+      downsampled: null,
+      spec: { kind: "table", title: "Rows", handle: "r_1", columns: null },
+      data: {
+        columns: [
+          { name: "a", type: "text", unit: null },
+          { name: "b", type: "number", unit: "USD" },
+        ],
+        rows: [["x", 1.5]],
+        page: 0,
+        page_size: 1000,
+        total: 1,
+        shown: 1,
+      },
+    });
+    expect(parsePayload(base()).kind).toBe("table");
+
+    const cases: ((j: any) => void)[] = [
+      (j) => delete j.data.columns,
+      (j) => (j.data.columns = [{ name: 1, type: "text", unit: null }]),
+      (j) => (j.data.columns = [{ name: "a", type: "blob", unit: null }]),
+      (j) => (j.data.columns = [{ name: "a", type: "text", unit: 5 }]),
+      (j) => delete j.data.rows,
+      (j) => (j.data.rows = ["not-a-row"]),
+      (j) => (j.data.page = -1),
+      (j) => (j.data.page_size = 0),
+      (j) => (j.data.total = -1),
+      (j) => (j.data.shown = 5),
+    ];
+    for (const mutate of cases) {
+      const j = base();
+      mutate(j);
+      expect(() => parsePayload(j), mutate.toString()).toThrow(PayloadError);
+    }
   });
 });

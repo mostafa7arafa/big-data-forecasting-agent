@@ -29,6 +29,8 @@ export function isEmptyPayload(p: ChartPayload): boolean {
       return p.data.mode === "points" ? p.data.x.length === 0 : p.data.counts.length === 0;
     case "custom":
       return Object.values(p.data.datasets).every((rows) => rows.length === 0);
+    case "table":
+      return p.data.columns.length === 0;
   }
 }
 

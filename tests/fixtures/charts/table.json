@@ -1,0 +1,122 @@
+{
+  "chart_id": "c_0123456789",
+  "cutoff": "2026-06-30",
+  "data": {
+    "columns": [
+      {
+        "name": "year",
+        "type": "integer",
+        "unit": null
+      },
+      {
+        "name": "station",
+        "type": "text",
+        "unit": null
+      },
+      {
+        "name": "date",
+        "type": "date",
+        "unit": null
+      },
+      {
+        "name": "revenue",
+        "type": "number",
+        "unit": "USD"
+      },
+      {
+        "name": "ok",
+        "type": "boolean",
+        "unit": null
+      }
+    ],
+    "page": 0,
+    "page_size": 1000,
+    "rows": [
+      [
+        2024,
+        "Northbound Regional Distribution Hub \u2014 Bay 14",
+        "2024-03-15",
+        2500000.5,
+        true
+      ],
+      [
+        2024,
+        "Westside Transfer Depot",
+        "2024-09-30",
+        1842310.0,
+        true
+      ],
+      [
+        2025,
+        "Central Rail Interchange Terminal Building 08",
+        "2025-01-10",
+        945120.75,
+        false
+      ],
+      [
+        2025,
+        "",
+        "2025-04-22",
+        123456.7891234,
+        true
+      ],
+      [
+        2025,
+        "Harbor Freight Annex",
+        "2025-07-19",
+        null,
+        null
+      ],
+      [
+        2025,
+        null,
+        "2025-11-05",
+        612040.2,
+        true
+      ],
+      [
+        2026,
+        "South Corridor Cold-Storage Facility Section B",
+        "2026-01-18",
+        2104890.0,
+        true
+      ],
+      [
+        2026,
+        "East Valley Logistics Yard",
+        "2026-03-02",
+        87654.321,
+        false
+      ],
+      [
+        2026,
+        "Midtown Parcel Sorting Center",
+        "2026-05-14",
+        1420000.0,
+        true
+      ],
+      [
+        2026,
+        "Airport Cargo Perimeter Gate 3",
+        "2026-06-28",
+        315900.125,
+        true
+      ]
+    ],
+    "shown": 10,
+    "total": 10
+  },
+  "dataset": "demo",
+  "downsampled": null,
+  "kind": "table",
+  "notes": [],
+  "spec": {
+    "columns": null,
+    "handle": "r_9a8b54cfa1",
+    "kind": "table",
+    "title": "Facility revenue summary"
+  },
+  "switch": [],
+  "title": "Facility revenue summary",
+  "version": 1
+}

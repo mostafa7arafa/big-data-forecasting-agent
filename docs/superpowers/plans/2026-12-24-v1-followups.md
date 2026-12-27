@@ -140,8 +140,26 @@ Two more runs, each with the 25-bar chart and "the 12 busiest zones as horizonta
 - The largest allowed chart (4,000 x 4,000) at pixel ratio 2 takes about 256 MB for one canvas; freezing it blocked the page for 239 ms. Browsers with a smaller canvas limit were not tested.
 - A chart wider than its card scrolls sideways inside the card.
 
+## Rulings from Task 8: tables in the browser
+
+- **V1-R41: a number, a date or a boolean is never cut; only text may end in an ellipsis.** A cut "2,…" is a wrong value to the reader. A column is as wide as its widest value among all loaded rows, may grow when rows arrive, and never shrinks. The width comes from the shape of every value (digits, decimals, sign); picking a few likely candidates missed the widest one in 342 of 4,000 random columns.
+- **V1-R42: a number shown rounded (more than 6 decimals) has the value as sent in its title.** The CSV always holds every digit.
+- **V1-R43: a table far off screen keeps only its first page and loads back up to the remembered row.** The user's own scroll or sort stops that.
+- **V1-R44: the table code is part of the card's chunk** (24 kB gzip, under the 25 kB limit set for it).
+- `custom-night.png` was renewed: only its top pixel row differed, a light line caught by the scroll position.
+
+### Live check of Task 8 (2026-12-27)
+
+"Show me a table of daily trips and average total amount for every day since January 2023": 1,369 rows, sorted over both pages, no cut number, no sideways page scroll, CSV in the same order with the same rows, no console errors, $0.005. The answer was marked "not verified" for a true number: see V1-R45.
+
+### Known limits from Task 8
+
+- Sixty columns by 50,000 rows: longest frame 27 ms while scrolling; a new page of 1,000 rows costs about 50 ms for the widths (2 to 5 columns: a few ms).
+- The fan's pan-and-zoom budget (50 fps) fails while the laptop runs on battery at about 1.4 GHz, equally with and without the tables (three runs each). On mains power it passed at 60 fps.
+
 ## Open items
 
+- For the owner's review: averages in a table show up to six decimals, a different number in each row (30.58519 above 30.914222).
 - From the live check of Task 7, for the owner's review: monthly bars on a time axis come out very thin (a time unit with a band would widen them), and a custom chart has a hover box only when the agent asks for one.
 - Five or six ordered values are hard to tell apart as lines. For the owner's review.
 - "168 points" in a question does not exempt 168 in the answer's prose, unlike "25 zones". Older than V1; look at it before the eval of Task 10.

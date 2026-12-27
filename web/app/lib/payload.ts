@@ -42,6 +42,17 @@ export type CustomData = {
   views: Record<ThemeName, object>;
   datasets: Record<string, Record<string, unknown>[]>;
 };
+export type TableColumnType = "number" | "integer" | "date" | "text" | "boolean";
+export type TableColumn = { name: string; type: TableColumnType; unit: string | null };
+export type TableCell = string | number | boolean | null;
+export type TableData = {
+  columns: TableColumn[];
+  rows: TableCell[][];
+  page: number;
+  page_size: number;
+  total: number;
+  shown: number;
+};
 
 export type ChartBase = {
   version: 1;
@@ -85,9 +96,11 @@ export type ChartPayload = ChartBase &
         };
       }
     | { kind: "custom"; data: CustomData }
+    | { kind: "table"; data: TableData }
   );
 
 export type ChartKind = ChartPayload["kind"];
+export type TablePayload = Extract<ChartPayload, { kind: "table" }>;
 
 export type RevealPayload = {
   series: {
@@ -124,7 +137,40 @@ const REQUIRED: Record<string, string[]> = {
   kpi: [],
   small_multiples: ["facets"],
   custom: [],
+  table: ["columns", "rows"],
 };
+
+const TABLE_COL_TYPES = new Set<string>(["number", "integer", "date", "text", "boolean"]);
+
+const isNonNegInt = (v: unknown): v is number =>
+  typeof v === "number" && Number.isInteger(v) && v >= 0;
+
+function validateTableData(data: Record<string, unknown>): void {
+  const columns = data.columns as unknown[];
+  for (const col of columns) {
+    if (
+      !isObj(col) ||
+      typeof col.name !== "string" ||
+      typeof col.type !== "string" ||
+      !TABLE_COL_TYPES.has(col.type) ||
+      (col.unit !== null && typeof col.unit !== "string")
+    ) {
+      throw new PayloadError("table payload has invalid column metadata");
+    }
+  }
+  const rows = data.rows as unknown[];
+  if (!rows.every((r) => Array.isArray(r))) {
+    throw new PayloadError("table payload rows must be arrays");
+  }
+  if (!isNonNegInt(data.page)) throw new PayloadError("table payload has invalid data.page");
+  if (!isNonNegInt(data.page_size) || data.page_size < 1) {
+    throw new PayloadError("table payload has invalid data.page_size");
+  }
+  if (!isNonNegInt(data.total)) throw new PayloadError("table payload has invalid data.total");
+  if (!isNonNegInt(data.shown) || data.shown > data.total) {
+    throw new PayloadError("table payload has invalid data.shown");
+  }
+}
 
 const isCustomViews = (v: unknown): v is Record<ThemeName, object> =>
   isObj(v) && isObj(v.light) && isObj(v.night);
@@ -150,6 +196,9 @@ export function parsePayload(json: unknown): ChartPayload {
       throw new PayloadError("custom payload needs data.views.light and data.views.night objects");
     if (!isCustomDatasets(json.data.datasets))
       throw new PayloadError("custom payload needs data.datasets as an object of arrays");
+  }
+  if (kind === "table") {
+    validateTableData(json.data);
   }
   const ds = json.downsampled;
   const downsampled =
