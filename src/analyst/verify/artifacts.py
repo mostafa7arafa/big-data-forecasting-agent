@@ -12,8 +12,12 @@ from analyst.charts.store import CHART_ID_RE, ChartStore
 
 __all__ = ["ARTIFACT_TOOLS", "collect_artifacts"]
 
-#: Tools that return a stored chart/table id as their artifact.
-ARTIFACT_TOOLS: frozenset[str] = frozenset({"make_chart", "make_table"})
+#: Tools that return a stored chart/table id as their artifact. Kept separate
+#: from :data:`analyst.middleware.dedupe.DEDUPE_TOOLS`: ``select_chart_version``
+#: changes state and is never deduplicated.
+ARTIFACT_TOOLS: frozenset[str] = frozenset(
+    {"make_chart", "make_table", "select_chart_version"}
+)
 
 _CHARTS_LINE = re.compile(
     r"^\s*(?:[-*]\s+)?(?:\*\*)?charts(?:\*\*)?:(?:\*\*)?\s*(.+?)\s*$",
@@ -34,21 +38,31 @@ def _valid_chart_id(cid: str, charts: ChartStore | None) -> bool:
     return charts is None or charts.exists(cid)
 
 
+def _root_of(artifact: Mapping[str, object], chart_id: str) -> str:
+    """A chart's lineage root; older artifacts without ``root`` use their own id."""
+    root = artifact.get("root")
+    if isinstance(root, str) and CHART_ID_RE.fullmatch(root):
+        return root
+    return chart_id
+
+
 def collect_artifacts(
     messages: Sequence[BaseMessage], charts: ChartStore | None = None
 ) -> list[str]:
-    """Distinct chart/table ids from successful artifact tools and worker reports.
+    """One chart/table id per lineage, in first-made order.
 
-    Worker ``charts:`` lines are accepted only when ``charts`` is provided and
+    The last id drawn or selected for a root in the turn wins. Worker
+    ``charts:`` lines and messages from before versions have no root and count
+    as their own. Worker ids are accepted only when ``charts`` is provided and
     each id matches :data:`CHART_ID_RE` and exists in ``charts``.
     """
-    seen: set[str] = set()
-    out: list[str] = []
+    order: list[str] = []
+    by_root: dict[str, str] = {}
 
-    def add(aid: str) -> None:
-        if aid not in seen:
-            seen.add(aid)
-            out.append(aid)
+    def put(root: str, chart_id: str) -> None:
+        if root not in by_root:
+            order.append(root)
+        by_root[root] = chart_id
 
     for message in messages:
         if _is_tool_message(message) and message_field(message, "name") in ARTIFACT_TOOLS:
@@ -59,12 +73,20 @@ def collect_artifacts(
                 continue
             aid = artifact.get("chart_id") or artifact.get("table_id")
             if isinstance(aid, str) and _valid_chart_id(aid, charts):
-                add(aid)
+                put(_root_of(artifact, aid), aid)
             continue
         if charts is not None and (report := worker_report(message)) is not None:
             lines = _CHARTS_LINE.findall(report)
             if lines:
                 for cid in _CHART_ID.findall(lines[-1]):
                     if _valid_chart_id(cid, charts):
-                        add(cid)
+                        put(cid, cid)
+    out: list[str] = []
+    seen_ids: set[str] = set()
+    for root in order:
+        chart_id = by_root[root]
+        if chart_id in seen_ids:
+            continue
+        seen_ids.add(chart_id)
+        out.append(chart_id)
     return out

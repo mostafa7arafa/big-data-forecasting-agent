@@ -447,8 +447,12 @@ def test_make_chart_repeat_returns_same_chart_id(monkeypatch):
 
 
 def test_artifact_tool_names_shared():
-    assert ARTIFACT_TOOLS == frozenset({"make_chart", "make_table"})
-    assert ARTIFACT_TOOLS <= DEDUPE_TOOLS
+    assert ARTIFACT_TOOLS == frozenset(
+        {"make_chart", "make_table", "select_chart_version"}
+    )
+    assert frozenset({"make_chart", "make_table"}) <= DEDUPE_TOOLS
+    # select_chart_version changes state: never deduplicated.
+    assert "select_chart_version" not in DEDUPE_TOOLS
 
 
 def test_make_table_repeat_returns_same_chart_id(monkeypatch):

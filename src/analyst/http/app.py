@@ -30,11 +30,13 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
 from langgraph.config import get_store
 from langgraph_sdk.errors import LangGraphError, NotFoundError
+from pydantic import BaseModel, ConfigDict
 
 from analyst.charts.payload import DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH, build_payload
 from analyst.charts.reveal import reveal_actuals, uncut_engine
 from analyst.charts.spec import TableChart
 from analyst.charts.store import CHART_ID_RE, StoredChart
+from analyst.charts.switch import SWITCH_KINDS, switch_options, switch_spec
 from analyst.charts.tables import column_units, table_csv, table_filename
 from analyst.config import get_settings
 from analyst.data.dataset import DatasetConfig, load_dataset
@@ -327,6 +329,44 @@ async def chart_csv(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+class _SwitchBody(BaseModel):
+    """POST /charts/.../switch accepts exactly one known kind in a JSON body."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: str
+
+
+def _switch_chart(
+    dataset_name: str, segment: str, chart_id: str, kind: str
+) -> str:
+    dataset, cutoff, service, stored = _load_chart(dataset_name, segment, chart_id)
+    options = switch_options(stored.spec, service.store)
+    if kind not in SWITCH_KINDS or kind not in options:
+        shown = kind if len(kind) <= 40 else kind[:37] + "..."
+        raise HttpError(
+            400,
+            f"cannot switch a {stored.spec.kind} chart to {shown!r}",
+            f"available: {', '.join(options) or 'none'}",
+        )
+    new_spec = switch_spec(stored.spec, kind, service.store)
+    new_stored = service.charts.save(
+        new_spec, dataset=dataset.name, cutoff=cutoff
+    )
+    return new_stored.chart_id
+
+
+@app.post("/charts/{dataset}/{segment}/{chart_id}/switch")
+async def chart_switch(
+    dataset: str, segment: str, chart_id: str, body: _SwitchBody
+) -> JSONResponse:
+    """Switch a built-in chart to another valid kind; the browser records the version."""
+    new_id = await asyncio.to_thread(
+        _switch_chart, dataset, segment, chart_id, body.kind
+    )
+    return JSONResponse({"chart_id": new_id})
 
 
 def _reveal(dataset_name: str, segment: str, chart_id: str) -> dict:

@@ -34,6 +34,9 @@
     "title": "Box",
     "value": "v"
   },
+  "switch": [
+    "table"
+  ],
   "title": "Box",
   "version": 1
 }

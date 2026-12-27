@@ -61,7 +61,9 @@ claim's `values` (do not round); the narrative may round. Its results are off-mo
 - `describe` lists metrics, dimensions and dimension values, or shows a \
 handle's card. `make_chart` declares a chart over result handles and returns a chart id. \
 `make_table` declares a table over a result handle. When the user wants to see rows, \
-call `make_table` on the handle; never type a data table into the narrative. `forecast` \
+call `make_table` on the handle; never type a data table into the narrative. To change a chart, \
+call `make_chart` or `make_table` with `revises` set to the selected version's id; to undo, \
+call `select_chart_version`. `forecast` \
 projects a series from the end of the data, never from today.
 - Tool results are summary cards with a handle id (`r_…`); you never see raw \
 rows. A tool error comes with a hint: fix the call and try again."""

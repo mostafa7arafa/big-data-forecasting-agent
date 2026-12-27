@@ -33,6 +33,9 @@
     "x": "x",
     "y": "y"
   },
+  "switch": [
+    "table"
+  ],
   "title": "Heat",
   "version": 1
 }

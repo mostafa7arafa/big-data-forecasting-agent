@@ -354,3 +354,112 @@ def test_check_async_task_result_counts_like_a_notification():
     other = ToolMessage(json.dumps(done), name="run_sql", tool_call_id="k2")
     assert found(other) == nothing
     assert collect_artifacts([_check(json.dumps(done))]) == []  # no chart store
+
+
+def _artifact_msg(
+    name: str, chart_id: str, *, root: str | None = None, call_id: str = "m1"
+) -> ToolMessage:
+    artifact = {"chart_id": chart_id, "kind": "line", "handles": ["r_1111111111"]}
+    if root is not None:
+        artifact["root"] = root
+    return ToolMessage(
+        content=f"chart {chart_id} queued",
+        name=name,
+        tool_call_id=call_id,
+        status="success",
+        artifact=artifact,
+    )
+
+
+def test_artifacts_one_per_root():
+    """One id per root: the last drawn or selected in the turn, in first-made order."""
+    root = "c_aaaaaaaaaa"
+    draw = _artifact_msg("make_chart", "c_1111111111", root=root, call_id="d1")
+    revise1 = _artifact_msg("make_chart", "c_2222222222", root=root, call_id="r1")
+    revise2 = _artifact_msg("make_chart", "c_3333333333", root=root, call_id="r2")
+    assert collect_artifacts([HumanMessage("plot"), draw, revise1, revise2]) == [
+        "c_3333333333"
+    ]
+
+    # Selecting an older version in the turn replaces what that root shows.
+    selected = _artifact_msg(
+        "select_chart_version", "c_2222222222", root=root, call_id="s1"
+    )
+    assert collect_artifacts([draw, revise1, revise2, selected]) == [
+        "c_2222222222"
+    ]
+
+    # Two different charts keep both, in first-made order.
+    other_root = "c_bbbbbbbbbb"
+    other = _artifact_msg("make_chart", "c_9999999999", root=other_root, call_id="o1")
+    revise_other = _artifact_msg(
+        "make_chart", "c_8888888888", root=other_root, call_id="o2"
+    )
+    assert collect_artifacts([draw, other, revise1, revise_other, revise2]) == [
+        "c_3333333333",
+        "c_8888888888",
+    ]
+
+    # Messages from before this task have no root: their own id is the root.
+    legacy = _artifact_msg("make_chart", "c_4444444444", call_id="l1")
+    legacy_revise = _artifact_msg("make_chart", "c_5555555555", call_id="l2")
+    assert collect_artifacts([legacy, legacy_revise]) == [
+        "c_4444444444",
+        "c_5555555555",
+    ]
+
+
+def test_artifacts_worker_charts_count_as_their_own():
+    from analyst.charts.spec import KpiChart
+    from analyst.data import registry
+    from analyst.semantic.compiler import MetricQuery
+
+    service = registry.get_service("events", None)
+    handle = service.query_metrics(MetricQuery(metrics=["event_count"])).handle_id
+    c1 = service.charts.save(
+        KpiChart(kind="kpi", title="W1", handle=handle, value="event_count", label="E1"),
+        dataset="events",
+        cutoff=None,
+    ).chart_id
+    c2 = service.charts.save(
+        KpiChart(kind="kpi", title="W2", handle=handle, value="event_count", label="E2"),
+        dataset="events",
+        cutoff=None,
+    ).chart_id
+    note = HumanMessage(
+        content=f"Done\ncharts: {c1}",
+        additional_kwargs={"source": "async_subagent"},
+    )
+    in_turn = _artifact_msg("make_chart", c2, root=c2, call_id="m1")
+    assert collect_artifacts([note, in_turn], charts=service.charts) == [c1, c2]
+
+
+def test_artifacts_same_id_once_at_first_place():
+    """D1: an id shared by two roots (or a worker report) appears once, at its first place."""
+    root1 = "c_aaaaaaaaaa"
+    root2 = "c_bbbbbbbbbb"
+    m1 = _artifact_msg("make_chart", "c_1111111111", root=root1, call_id="a1")
+    m2 = _artifact_msg("make_chart", "c_2222222222", root=root2, call_id="a2")
+    selected = _artifact_msg(
+        "select_chart_version", "c_2222222222", root=root1, call_id="a3"
+    )
+    # Root 1 ends at c_222 and root 2 also ends at c_222: one entry, its first place.
+    assert collect_artifacts([m1, m2, selected]) == ["c_2222222222"]
+
+    from analyst.charts.spec import KpiChart
+    from analyst.data import registry
+    from analyst.semantic.compiler import MetricQuery
+
+    service = registry.get_service("events", None)
+    handle = service.query_metrics(MetricQuery(metrics=["event_count"])).handle_id
+    cid = service.charts.save(
+        KpiChart(kind="kpi", title="Shared", handle=handle, value="event_count", label="E"),
+        dataset="events",
+        cutoff=None,
+    ).chart_id
+    made = _artifact_msg("make_chart", cid, root="c_cccccccccc", call_id="m1")
+    note = HumanMessage(
+        content=f"Done\ncharts: {cid}",
+        additional_kwargs={"source": "async_subagent"},
+    )
+    assert collect_artifacts([made, note], charts=service.charts) == [cid]

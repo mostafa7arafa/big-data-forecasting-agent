@@ -36,6 +36,7 @@ from analyst.charts.spec import (
     TableChart,
 )
 from analyst.charts.store import StoredChart
+from analyst.charts.switch import switch_options
 from analyst.charts.tables import build_table_data
 from analyst.charts.theme import prepare_dates, resolve_theme
 from analyst.data.dataset import GeometrySpec, contained_geometry_path
@@ -110,6 +111,7 @@ def build_payload(
         "dataset": stored.dataset,
         "cutoff": stored.cutoff.isoformat() if stored.cutoff else None,
         "spec": spec.model_dump(mode="json"),
+        "switch": switch_options(spec, store),
         "notes": ctx.notes,
         "downsampled": downsampled,
         "data": data,

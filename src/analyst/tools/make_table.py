@@ -6,6 +6,7 @@ from analyst.charts.spec import TableChart
 from analyst.context import AnalystContext
 from analyst.errors import InvalidRequestError
 from analyst.tools._common import Result, data_tool, run_tool, service_for
+from analyst.tools.make_chart import _check_revises
 
 
 @data_tool("make_table")
@@ -14,9 +15,11 @@ def make_table(
     handle: str,
     title: str,
     columns: list[str] | None = None,
+    revises: str | None = None,
 ) -> Result:
     """Declare a table over a result handle; the UI sorts, pages and downloads
-    it. Returns a chart id and a short card, never raw rows."""
+    it. To change an existing chart into a table, set `revises` to the selected
+    version's chart id. Returns a chart id and a short card, never raw rows."""
 
     def body() -> Result:
         try:
@@ -32,6 +35,8 @@ def make_table(
                 hint="title must be 1 to 120 characters",
             ) from exc
         service = service_for(runtime)
+        if revises is not None:
+            _check_revises(service.charts, revises)
         validate_spec(
             spec,
             service.store,
@@ -53,6 +58,8 @@ def make_table(
             "chart_id": stored.chart_id,
             "kind": "table",
             "handles": chart_handles(spec),
+            "revises": revises,
+            "root": stored.chart_id,
         }
         return content, artifact
 

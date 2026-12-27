@@ -905,3 +905,30 @@ def test_hidden_join_key_avoids_handle_columns(store):
     assert rows["m"][0]["__jkey_d"] == "user-left"
     assert rows["r"][0]["__jkey_d"] == "user-right"
     assert rows["m"][0][left_hidden] == rows["r"][0][right_hidden] == "2025-01-01"
+
+
+def test_bar_date_categories_keep_the_order_of_the_rows(store):
+    """A result ranked by value ("busiest days") keeps its ranking."""
+    from datetime import date
+
+    h = _save(
+        store,
+        pa.table(
+            {
+                "period": pa.array(
+                    [date(2024, 3, 1), date(2024, 1, 1), date(2024, 2, 1)],
+                    type=pa.date32(),
+                ),
+                "v": pa.array([3.0, 1.0, 2.0], type=pa.float64()),
+            }
+        ),
+    )
+    spec = BarChart(title="By date", handle=h, category="period", value="v")
+    data = build_payload(_stored(spec), store)["data"]
+    assert data["categories"] == ["2024-03-01", "2024-01-01", "2024-02-01"]
+    assert data["series"][0]["values"] == [3.0, 1.0, 2.0]
+
+    # With top_n the value ranking still decides the bars.
+    top = BarChart(title="Top", handle=h, category="period", value="v", top_n=2)
+    top_data = build_payload(_stored(top), store)["data"]
+    assert top_data["categories"] == ["2024-03-01", "2024-02-01", "other"]

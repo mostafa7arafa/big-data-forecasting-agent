@@ -191,6 +191,10 @@ def test_prompt_has_core_workflow():
         "never type a data table into the narrative."
     ) in prompt
     assert "- List the chart ids `make_chart` and `make_table` returned in `charts`." in prompt
+    # Task 5: to change or undo a chart, use revises and select_chart_version.
+    assert "`revises`" in prompt
+    assert "selected version" in prompt
+    assert "select_chart_version" in prompt
 
 
 def test_simple_lookup_reads_no_skill():

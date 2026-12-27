@@ -30,6 +30,9 @@
     "title": "Map",
     "value": "v"
   },
+  "switch": [
+    "table"
+  ],
   "title": "Map",
   "version": 1
 }

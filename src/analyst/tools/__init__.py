@@ -8,6 +8,7 @@ from analyst.tools.query_metrics import query_metrics
 from analyst.tools.read_knowledge import read_knowledge
 from analyst.tools.run_python import run_python
 from analyst.tools.run_sql import run_sql
+from analyst.tools.select_chart_version import select_chart_version
 
 DATA_TOOLS: list[BaseTool] = [
     query_metrics,
@@ -20,7 +21,11 @@ DATA_TOOLS: list[BaseTool] = [
     read_knowledge,
 ]
 
+#: Analyst-only tools (not on the background worker or helpers).
+ANALYST_TOOLS: list[BaseTool] = [*DATA_TOOLS, select_chart_version]
+
 __all__ = [
+    "ANALYST_TOOLS",
     "DATA_TOOLS",
     "describe",
     "forecast",
@@ -30,4 +35,5 @@ __all__ = [
     "read_knowledge",
     "run_python",
     "run_sql",
+    "select_chart_version",
 ]

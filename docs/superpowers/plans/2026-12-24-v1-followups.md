@@ -62,11 +62,20 @@ The first version checked which keys a spec used, but not their values. My probe
 - **V1-R18: a filter by time unit** takes year, month, yearmonth, quarter, date and day. Other units are refused with a hint to use a date range.
 - **V1-R19: ordered colours** are spread by the number of values, and more groups than colours gives a warning.
 - **V1-R20: impossible dates are refused when a result is stored.** Infinity and years outside 1 to 9999 (for times with a zone, one day less at each end) give an error that names the column and says to filter or cast, as intervals already do. Showing them produced wrong dates that looked real.
+- **V1-R21: a chart that comes back is selected, not added twice.** Ids follow from the content, so drawing the same chart again selects that version. The switch route stores the chart; the browser records the version.
+- **V1-R22: a scatter plot can switch only to a table.** Its points would become hundreds of bars.
+- **V1-R23: a thread that changes its cutoff keeps one numbering per chart.** The agent is told only about versions of the current cutoff.
+- **V1-R24: the note about chart versions is sent only where the user may have changed something**: at a run's start (also one woken by a background result), after a steer, a retry or an answered question, not after every tool result. At the end of every request it would probably defeat the prompt cache of Claude models (reasoned, not measured).
+- **V1-R25: a line or area offers bars only up to 200 rows.**
 - **V1-R17: joins on a date** use a hidden text copy of the key on both sides.
 
 ### Known limits from Task 3
 
 - On a day when the clocks change in the viewer's time zone, two hourly points can share one position in the browser. The cure is to send all times as UTC and rewrite every scale, unit and format.
+- A background worker may pass `revises`, but its chart stays a separate chart: versions are recorded only for the main agent.
+- A run stopped between the two writes of a new version keeps the version but leaves the older one selected.
+- Bars keep the order of the rows, so a ranking stays a ranking. A line over unordered dates that is switched to bars shows them unordered.
+- A chat with 5,000 or more version records ignores the newest; the limit is there for junk written by a browser.
 - Looks only: weekday names appear twice on a time axis, and box plot whisker ends span the whole band.
 - The render worker runs as the same user. Its limits are memory, CPU, time, output size and a clean environment; it is not a sandbox.
 

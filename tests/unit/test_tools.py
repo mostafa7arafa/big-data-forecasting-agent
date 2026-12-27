@@ -214,6 +214,8 @@ def test_make_chart_stores_and_returns_id():
     assert msg.content.startswith(f"chart {chart_id} queued: line 'T'")
     assert msg.artifact["kind"] == "line"
     assert msg.artifact["handles"] == [handle]
+    assert msg.artifact["revises"] is None
+    assert msg.artifact["root"] == chart_id
     service = registry.get_service("events", None)
     assert service.charts.get(chart_id).spec.handle == handle
     again = invoke(make_chart, {"spec": _line(handle)})
@@ -247,8 +249,10 @@ def test_make_table_returns_short_card_and_artifact():
     msg = invoke(make_table, {"handle": handle, "title": "Monthly rows"})
     assert msg.status == "success", msg.content
     chart_id = msg.artifact["chart_id"]
-    assert set(msg.artifact) == {"chart_id", "kind", "handles"}
+    assert set(msg.artifact) == {"chart_id", "kind", "handles", "revises", "root"}
     assert msg.artifact["kind"] == "table"
+    assert msg.artifact["revises"] is None
+    assert msg.artifact["root"] == chart_id
     assert msg.artifact["handles"] == [handle]
     stored = service.charts.get(chart_id)
     assert stored.spec.kind == "table"
