@@ -210,6 +210,18 @@ Three full runs on 2026-12-24 with a small, cheap model (`gpt-6-luna`). The code
 
 By the strict rule, the last of the three runs is no better than before the harness. They met the target of asking on 5 of the 6 vague questions once. Every category, every row that always fails and why: [`agent-baseline.md`](docs/results/agent-baseline.md).
 
+### 5. Charts the agent draws
+
+Eight questions that need more than a ready-made chart: a rolling average, a marked peak, an average line, small panels with a shared marker, a table that stays a table. One round on 2026-12-28 with `gpt-6-luna`: **7 of 8** pass. The checks read the chart's structure (marks, columns, panels), not its looks. The eighth answer is a correct picture drawn with a built-in chart where the test wants a custom one; the score stays, because the test was fixed before the run.
+
+The 55 questions above, on the same day: 51 correct before this feature, 50 and 53 after it. Two of the 53 count only because the test now also reads figures in a shown table. Cost per question rose by 4.6% and 0.7% in the two rounds. [Details and every changed row](docs/superpowers/plans/2026-12-24-v1-followups.md).
+
+<p align="center">
+  <img alt="A line chart of the average fare by pickup hour in 2025, with the peak marked: 05:00, $26.02." src="docs/assets/custom-chart-peak.png" width="70%">
+</p>
+
+<sub><b>Drawn by the agent, unretouched.</b> Eval question v002, GPT-6 Luna, 2026-12-28.</sub>
+
 ## The dashboard
 
 A Nuxt 4 + Vue 3 client (`web/`) over the same Agent Server: ask in the centre, watch the run in the trace on the right, keep threads and background tasks in the rail. It is drawn as a USGS survey sheet ([DESIGN.md](DESIGN.md)): history in black ink, forecasts in survey red (red marks predictions and nothing else), ranges as contour lines labelled 80 and 95, a benchmark triangle at the forecast's origin and on every verification mark. Light and night are both first-class.
@@ -275,7 +287,7 @@ src/analyst/
 ├── skills/        workflows: explore, compare, explain, forecast
 ├── verify/        number tracing, causes, labels (no LLM)
 ├── sandbox/       run_python in Docker
-├── charts/        typed chart catalogue and store
+├── charts/        typed chart catalogue, checked custom Vega-Lite, versions, store
 └── trace/         per-step timings, tokens and cost
 datasets/nyc_taxi/ every taxi-specific fact lives here, never in src/
 web/               the Nuxt dashboard (dataset-agnostic too: names come from /meta)
@@ -291,7 +303,8 @@ docs/              spec, plans, research, results
 - [x] **Plan H1: the agentic harness.** The analyst rebuilt on deepagents: steering, questions, helpers, background work, budgets, workflow skills and a stricter verifier ([rulings](docs/superpowers/plans/2026-11-17-h1-followups.md))
 - [x] **Plan W3a: the harness in the dashboard.** Formatted answers, question cards, steer and queue tags, the live plan, continuing a partial answer ([rulings and known limits](docs/superpowers/plans/2026-12-24-w3a-followups.md))
 - [ ] **Rest of W3.** Tabs in the right panel, a panel and thread rail that collapse, and progress of helper agents
-- [ ] **Plan V1: charts the agent draws.** Free-form Vega-Lite charts and tables with versions, then dashboards you build from saved charts
+- [x] **Plan V1: charts the agent draws.** Custom Vega-Lite charts the agent looks at before it answers, tables with sorting and CSV, chart versions with undo, a type switch and PNG download ([rulings and known limits](docs/superpowers/plans/2026-12-24-v1-followups.md))
+- [ ] **Plan V2: dashboards** you build from saved charts
 - [ ] **Plan C: calibration and memory.** The agent drafts a new dataset's semantic layer from the profile, you approve it, and it remembers per user across sessions
 - [ ] **Plan D: evals at scale.** About 70 gold questions, agent-level cutoff replay, grounding checks, model comparisons, a second non-taxi dataset
 - [x] **Web: Nuxt/Vue dashboard.** Built to render millions of chart points without lag. Plan W1: the backend (chart service, run trace, steer and stop). Plan W2: the Nuxt front end, its typed chart renderers with performance budgets as tests, the live trace, background tray, reveal, the swarm character, and [DESIGN.md](DESIGN.md) ([rulings and measurements](docs/superpowers/plans/2026-11-15-plan-w2-followups.md))

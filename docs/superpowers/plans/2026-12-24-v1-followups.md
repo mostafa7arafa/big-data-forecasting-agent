@@ -212,7 +212,24 @@ Rounds 1 and 2 are single rounds, so a difference of one or two rows is noise. N
 
 **Chart questions: 7 of 8.** v003 fails because the agent drew the two indexed measures and the baseline as a built-in line chart. The picture is right; the row demands a custom chart. The score stays as it is, because the row was fixed before the run. The five custom pictures show what was asked. In v001 the rolling average has no legend: only the title names it.
 
+### Live acceptance (2026-12-28, in the dashboard, GPT-6 Luna)
+
+| Step | Result |
+|---|---|
+| "plot average fare by hour" | bars, verified |
+| "add a rolling average and mark the peak hour" | asked for the window first; then bars, a 3-hour line, the peak marked, as a new version |
+| "make the peak label bigger" | a new version, only the label changed |
+| undo, clicked | one version back |
+| undo, typed right after it | **failed**: picked the version already shown and said "Undone". Fixed (V1-R55), then one step back |
+| "show me the rows" | a separate table of 24 rows; the chart stayed |
+| CSV and PNG | read from the buttons without saving a file: 24 rows in the sorted order; the whole card at 1440 x 966 |
+| the first two steps with data through 2024-06-30 | peak $27.69 at 05:00 (all data: $27.06); both equal a direct query of the raw files |
+
+- **V1-R55: "undo" is one step before the selected version.** The note names that version number, and picking the version already shown says that nothing changed.
+
 ## Open items
+
+- For the owner's review: undo steps through every version, also the agent's own drafts of one answer. A draft can look the same as the final chart, so an undo seems to do nothing.
 
 - For the owner's review: averages in a table show up to six decimals, a different number in each row (30.58519 above 30.914222).
 - From the live check of Task 7, for the owner's review: monthly bars on a time axis come out very thin (a time unit with a band would widen them), and a custom chart has a hover box only when the agent asks for one.
