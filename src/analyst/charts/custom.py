@@ -6,6 +6,7 @@ import json
 import math
 import re
 from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
 from datetime import date, datetime
 from decimal import DecimalException
 from typing import Any, Literal, NamedTuple
@@ -47,7 +48,12 @@ from analyst.charts.custom_rules import (
     is_num,
     parse_iso_date,
 )
-from analyst.charts.expressions import FORBIDDEN_IDENTIFIERS, check_expression
+from analyst.charts.expressions import (
+    FORBIDDEN_IDENTIFIERS,
+    check_expression,
+    extract_datum_columns,
+    inspect_text_date_col,
+)
 from analyst.data.results import ResultStore, SummaryCard
 from analyst.errors import InvalidRequestError, UnknownNameError
 
@@ -57,6 +63,9 @@ MAX_NESTING_DEPTH = 12
 CALCULATE_CONSTANTS: frozenset[float] = frozenset({0.0, 1.0, 100.0, 1_000.0, 1_000_000.0})
 _DEFAULT_STEP_PX, _DEFAULT_PLOT_PX, _DEFAULT_COL_STR_LEN = 20, 300, 24
 _DATA_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+_RESERVED_DATA_NAME_RE = re.compile(
+    r"^(?:(?:(?:concat|layer|child)_\d+_)*(?:column|row|facet)_domain(?:_(?:row|column))?|.+_store)$"
+)
 _INTERVAL_COL_RE = re.compile(r"^(?:lo|hi)_(\d{1,2})$")
 _TIMEUNIT_FIXED_SIZE = {"quarter": 4, "month": 12, "week": 53, "day": 7, "date": 31, "hours": 24, "minutes": 60, "seconds": 60, "monthdate": 366, "hoursminutes": 1440}
 _PRESERVE_LEN_WINDOW = frozenset({"first_value", "last_value", "nth_value", "lag", "lead", "min", "max"})
@@ -95,6 +104,67 @@ class CustomChart(BaseModel):
         return self
 
 
+class ViewNode(NamedTuple):
+    """One view node with the data name, encoding and transforms in force at it (inherited)."""
+
+    node: dict[str, Any]
+    data_name: str | None
+    encoding: dict[str, Any]
+    transforms: tuple[dict[str, Any], ...]
+
+
+def iter_views(
+    vega: dict[str, Any],
+    default_data_name: str | None = None,
+) -> Iterator[ViewNode]:
+    """Yield every view node with inherited ``data.name``, merged encoding, and accumulated transforms."""
+
+    def walk(
+        node: dict[str, Any],
+        dname: str | None,
+        enc: dict[str, Any],
+        txs: tuple[dict[str, Any], ...],
+    ) -> Iterator[ViewNode]:
+        nd = node.get("data")
+        cur_dn = nd["name"] if isinstance(nd, dict) and isinstance(nd.get("name"), str) else dname
+        cur_txs = txs + tuple(t for t in node.get("transform") or [] if isinstance(t, dict))
+        cur_enc = {**enc, **node["encoding"]} if isinstance(node.get("encoding"), dict) else enc
+        yield ViewNode(node, cur_dn, cur_enc, cur_txs)
+        for key in ("layer", "hconcat", "vconcat", "concat"):
+            children = node.get(key)
+            if isinstance(children, list):
+                for child in children:
+                    if isinstance(child, dict):
+                        yield from walk(child, cur_dn, cur_enc, cur_txs)
+        if isinstance(node.get("spec"), dict):
+            yield from walk(node["spec"], cur_dn, cur_enc, cur_txs)
+
+    yield from walk(vega, default_data_name, {}, ())
+
+
+class ResolvedLeaf(NamedTuple):
+    """Per-leaf view resolved with inherited data name, merged encoding, and accumulated transforms."""
+
+    data_name: str | None
+    encoding: dict[str, Any]
+    transforms: tuple[dict[str, Any], ...]
+    mark_type: str | None
+    node: dict[str, Any]
+
+
+def iter_resolved_leaves(
+    vega: dict[str, Any],
+    default_data_name: str | None = None,
+) -> Iterator[ResolvedLeaf]:
+    """Yield each leaf view (built on :func:`iter_views`) with its mark type."""
+    for view in iter_views(vega, default_data_name):
+        if "mark" not in view.node:
+            continue
+        mk = view.node["mark"]
+        mk_type = mk if isinstance(mk, str) else (mk.get("type") if isinstance(mk, dict) else None)
+        yield ResolvedLeaf(view.data_name, view.encoding, view.transforms, mk_type, view.node)
+
+
 class _HandleData(NamedTuple):
     card: SummaryCard
     columns: frozenset[str]
@@ -102,6 +172,9 @@ class _HandleData(NamedTuple):
     col_max_len: dict[str, int]
     table: pa.Table
     num_rows: int
+    real_date_cols: frozenset[str] = frozenset()
+    text_date_cols: frozenset[str] = frozenset()
+    numeric_cols: frozenset[str] = frozenset()
 
 
 class _ViewState(NamedTuple):
@@ -119,18 +192,83 @@ class _ViewState(NamedTuple):
     width: Any = None
     height: Any = None
     require_clip: bool = False
+    real_date_cols: frozenset[str] = frozenset()
+    text_date_cols: frozenset[str] = frozenset()
+    numeric_cols: frozenset[str] = frozenset()
+    derived_text_date_cols: frozenset[str] = frozenset()
+    data_explicit: bool = False
+
+
+def _time_unit_bucket(v: Any, unit: str) -> Any:
+    if isinstance(v, datetime):
+        day = v.date()
+        hour, minute, second, micro = v.hour, v.minute, v.second, v.microsecond
+    elif isinstance(v, date):
+        day = v
+        hour = minute = second = micro = 0
+    elif isinstance(v, str):
+        from analyst.charts.expressions import parse_text_date_value
+
+        parsed = parse_text_date_value(v)
+        if parsed is None:
+            return v
+        (yy, mm, dd), has_time = parsed
+        day = date(yy, mm, dd)
+        hour = minute = second = micro = 0
+        if has_time:
+            try:
+                dt = datetime.fromisoformat(v.replace(" ", "T").removesuffix("Z"))
+                hour, minute, second, micro = dt.hour, dt.minute, dt.second, dt.microsecond
+            except ValueError:
+                pass
+    else:
+        return v
+    year, month, date_num = day.year, day.month, day.day
+    quarter = (month - 1) // 3 + 1
+    ms = micro // 1000
+    keys: dict[str, tuple[Any, ...]] = {
+        "year": (year,),
+        "quarter": (quarter,),
+        "month": (month,),
+        "week": (day.isocalendar()[1],),
+        "day": ((day.weekday() + 1) % 7,),
+        "dayofyear": (day.timetuple().tm_yday,),
+        "date": (date_num,),
+        "milliseconds": (ms,),
+        "seconds": (second,),
+        "minutes": (minute,),
+        "hours": (hour,),
+        "yearquarter": (year, quarter),
+        "yearquartermonth": (year, quarter, month),
+        "yearmonth": (year, month),
+        "yearweek": day.isocalendar()[:2],
+        "yearmonthdate": (year, month, date_num),
+        "yearmonthdatehours": (year, month, date_num, hour),
+        "yearmonthdatehoursminutes": (year, month, date_num, hour, minute),
+        "yearmonthdatehoursminutesseconds": (year, month, date_num, hour, minute, second),
+        "quartermonth": (quarter, month),
+        "monthdate": (month, date_num),
+        "monthdatehours": (month, date_num, hour),
+        "hoursminutes": (hour, minute),
+        "hoursminutesseconds": (hour, minute, second),
+        "minutesseconds": (minute, second),
+        "secondsmilliseconds": (second, ms),
+    }
+    return keys.get(unit, (year, month, date_num))
 
 
 class _Run:
     """Mutable per-validation counters and immutable reference data."""
 
-    def __init__(self, handles: dict[str, _HandleData], sorted_numbers: list[float], string_tokens: frozenset[str], date_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None, num_mod: Any, *, spec_has_non_forecast: bool = False, forecast_levels: frozenset[int] = frozenset()) -> None:
+    def __init__(self, handles: dict[str, _HandleData], sorted_numbers: list[float], string_tokens: frozenset[str], date_range: tuple[tuple[int, int, int], tuple[int, int, int]] | None, num_mod: Any, *, spec_has_non_forecast: bool = False, forecast_levels: frozenset[int] = frozenset(), text_date_cells: frozenset[str] = frozenset()) -> None:
         self.handles, self.sorted_numbers, self.string_tokens, self.date_range, self.num_mod = handles, sorted_numbers, string_tokens, date_range, num_mod
-        self.spec_has_non_forecast, self.forecast_levels = spec_has_non_forecast, forecast_levels
+        self.spec_has_non_forecast, self.forecast_levels, self.text_date_cells = spec_has_non_forecast, forecast_levels, text_date_cells
         self.views = self.transforms = 0
         self.warnings: list[str] = []
 
     def is_in_range_iso_date(self, text: str) -> bool:
+        if text.strip() in self.text_date_cells:
+            return True
         parsed = parse_iso_date(text)
         return parsed is not None and self.date_range is not None and self.date_range[0] <= parsed <= self.date_range[1]
 
@@ -175,7 +313,7 @@ class _Run:
 
     def check_filter(self, pred: Any, scope: Scope, path: str) -> None:
         if isinstance(pred, str):
-            check_expression(pred, columns=scope.columns, allow_numbers=self.filter_number_ok, params=scope.params, match_stated=self.number_matches, string_tokens=self.string_tokens, allow_iso_date=self.is_in_range_iso_date, path=path)
+            check_expression(pred, columns=scope.columns, allow_numbers=self.filter_number_ok, params=scope.params, match_stated=self.number_matches, string_tokens=self.string_tokens, allow_iso_date=self.is_in_range_iso_date, forbid_date_strings=True, path=path)
         elif not isinstance(pred, dict):
             raise fail(path, "filter must be an expression string or object", "use a filter expression")
         elif any(k in pred for k in ("and", "or", "not")):
@@ -194,23 +332,19 @@ class _Run:
         base = scope.with_(channel=ch, channel_type=default_channel_type(item), time_unit=tu)
         apply_table(item, ENCODING_ITEM_TABLE, base, path)
 
-    def count_distinct(self, data_name: str | None, col_name: str | None, path: str, *, time_unit: str | None = None) -> int:
+    def count_distinct(self, data_name: str | None, col_name: str | None, path: str, *, time_unit: str | None = None, exact: bool = False) -> int:
+        base: str | None = None
         if time_unit is not None:
             base = time_unit.removeprefix("utc")
-            if base in _TIMEUNIT_FIXED_SIZE:
+            if not exact and base in _TIMEUNIT_FIXED_SIZE:
                 return _TIMEUNIT_FIXED_SIZE[base]
-        else:
-            base = None
         if data_name is None or not col_name or col_name not in self.handles[data_name].table.column_names:
             return 1
         seen: set[Any] = set()
         for v in self.handles[data_name].table.column(col_name).to_pylist():
             if v is None:
                 continue
-            if base and isinstance(v, date | datetime):
-                key: Any = {"year": (v.year,), "yearquarter": (v.year, (v.month - 1) // 3), "yearmonth": (v.year, v.month), "yearweek": v.isocalendar()[:2]}.get(base, (v.year, v.month, v.day))
-            else:
-                key = v
+            key: Any = _time_unit_bucket(v, base) if base is not None else v
             try:
                 seen.add(key)
             except TypeError as exc:
@@ -253,8 +387,47 @@ def _precheck_tree(vega: object) -> None:
         raise fail("vega", f"compact vega JSON length {len(compact)} exceeds limit {MAX_VEGA_JSON_CHARS}", "simplify the spec")
 
 
+def _check_temporal_col_type(
+    fld: str,
+    numeric_cols: set[str] | frozenset[str],
+    derived_td_cols: set[str] | frozenset[str],
+    path: str,
+) -> None:
+    if fld in numeric_cols:
+        raise fail(
+            path,
+            f"numeric column {fld!r} cannot be used as temporal or with a timeUnit",
+            "use type 'ordinal' for integer years, or build a DATE in run_sql",
+        )
+    if fld in derived_td_cols:
+        raise fail(
+            path,
+            f"derived text-date column {fld!r} cannot be used as temporal or with a timeUnit",
+            "CAST the column to DATE in run_sql before using it in a transform",
+        )
+
+
+def _check_filter_temporal_cols(
+    pred: Any,
+    numeric_cols: set[str] | frozenset[str],
+    derived_td_cols: set[str] | frozenset[str],
+    path: str,
+) -> None:
+    if not isinstance(pred, dict):
+        return
+    for k in ("and", "or"):
+        if isinstance(pred.get(k), list):
+            for i, sub in enumerate(pred[k]):
+                _check_filter_temporal_cols(sub, numeric_cols, derived_td_cols, f"{path}.{k}[{i}]")
+    if "not" in pred:
+        _check_filter_temporal_cols(pred["not"], numeric_cols, derived_td_cols, f"{path}.not")
+    if isinstance(pred.get("timeUnit"), str) and isinstance(pred.get("field"), str):
+        _check_temporal_col_type(pred["field"], numeric_cols, derived_td_cols, f"{path}.field")
+
+
 def _check_transforms(transforms: list[Any], state: _ViewState, run: _Run, path: str) -> _ViewState:
     cols, str_cols, col_lens, created = set(state.columns), set(state.string_columns), dict(state.col_max_len), set(state.created_cols)
+    real_dates, text_dates, num_cols, derived_td = set(state.real_date_cols), set(state.text_date_cols), set(state.numeric_cols), set(state.derived_text_date_cols)
     has_nf, est_rows, folds, concats = state.has_non_forecast_lookup, state.est_rows, state.fold_count, state.concat_count
 
     for i, tx in enumerate(transforms):
@@ -270,9 +443,11 @@ def _check_transforms(transforms: list[Any], state: _ViewState, run: _Run, path:
         kind = matched[0]
         apply_table(tx, TX_TABLES[kind], run.make_scope(state).with_(columns=frozenset(cols), has_non_forecast_lookup=has_nf), tp)
 
-        if kind == "calculate":
+        if kind == "filter":
+            _check_filter_temporal_cols(tx["filter"], num_cols, derived_td, f"{tp}.filter")
+        elif kind == "calculate":
             flags: dict[str, Any] = {}
-            check_expression(tx["calculate"], columns=cols, string_columns=str_cols, col_max_len=col_lens, allow_numbers=run.calc_number_ok, params=state.params, match_stated=run.number_matches, string_tokens=run.string_tokens, path=f"{tp}.calculate", require_datum=True, allow_iso_date=run.is_in_range_iso_date, flags=flags)
+            check_expression(tx["calculate"], columns=cols, string_columns=str_cols, col_max_len=col_lens, allow_numbers=run.calc_number_ok, params=state.params, match_stated=run.number_matches, string_tokens=run.string_tokens, path=f"{tp}.calculate", require_datum=True, allow_iso_date=run.is_in_range_iso_date, forbid_date_strings=True, flags=flags)
             if flags.get("string_concat"):
                 concats += 1
                 if concats > MAX_STRING_CONCAT_CALCULATES:
@@ -284,6 +459,22 @@ def _check_transforms(transforms: list[Any], state: _ViewState, run: _Run, path:
             cols.add(out); created.add(out); col_lens[out] = out_len
             if flags.get("produces_string"):
                 str_cols.add(out)
+            refs = extract_datum_columns(tx["calculate"])
+            norm_calc = tx["calculate"].strip().replace(" ", "")
+            plain_src: str | None = None
+            if len(refs) == 1:
+                only = next(iter(refs))
+                if norm_calc in (f"datum.{only}", f"datum['{only}']", f'datum["{only}"]'):
+                    plain_src = only
+            src_real = plain_src is not None and plain_src in real_dates
+            src_derived = plain_src is not None and plain_src in (text_dates | derived_td)
+            refs_text = bool(refs & (text_dates | derived_td))
+            # N4: an "as" that overwrites a date column with anything else ends its date status.
+            real_dates.discard(out); text_dates.discard(out); derived_td.discard(out)
+            if src_real:
+                real_dates.add(out)
+            elif refs_text or src_derived:
+                derived_td.add(out)
         elif kind in ("aggregate", "joinaggregate", "window"):
             preserve = _PRESERVE_LEN_WINDOW if kind == "window" else _PRESERVE_LEN_AGG
             ops = tx[kind]
@@ -291,25 +482,59 @@ def _check_transforms(transforms: list[Any], state: _ViewState, run: _Run, path:
                 new_cols = set(tx.get("groupby") or [])
                 new_lens = {c: col_lens.get(c, _DEFAULT_COL_STR_LEN) for c in new_cols}
                 new_strs = str_cols & new_cols
+                new_real = real_dates & new_cols
+                new_text_d = text_dates & new_cols
+                new_derived = derived_td & new_cols
+                new_num = num_cols & new_cols
                 for op in ops:
                     out, fld = op["as"], op.get("field")
                     new_cols.add(out); created.add(out)
                     new_lens[out] = col_lens.get(fld, _DEFAULT_COL_STR_LEN) if op["op"] in preserve and fld else _DEFAULT_COL_STR_LEN
-                    if op["op"] in preserve and fld in str_cols:
-                        new_strs.add(out)
+                    if op["op"] in preserve and fld:
+                        if fld in str_cols:
+                            new_strs.add(out)
+                        if fld in real_dates:
+                            new_real.add(out)
+                        if fld in (text_dates | derived_td):
+                            new_derived.add(out)
+                        if fld in num_cols:
+                            new_num.add(out)
+                    else:
+                        new_num.add(out)
                 cols, col_lens, str_cols = new_cols, new_lens, new_strs
+                real_dates, text_dates, derived_td, num_cols = new_real, new_text_d, new_derived, new_num
             else:
                 for op in ops:
                     out, fld = op["as"], op.get("field")
                     cols.add(out); created.add(out)
                     col_lens[out] = col_lens.get(fld, _DEFAULT_COL_STR_LEN) if op["op"] in preserve and fld else _DEFAULT_COL_STR_LEN
-                    if op["op"] in preserve and fld in str_cols:
-                        str_cols.add(out)
-        elif kind in ("bin", "timeUnit", "regression"):
-            raw_as = tx.get("as") or ([tx["on"], tx["regression"]] if kind == "regression" else [])
+                    if op["op"] in preserve and fld:
+                        if out != fld:
+                            real_dates.discard(out); text_dates.discard(out); derived_td.discard(out)
+                        if fld in str_cols:
+                            str_cols.add(out)
+                        if fld in real_dates:
+                            real_dates.add(out)
+                        if fld in (text_dates | derived_td):
+                            derived_td.add(out)
+                        if fld in num_cols:
+                            num_cols.add(out)
+                    else:
+                        real_dates.discard(out); text_dates.discard(out); derived_td.discard(out)
+                        num_cols.add(out)
+        elif kind == "timeUnit":
+            _check_temporal_col_type(tx["field"], num_cols, derived_td, f"{tp}.field")
+            out = tx["as"]
+            cols.add(out); created.add(out); col_lens[out] = _DEFAULT_COL_STR_LEN
+            text_dates.discard(out); derived_td.discard(out); num_cols.discard(out)
+            real_dates.add(out)
+        elif kind in ("bin", "regression"):
+            # Vega-Lite defaults regression outputs to a and b; never reuse the input column names.
+            raw_as = tx.get("as") or (["a", "b"] if kind == "regression" else [])
             names = [raw_as] if isinstance(raw_as, str) else list(raw_as)
-            cols.update(names); created.update(names)
+            cols.update(names); created.update(names); num_cols.update(names)
             for nm in names:
+                real_dates.discard(nm); text_dates.discard(nm); derived_td.discard(nm)
                 col_lens[nm] = _DEFAULT_COL_STR_LEN
         elif kind == "fold":
             folds += 1
@@ -324,20 +549,47 @@ def _check_transforms(transforms: list[Any], state: _ViewState, run: _Run, path:
             col_lens[as_v[1]] = max(col_lens.get(c, _DEFAULT_COL_STR_LEN) for c in fold_cols)
             if any(c in str_cols for c in fold_cols):
                 str_cols.add(as_v[1])
+            real_dates.discard(as_v[0]); text_dates.discard(as_v[0]); derived_td.discard(as_v[0])
+            for nm in as_v:
+                real_dates.discard(nm); text_dates.discard(nm); derived_td.discard(nm)
+            if any(c in (text_dates | derived_td) for c in fold_cols):
+                derived_td.add(as_v[1])
+            elif all(c in num_cols for c in fold_cols):
+                num_cols.add(as_v[1])
+            elif all(c in real_dates for c in fold_cols):
+                real_dates.add(as_v[1])
             est_rows *= len(fold_cols)
         elif kind == "lookup":
             target_h = run.handles[tx["from"]["data"]["name"]]
             has_nf = has_nf or target_h.card.produced_by != "forecast"
+            lkey = tx["lookup"]
+            rkey = tx["from"].get("key")
+            left_is_date = lkey in real_dates or lkey in text_dates or lkey in derived_td
+            right_is_date = isinstance(rkey, str) and (rkey in target_h.real_date_cols or rkey in target_h.text_date_cols)
+            if (left_is_date or right_is_date) and lkey in created:
+                raise fail(
+                    f"{tp}.lookup",
+                    f"lookup key {lkey!r} is made by a transform, so the date join has no stored text key",
+                    "join on the stored date column in run_sql instead of on a derived column",
+                )
             fields = list(tx["from"].get("fields") or [])
             as_v = tx.get("as")
             added = ([as_v] if isinstance(as_v, str) else list(as_v)) if as_v is not None else fields
             cols.update(added); created.update(added)
             fb = max(target_h.col_max_len.values(), default=_DEFAULT_COL_STR_LEN)
+            for nm in added:
+                real_dates.discard(nm); text_dates.discard(nm); derived_td.discard(nm); num_cols.discard(nm)
             for idx, nm in enumerate(added):
                 sf = fields[idx] if idx < len(fields) else None
                 col_lens[nm] = target_h.col_max_len.get(sf, _DEFAULT_COL_STR_LEN) if sf else fb
                 if sf in target_h.string_columns:
                     str_cols.add(nm)
+                if sf in target_h.text_date_cols:
+                    derived_td.add(nm)
+                if sf in target_h.real_date_cols:
+                    real_dates.add(nm)
+                if sf in target_h.numeric_cols:
+                    num_cols.add(nm)
         elif kind == "density":
             groups = 1
             for g in tx.get("groupby") or []:
@@ -347,13 +599,27 @@ def _check_transforms(transforms: list[Any], state: _ViewState, run: _Run, path:
             steps = max(tx.get("steps") or 0, tx.get("minsteps") or 0, tx.get("maxsteps") or 0) or 100
             est_rows += groups * int(steps)
             as_v = tx.get("as") or ["value", "density"]
-            cols.update(as_v); created.update(as_v)
+            cols.update(as_v); created.update(as_v); num_cols.update(as_v)
             for nm in as_v:
+                real_dates.discard(nm); text_dates.discard(nm); derived_td.discard(nm)
                 col_lens[nm] = _DEFAULT_COL_STR_LEN
         if est_rows > MAX_ESTIMATED_ROWS:
             raise fail(tp, f"estimated rows {est_rows} exceed limit {MAX_ESTIMATED_ROWS}", "aggregate first in run_sql")
 
-    return state._replace(columns=frozenset(cols), string_columns=frozenset(str_cols), col_max_len=col_lens, created_cols=frozenset(created), has_non_forecast_lookup=has_nf, est_rows=est_rows, fold_count=folds, concat_count=concats)
+    return state._replace(
+        columns=frozenset(cols),
+        string_columns=frozenset(str_cols),
+        col_max_len=col_lens,
+        created_cols=frozenset(created),
+        has_non_forecast_lookup=has_nf,
+        est_rows=est_rows,
+        fold_count=folds,
+        concat_count=concats,
+        real_date_cols=frozenset(real_dates),
+        text_date_cols=frozenset(text_dates),
+        numeric_cols=frozenset(num_cols),
+        derived_text_date_cols=frozenset(derived_td),
+    )
 
 
 def _check_channel(ch: str, defn: Any, scope: Scope, run: _Run, cp: str) -> None:
@@ -451,12 +717,12 @@ def _facet_grid(count: int, columns: object) -> tuple[int, int]:
     return (min(count, columns), math.ceil(count / columns)) if isinstance(columns, int) and not isinstance(columns, bool) and columns >= 1 else (count, 1)
 
 
-def _check_facet_col(col: str, state: _ViewState, run: _Run, path: str, *, is_binned: bool = False) -> int:
+def _check_facet_col(col: str, state: _ViewState, run: _Run, path: str, *, is_binned: bool = False, time_unit: str | None = None) -> int:
     if is_binned:
         raise fail(path, "facet column cannot be binned", "use an unbinned categorical handle column")
     if col in state.created_cols:
         raise fail(path, f"facet column {col!r} cannot come from a transform", "facet by a column from the handle itself")
-    count = run.count_distinct(state.data_name, col, path)
+    count = run.count_distinct(state.data_name, col, path, time_unit=time_unit, exact=True)
     if count > MAX_FACET_PANELS:
         raise fail(path, f"facet column {col!r} has {count} values (limit {MAX_FACET_PANELS})", f"filter to at most {MAX_FACET_PANELS} panels")
     return count
@@ -489,7 +755,19 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
         for col in h.columns:
             if col in FORBIDDEN_IDENTIFIERS:
                 raise fail(dp, f"handle contains forbidden column {col!r}", "rename the column with run_sql")
-        cur = cur._replace(data_name=dn, columns=h.columns, string_columns=h.string_columns, col_max_len=dict(h.col_max_len), created_cols=frozenset(), est_rows=h.num_rows)
+        cur = cur._replace(
+            data_name=dn,
+            columns=h.columns,
+            string_columns=h.string_columns,
+            col_max_len=dict(h.col_max_len),
+            created_cols=frozenset(),
+            est_rows=h.num_rows,
+            real_date_cols=h.real_date_cols,
+            text_date_cols=h.text_date_cols,
+            numeric_cols=h.numeric_cols,
+            derived_text_date_cols=frozenset(),
+            data_explicit=True,
+        )
     if "params" in node:
         pp = f"{path}.params" if path else "params"
         if not isinstance(node["params"], list):
@@ -517,6 +795,10 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
                 raise fail(cp, f"unsupported encoding channel {ch!r}", "remove unsupported channel")
             if ch in parent_enc:
                 raise fail(cp, f"channel {ch!r} is already set on a parent view", f"keep channel {ch!r} in one place (either the parent or the child)")
+            if cur.data_name is None:
+                # No handle in force at this group: the channels are checked per leaf, where the
+                # child's data name supplies the columns (data m here, text-date handle there).
+                continue
             _check_channel(ch, defn, cur_scope, run, cp)
         cur = cur._replace(encoding={**parent_enc, **node["encoding"]})
 
@@ -533,6 +815,14 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
         for ch, defn in cur.encoding.items():
             cp = f"{ep}.{ch}"
             _check_channel(ch, defn, leaf_scope, run, cp)
+            items = defn if isinstance(defn, list) else ([defn] if isinstance(defn, dict) else [])
+            for item in items:
+                if not isinstance(item, dict) or not isinstance(item.get("field"), str):
+                    continue
+                sc = item.get("scale")
+                is_time_sc = isinstance(sc, dict) and sc.get("type") == "time"
+                if item.get("type") == "temporal" or isinstance(item.get("timeUnit"), str) or is_time_sc:
+                    _check_temporal_col_type(item["field"], cur.numeric_cols, cur.derived_text_date_cols, f"{cp}.field")
             if ch in ("x", "y") and isinstance(defn, dict):
                 scale = defn.get("scale")
                 if isinstance(scale, dict) and any(k in scale for k in ("domain", "domainMin", "domainMax")) and not has_clip:
@@ -547,7 +837,7 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
                         if scale.get("zero") is False or (is_num(scale.get("domainMin")) and scale["domainMin"] > 0) or (isinstance(dom, list) and bool(dom) and is_num(dom[0]) and dom[0] > 0):
                             run.warnings.append(f"{cp}: bar chart axis {ch!r} does not start at zero")
             if ch in ("facet", "row", "column") and isinstance(defn, dict) and isinstance(defn.get("field"), str):
-                cnt = _check_facet_col(defn["field"], cur, run, f"{cp}.field", is_binned=bool(defn.get("bin")))
+                cnt = _check_facet_col(defn["field"], cur, run, f"{cp}.field", is_binned=bool(defn.get("bin")), time_unit=defn.get("timeUnit") if isinstance(defn.get("timeUnit"), str) else None)
                 if ch == "row":
                     panel_rows *= cnt
                 elif ch == "facet":
@@ -555,6 +845,38 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
                     panel_cols, panel_rows = panel_cols * fc, panel_rows * fr
                 else:
                     panel_cols *= cnt
+        if not cur.data_explicit:
+            dname = cur.data_name or next(iter(run.handles))
+            raise fail(
+                f"{path}.data" if path else "data",
+                "this mark view has no data source",
+                f'add data: {{"name": "{dname}"}} to the root view',
+            )
+        # m6: warn when a nominal or ordinal colour field has more groups than colours.
+        from analyst.charts.theme import theme_config
+
+        tcfg = theme_config("light")["range"]
+        for ch in ("color", "fill", "stroke"):
+            cdef = cur.encoding.get(ch)
+            citems = cdef if isinstance(cdef, list) else ([cdef] if isinstance(cdef, dict) else [])
+            for citem in citems:
+                if not isinstance(citem, dict):
+                    continue
+                cfld = citem.get("field")
+                ctype = default_channel_type(citem)
+                if not isinstance(cfld, str) or ctype not in ("nominal", "ordinal") or cfld in cur.created_cols:
+                    continue
+                ctu = citem.get("timeUnit") if isinstance(citem.get("timeUnit"), str) else None
+                nvals = run.count_distinct(cur.data_name, cfld, f"{ep}.{ch}.field", time_unit=ctu, exact=True)
+                cscale = citem.get("scale")
+                if isinstance(cscale, dict) and isinstance(cscale.get("range"), list):
+                    ncolours = len(cscale["range"])
+                else:
+                    ncolours = len(tcfg["ordinal"] if ctype == "ordinal" else tcfg["category"])
+                if nvals > ncolours:
+                    msg = f"{nvals} groups share {ncolours} colours; group the small ones"
+                    if msg not in run.warnings:
+                        run.warnings.append(msg)
         if panel_rows * panel_cols > MAX_FACET_PANELS:
             raise fail(ep, f"facet panels {panel_rows * panel_cols} exceed limit {MAX_FACET_PANELS}", f"keep total panels <= {MAX_FACET_PANELS}")
         bw, dx_px = _canvas_dim(cur.width, cur.encoding.get("x"), cur.encoding.get("xOffset"), cur, run, f"{path}.width" if path else "width", "width")
@@ -590,11 +912,13 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
         return tw, th, tp_n, ux, uy
 
     facet, fp = node["facet"], f"{path}.facet" if path else "facet"
-    f_cols, f_rows = _facet_grid(_check_facet_col(facet["field"], cur, run, f"{fp}.field"), facet.get("columns")) if "field" in facet else (1, 1)
+    f_cols, f_rows = _facet_grid(_check_facet_col(facet["field"], cur, run, f"{fp}.field", time_unit=facet.get("timeUnit") if isinstance(facet.get("timeUnit"), str) else None), facet.get("columns")) if "field" in facet else (1, 1)
     if "row" in facet and "field" in facet["row"]:
-        f_rows *= _check_facet_col(facet["row"]["field"], cur, run, f"{fp}.row.field")
+        rdef = facet["row"]
+        f_rows *= _check_facet_col(rdef["field"], cur, run, f"{fp}.row.field", time_unit=rdef.get("timeUnit") if isinstance(rdef.get("timeUnit"), str) else None)
     if "column" in facet and "field" in facet["column"]:
-        f_cols *= _check_facet_col(facet["column"]["field"], cur, run, f"{fp}.column.field")
+        cdef = facet["column"]
+        f_cols *= _check_facet_col(cdef["field"], cur, run, f"{fp}.column.field", time_unit=cdef.get("timeUnit") if isinstance(cdef.get("timeUnit"), str) else None)
     if f_rows * f_cols > MAX_FACET_PANELS:
         raise fail(fp, f"facet panels {f_rows * f_cols} exceed limit {MAX_FACET_PANELS}", f"keep panels <= {MAX_FACET_PANELS}")
     sw, sh, inner, _, _ = _walk_view(node["spec"], f"{path}.spec" if path else "spec", cur, run)
@@ -606,7 +930,7 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
     return tw, th, tp_n, 0.0, 0.0
 
 
-def _load_handle(store: ResultStore, name: str, handle_id: str, all_nums: list[float], str_tokens: set[str], dates: list[tuple[int, int, int]], fc_levels: set[int]) -> _HandleData:
+def _load_handle(store: ResultStore, name: str, handle_id: str, all_nums: list[float], str_tokens: set[str], dates: list[tuple[int, int, int]], fc_levels: set[int], text_date_cells: set[str]) -> _HandleData:
     if not isinstance(handle_id, str):
         raise fail(f"data.{name}", f"handle id must be a string, got {type(handle_id).__name__}", "pass a valid handle id")
     try:
@@ -624,9 +948,11 @@ def _load_handle(store: ResultStore, name: str, handle_id: str, all_nums: list[f
             if (m := _INTERVAL_COL_RE.fullmatch(cname)) is not None:
                 fc_levels.add(int(m.group(1)))
     str_cols, col_lens = set(), {}
+    real_dates, text_dates, num_cols = set(), set(), set()
     for col, fld in zip(table.columns, table.schema, strict=True):
         t = fld.type
         if pa.types.is_integer(t) or pa.types.is_floating(t) or pa.types.is_decimal(t):
+            num_cols.add(fld.name)
             col_lens[fld.name] = _DEFAULT_COL_STR_LEN
             for item in col.to_pylist():
                 if item is not None and not isinstance(item, bool):
@@ -637,6 +963,7 @@ def _load_handle(store: ResultStore, name: str, handle_id: str, all_nums: list[f
                     if math.isfinite(val):
                         all_nums.append(val)
         elif pa.types.is_date(t) or pa.types.is_timestamp(t):
+            real_dates.add(fld.name)
             col_lens[fld.name] = _DEFAULT_COL_STR_LEN
             for item in col.to_pylist():
                 d = item.date() if isinstance(item, datetime) else item
@@ -649,7 +976,14 @@ def _load_handle(store: ResultStore, name: str, handle_id: str, all_nums: list[f
             str_cols.add(fld.name)
             mlen = 0
             is_str_col = pa.types.is_string(t) or pa.types.is_large_string(t)
-            for item in col.to_pylist():
+            col_vals = col.to_pylist()
+            if is_str_col:
+                is_td, _has_time, td_range = inspect_text_date_col(col_vals)
+                if is_td and td_range is not None:
+                    text_dates.add(fld.name)
+                    dates.extend(td_range)
+                    text_date_cells.update(item.strip() for item in col_vals if isinstance(item, str) and item.strip())
+            for item in col_vals:
                 if item is None:
                     continue
                 if is_str_col and isinstance(item, str):
@@ -661,7 +995,17 @@ def _load_handle(store: ResultStore, name: str, handle_id: str, all_nums: list[f
                 else:
                     mlen = max(mlen, len(str(item)))
             col_lens[fld.name] = max(mlen, _DEFAULT_COL_STR_LEN if not is_str_col else 0)
-    return _HandleData(card, frozenset(table.column_names), frozenset(str_cols), col_lens, table, table.num_rows)
+    return _HandleData(
+        card,
+        frozenset(table.column_names),
+        frozenset(str_cols),
+        col_lens,
+        table,
+        table.num_rows,
+        frozenset(real_dates),
+        frozenset(text_dates),
+        frozenset(num_cols),
+    )
 
 
 def _validate_inner(spec: CustomChart, store: ResultStore) -> list[str]:
@@ -674,17 +1018,24 @@ def _validate_inner(spec: CustomChart, store: ResultStore) -> list[str]:
     str_tokens: set[str] = set()
     dates: list[tuple[int, int, int]] = []
     fc_levels: set[int] = set()
+    text_date_cells: set[str] = set()
     for name, hid in spec.data.items():
         if not isinstance(name, str) or name in FORBIDDEN_IDENTIFIERS or not _DATA_NAME_RE.fullmatch(name):
             raise fail(f"data.{name}", f"invalid data name {name!r}", "use [a-z][a-z0-9_]{0,31}")
+        if _RESERVED_DATA_NAME_RE.fullmatch(name):
+            raise fail(
+                f"data.{name}",
+                f"data name {name!r} collides with a generated dataset name",
+                "rename the data handle (avoid *_domain and *_store names)",
+            )
         if hid not in cache:
-            cache[hid] = _load_handle(store, name, hid, all_nums, str_tokens, dates, fc_levels)
+            cache[hid] = _load_handle(store, name, hid, all_nums, str_tokens, dates, fc_levels, text_date_cells)
         handles[name] = cache[hid]
     from analyst.verify import numbers as num_mod
 
     default_name = next(iter(handles)) if len(handles) == 1 else None
     spec_has_nf = _spec_has_non_forecast(spec.vega, default_name, handles)
-    run = _Run(handles, sorted(all_nums), frozenset(str_tokens), (min(dates), max(dates)) if dates else None, num_mod, spec_has_non_forecast=spec_has_nf, forecast_levels=frozenset(fc_levels))
+    run = _Run(handles, sorted(all_nums), frozenset(str_tokens), (min(dates), max(dates)) if dates else None, num_mod, spec_has_non_forecast=spec_has_nf, forecast_levels=frozenset(fc_levels), text_date_cells=frozenset(text_date_cells))
     try:
         spec.title.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -694,6 +1045,9 @@ def _validate_inner(spec: CustomChart, store: ResultStore) -> list[str]:
         next(iter(handles)) if dh else None, dh.columns if dh else frozenset(),
         dh.string_columns if dh else frozenset(), dict(dh.col_max_len) if dh else {},
         frozenset(), False, frozenset(), {}, dh.num_rows if dh else 0, 0, 0,
+        real_date_cols=dh.real_date_cols if dh else frozenset(),
+        text_date_cols=dh.text_date_cols if dh else frozenset(),
+        numeric_cols=dh.numeric_cols if dh else frozenset(),
     )
     c_traced_str(spec.title, run.make_scope(init), "title")
     _walk_view(spec.vega, "", init, run, is_root=True)

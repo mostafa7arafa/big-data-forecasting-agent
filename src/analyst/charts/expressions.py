@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable
+from datetime import date
 from typing import Any, NamedTuple
 
 from analyst.errors import InvalidRequestError
@@ -41,6 +42,54 @@ _TIME_FMT_RE = re.compile(
 )
 # Token & allowlist patterns for check_text_numbers (Rule 8).
 _ISO_DATE_TOKEN_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_ISO_DATETIME_LITERAL_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
+)
+_TEXT_DATE_RE = re.compile(
+    r"^(\d{4})-(\d{2})(?:-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?)?$"
+)
+
+
+def parse_text_date_value(val: str) -> tuple[tuple[int, int, int], bool] | None:
+    """Parse YYYY-MM, YYYY-MM-DD, or YYYY-MM-DD with time into ((Y, M, D), has_time)."""
+    m = _TEXT_DATE_RE.fullmatch(val)
+    if not m:
+        return None
+    y, mo = int(m.group(1)), int(m.group(2))
+    d = int(m.group(3)) if m.group(3) is not None else 1
+    try:
+        date(y, mo, d)
+    except ValueError:
+        return None
+    if m.group(4) is None:
+        return ((y, mo, d), False)
+    h, mi, sec = int(m.group(4)), int(m.group(5)), int(m.group(6) or 0)
+    if not (0 <= h <= 23 and 0 <= mi <= 59 and 0 <= sec <= 59):
+        return None
+    return ((y, mo, d), (h, mi, sec) != (0, 0, 0))
+
+
+def inspect_text_date_col(
+    values: list[Any],
+) -> tuple[bool, bool, tuple[tuple[int, int, int], tuple[int, int, int]] | None]:
+    """Check whether all non-null cells in a text column are valid dates or datetimes."""
+    dates: list[tuple[int, int, int]] = []
+    any_time = False
+    for v in values:
+        if v is None:
+            continue
+        if not isinstance(v, str):
+            return (False, False, None)
+        parsed = parse_text_date_value(v)
+        if parsed is None:
+            return (False, False, None)
+        ymd, has_time = parsed
+        dates.append(ymd)
+        if has_time:
+            any_time = True
+    if not dates:
+        return (False, False, None)
+    return (True, any_time, (min(dates), max(dates)))
 _QUARTER_HALF_RE = re.compile(r"(?<![A-Za-z0-9])(?:Q[1-4]|H[12])(?![A-Za-z0-9])")
 _DURATION_RE = re.compile(
     r"(?<![\w.,])(\d{1,3})[- ](?:hour|day|week|month|year)s?\b",
@@ -395,6 +444,7 @@ class _Parser:
         match_stated: Callable[[object], bool] | None,
         string_tokens: frozenset[str],
         allow_iso_date: Callable[[str], bool] | None,
+        forbid_date_strings: bool,
         path: str,
     ) -> None:
         self.tokens = tokens
@@ -409,6 +459,7 @@ class _Parser:
         self.match_stated = match_stated
         self.string_tokens = string_tokens
         self.allow_iso_date = allow_iso_date
+        self.forbid_date_strings = forbid_date_strings
         self.path = path
         self.saw_datum = False
         self.saw_string_concat = False
@@ -546,6 +597,12 @@ class _Parser:
             return (False, _DEFAULT_COL_STR_LEN)
         if tok.kind == "STRING":
             self.next()
+            if self.forbid_date_strings and _ISO_DATETIME_LITERAL_RE.fullmatch(tok.value):
+                raise _fail(
+                    self.path,
+                    f"date string literal {tok.value!r} is not allowed in expressions",
+                    'use a field filter instead, e.g. {"filter":{"field":"d","gte":"2025-01-05"}}',
+                )
             if self.check_string is not None:
                 self.check_string(tok.value)
             else:
@@ -660,6 +717,7 @@ def check_expression(
     string_tokens: frozenset[str] = frozenset(),
     require_datum: bool = False,
     allow_iso_date: Callable[[str], bool] | None = None,
+    forbid_date_strings: bool = False,
     flags: dict[str, Any] | None = None,
 ) -> None:
     """Validate a Vega expression against the allowlist parser."""
@@ -685,6 +743,7 @@ def check_expression(
         match_stated=match_stated,
         string_tokens=string_tokens,
         allow_iso_date=allow_iso_date,
+        forbid_date_strings=forbid_date_strings,
         path=path,
     )
     produces_string, max_str_len = parser.parse()
@@ -698,3 +757,29 @@ def check_expression(
         flags["string_concat"] = parser.saw_string_concat
         flags["produces_string"] = produces_string
         flags["max_str_len"] = max_str_len
+
+
+def extract_datum_columns(expr: str) -> set[str]:
+    """Extract all column names referenced via ``datum.<col>`` or ``datum['<col>']`` using the expression tokenizer."""
+    try:
+        tokens = _tokenize(expr, "expr")
+    except InvalidRequestError:
+        return set()
+    cols: set[str] = set()
+    for idx, tok in enumerate(tokens):
+        if tok.kind != "IDENT" or tok.value != "datum":
+            continue
+        prev = tokens[idx - 1] if idx > 0 else None
+        if prev is not None and prev.kind == "OP" and prev.value == ".":
+            continue
+        nxt = tokens[idx + 1] if idx + 1 < len(tokens) else None
+        after = tokens[idx + 2] if idx + 2 < len(tokens) else None
+        if nxt is None or after is None:
+            continue
+        if nxt.kind == "OP" and nxt.value == "." and after.kind == "IDENT":
+            cols.add(after.value)
+        elif nxt.kind == "OP" and nxt.value == "[" and after.kind == "STRING":
+            close = tokens[idx + 3] if idx + 3 < len(tokens) else None
+            if close is not None and close.kind == "OP" and close.value == "]":
+                cols.add(after.value)
+    return cols

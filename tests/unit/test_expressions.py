@@ -283,3 +283,43 @@ def test_fix4_number_format_grammar():
         with pytest.raises(InvalidRequestError) as exc2:
             _check(f"format(datum.y, '{bad}')")
         assert word in exc2.value.message.lower()
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "datum.d >= '2025-01-05'",
+        "datum.d == '2025-01-05T00:00:00'",
+        "datum.d < '2025-01-05 14:30:00'",
+        "datum.d == '2025-01-05T14:30Z'",
+        "datum.d == '2025-01-05T14:30:00+02:00'",
+    ],
+)
+def test_date_string_literal_refused_with_field_filter_hint(expr: str):
+    with pytest.raises(InvalidRequestError) as exc:
+        check_expression(
+            expr,
+            columns={"d", "y"},
+            allow_numbers=lambda _v: True,
+            forbid_date_strings=True,
+            path="transform[0].filter",
+        )
+    assert "date string literal" in exc.value.message.lower()
+    assert '{"filter":{"field":"d","gte":"2025-01-05"}}' in exc.value.hint
+
+
+def test_text_date_inspector():
+    from analyst.charts.expressions import inspect_text_date_col, parse_text_date_value
+
+    assert parse_text_date_value("2025-01-05") == ((2025, 1, 5), False)
+    assert parse_text_date_value("2025-01") == ((2025, 1, 1), False)
+    assert parse_text_date_value("2025-01-05T00:00:00") == ((2025, 1, 5), False)
+    assert parse_text_date_value("2025-01-05 14:30:00") == ((2025, 1, 5), True)
+    assert parse_text_date_value("2025-02-30") is None
+    assert parse_text_date_value("not-a-date") is None
+
+    assert inspect_text_date_col(["2025-01-01", None, "2025-01-10"]) == (True, False, ((2025, 1, 1), (2025, 1, 10)))
+    assert inspect_text_date_col(["2025-01", "2025-03"]) == (True, False, ((2025, 1, 1), (2025, 3, 1)))
+    assert inspect_text_date_col(["2025-01-01 09:15:00", "2025-01-02 00:00:00"]) == (True, True, ((2025, 1, 1), (2025, 1, 2)))
+    assert inspect_text_date_col(["2025-01-01", "Alpha"]) == (False, False, None)
+    assert inspect_text_date_col([None, None]) == (False, False, None)

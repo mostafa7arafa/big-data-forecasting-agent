@@ -5,15 +5,22 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import date, datetime, time
+from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import pandas as pd
 
 from analyst.charts._inner import InnerArea, InnerBar, InnerFan, InnerLine
+from analyst.charts.custom import CustomChart, iter_resolved_leaves
 from analyst.charts.downsample import m4
+from analyst.charts.expressions import (
+    extract_datum_columns,
+    inspect_text_date_col,
+    parse_text_date_value,
+)
 from analyst.charts.spec import (
     AreaChart,
     BarChart,
@@ -28,6 +35,7 @@ from analyst.charts.spec import (
     SmallMultiplesChart,
 )
 from analyst.charts.store import StoredChart
+from analyst.charts.theme import prepare_dates, resolve_theme
 from analyst.data.dataset import GeometrySpec, contained_geometry_path
 from analyst.data.results import ResultStore
 from analyst.errors import InvalidRequestError
@@ -41,6 +49,8 @@ MAX_FACETS = 12
 HISTOGRAM_BINS = 40
 SCATTER_POINT_CAP = 50_000
 DENSITY_GRID = 200
+MAX_CUSTOM_DATA_BYTES = 2_000_000
+_JS_MAX_SAFE_INT = 2**53
 
 
 class _Ctx:
@@ -110,7 +120,371 @@ def _build_data(spec, ctx: _Ctx, geometries, geometry_dir) -> dict:
         return _kpi_data(ctx, spec)
     if isinstance(spec, SmallMultiplesChart):
         return _multiples_data(ctx, spec)
+    if isinstance(spec, CustomChart):
+        return _custom_data(spec, ctx.store)
     raise InvalidRequestError(f"unsupported chart kind {spec.kind}")  # pragma: no cover
+
+
+# ---------------------------------------------------------------- custom
+
+
+def _collect_referenced_columns(vega: dict[str, Any]) -> set[str]:
+    refs: set[str] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k in ("field", "on", "density", "regression", "lookup", "key") and isinstance(v, str):
+                    refs.add(v)
+                elif k in ("groupby", "fold", "fields") and isinstance(v, list):
+                    refs.update(item for item in v if isinstance(item, str))
+                elif k in ("calculate", "filter", "test") and isinstance(v, str):
+                    refs.update(extract_datum_columns(v))
+                elif k == "sort":
+                    if isinstance(v, dict) and isinstance(v.get("field"), str):
+                        refs.add(v["field"])
+                    elif isinstance(v, list):
+                        for item in v:
+                            if isinstance(item, dict) and isinstance(item.get("field"), str):
+                                refs.add(item["field"])
+                walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(vega)
+    return refs
+
+
+def _custom_cell(v: Any) -> Any:
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, Decimal):
+        f = float(v)
+        return f if math.isfinite(f) else None
+    if isinstance(v, np.bool_):
+        return bool(v)
+    if isinstance(v, (int, np.integer)):
+        iv = int(v)
+        return float(iv) if abs(iv) > _JS_MAX_SAFE_INT else iv
+    if isinstance(v, (float, np.floating)):
+        fv = float(v)
+        return fv if math.isfinite(fv) else None
+    if isinstance(v, pd.Timestamp):
+        if pd.isna(v):
+            return None
+        v = v.to_pydatetime()
+    if isinstance(v, datetime):
+        if v.tzinfo is not None:
+            # R25: drop zone and keep wall-clock date/time.
+            v = v.replace(tzinfo=None)
+        if v.microsecond:
+            return v.strftime("%Y-%m-%dT%H:%M:%S.%f").rstrip("0")
+        return v.strftime("%Y-%m-%dT%H:%M:%S")
+    if isinstance(v, date):
+        return f"{v.isoformat()}T00:00:00"
+    if isinstance(v, time):
+        if v.microsecond:
+            return v.strftime("%H:%M:%S.%f").rstrip("0")
+        return v.strftime("%H:%M:%S")
+    if isinstance(v, str):
+        return v
+    if isinstance(v, list):
+        return [_custom_cell(item) for item in v]
+    if isinstance(v, dict):
+        return {str(k): _custom_cell(val) for k, val in v.items()}
+    if pd.isna(v):
+        return None
+    return v
+
+
+def _normalize_text_date(val: Any) -> Any:
+    if not isinstance(val, str):
+        return _custom_cell(val)
+    parsed = parse_text_date_value(val)
+    if parsed is None:
+        return val
+    (y, mo, d), _ = parsed
+    if len(val) in (7, 10):
+        return f"{y:04d}-{mo:02d}-{d:02d}T00:00:00"
+    iso = val.replace(" ", "T")
+    if iso.endswith("Z"):
+        iso = f"{iso[:-1]}+00:00"
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return val
+    if dt.tzinfo is not None:
+        # R25: drop zone offset and keep wall-clock date/time.
+        dt = dt.replace(tzinfo=None)
+    if dt.microsecond:
+        return dt.strftime("%Y-%m-%dT%H:%M:%S.%f").rstrip("0")
+    return dt.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _temporal_filter_fields(pred: Any, out: set[str]) -> None:
+    if isinstance(pred, dict):
+        for k in ("and", "or"):
+            if isinstance(pred.get(k), list):
+                for sub in pred[k]:
+                    _temporal_filter_fields(sub, out)
+        if "not" in pred:
+            _temporal_filter_fields(pred["not"], out)
+        if isinstance(pred.get("timeUnit"), str) and isinstance(pred.get("field"), str):
+            out.add(pred["field"])
+
+
+def temporal_columns_in_spec(
+    vega: dict[str, Any],
+    *,
+    default_data_name: str | None = None,
+) -> dict[str, set[str]]:
+    """Collect column names used with ``type: 'temporal'``, ``timeUnit``, or time scale, per leaf dataset."""
+    out: dict[str, set[str]] = {}
+    for leaf in iter_resolved_leaves(vega, default_data_name=default_data_name):
+        key = leaf.data_name if leaf.data_name is not None else (default_data_name or "")
+        for tx in leaf.transforms:
+            if isinstance(tx.get("timeUnit"), str) and isinstance(tx.get("field"), str):
+                out.setdefault(key, set()).add(tx["field"])
+            if "filter" in tx:
+                found: set[str] = set()
+                _temporal_filter_fields(tx["filter"], found)
+                if found:
+                    out.setdefault(key, set()).update(found)
+        for defn in leaf.encoding.values():
+            items = defn if isinstance(defn, list) else ([defn] if isinstance(defn, dict) else [])
+            for item in items:
+                if not isinstance(item, dict) or not isinstance(item.get("field"), str):
+                    continue
+                sc = item.get("scale")
+                is_time_scale = isinstance(sc, dict) and sc.get("type") == "time"
+                if item.get("type") == "temporal" or isinstance(item.get("timeUnit"), str) or is_time_scale:
+                    out.setdefault(key, set()).add(item["field"])
+    return out
+
+
+def custom_date_columns(spec: CustomChart, store: ResultStore) -> dict[str, dict[str, bool]]:
+    """Return ``{data_name: {col: has_time_of_day}}`` for Arrow date/timestamp and temporal text-date columns."""
+    import pyarrow as pa
+
+    default_name = next(iter(spec.data)) if len(spec.data) == 1 else None
+    temp_map = temporal_columns_in_spec(spec.vega, default_data_name=default_name)
+    tables = {name: store.load(handle_id) for name, handle_id in spec.data.items()}
+    result: dict[str, dict[str, bool]] = {}
+    for name, table in tables.items():
+        temp_cols = temp_map.get(name, set())
+        dcols: dict[str, bool] = {}
+        for fld in table.schema:
+            t = fld.type
+            if pa.types.is_date(t):
+                dcols[fld.name] = False
+            elif pa.types.is_timestamp(t):
+                has_time = any(
+                    (v.hour, v.minute, v.second, v.microsecond) != (0, 0, 0, 0)
+                    for v in table.column(fld.name).to_pylist()
+                    if v is not None
+                )
+                dcols[fld.name] = has_time
+            elif (pa.types.is_string(t) or pa.types.is_large_string(t)) and fld.name in temp_cols:
+                is_td, has_time, _ = inspect_text_date_col(table.column(fld.name).to_pylist())
+                if is_td:
+                    dcols[fld.name] = has_time
+        result[name] = dcols
+    # Lookup joining a date key to a text-date key: normalize the text-date key so both sides match.
+    for leaf in iter_resolved_leaves(spec.vega, default_data_name=default_name):
+        if leaf.data_name not in result:
+            continue
+        for tx in leaf.transforms:
+            if "lookup" not in tx or not isinstance(tx.get("from"), dict):
+                continue
+            lkey = tx.get("lookup")
+            from_d = tx["from"].get("data")
+            rname = from_d.get("name") if isinstance(from_d, dict) else None
+            rkey = tx["from"].get("key")
+            if (
+                isinstance(lkey, str)
+                and lkey in result[leaf.data_name]
+                and isinstance(rname, str)
+                and rname in tables
+                and isinstance(rkey, str)
+                and rkey in tables[rname].column_names
+                and rkey not in result[rname]
+            ):
+                rtype = tables[rname].schema.field(rkey).type
+                if pa.types.is_string(rtype) or pa.types.is_large_string(rtype):
+                    is_td, has_time, _ = inspect_text_date_col(tables[rname].column(rkey).to_pylist())
+                    if is_td:
+                        result[rname][rkey] = has_time
+    return result
+
+
+_JOIN_KEY_PREFIX = "__jkey_"
+
+
+class DateJoinPlan(NamedTuple):
+    """Hidden text copies of date lookup keys, and the rewrite for each lookup."""
+
+    # data name -> hidden column name -> (source column, has time of day)
+    columns: dict[str, dict[str, tuple[str, bool]]]
+    # (left data, left key, right data, right key) -> (left hidden key, right hidden key)
+    lookups: dict[tuple[str, str, str, str], tuple[str, str]]
+    # data name -> hidden column name -> sentinel used for a null key (different on each side)
+    null_keys: dict[str, dict[str, str]]
+
+
+def _join_key_name(handle_cols: frozenset[str], used: set[str], col: str, has_time: bool) -> str:
+    base = f"{_JOIN_KEY_PREFIX}{col}{'_t' if has_time else ''}"
+    name, n = base, 2
+    while name in handle_cols or name in used:
+        name, n = f"{base}_{n}", n + 1
+    used.add(name)
+    return name
+
+
+def date_join_columns(
+    spec: CustomChart,
+    store: ResultStore,
+    date_cols: Mapping[str, Mapping[str, bool]],
+) -> DateJoinPlan:
+    """Give both sides of a date-keyed lookup a hidden text key, so the join never compares a date to text.
+
+    The resolved spec joins on the copies (R29): the browser compiles the same payload spec, so the
+    picture and the join are the same in both places, with nothing patched after compiling.
+    """
+    default_name = next(iter(spec.data)) if len(spec.data) == 1 else None
+    tables = {name: store.load(handle_id) for name, handle_id in spec.data.items()}
+    columns: dict[str, dict[str, tuple[str, bool]]] = {}
+    lookups: dict[tuple[str, str, str, str], tuple[str, str]] = {}
+    by_pair: dict[tuple[str, str, str, str, bool], tuple[str, str]] = {}
+    used: dict[str, set[str]] = {name: set() for name in tables}
+    null_keys: dict[str, dict[str, str]] = {}
+    null_counter = 0
+
+    for leaf in iter_resolved_leaves(spec.vega, default_data_name=default_name):
+        left_name = leaf.data_name
+        if left_name not in tables:
+            continue
+        for tx in leaf.transforms:
+            if "lookup" not in tx or not isinstance(tx.get("from"), dict):
+                continue
+            lkey = tx.get("lookup")
+            from_d = tx["from"].get("data")
+            rname = from_d.get("name") if isinstance(from_d, dict) else None
+            rkey = tx["from"].get("key")
+            if not (isinstance(lkey, str) and isinstance(rname, str) and isinstance(rkey, str)):
+                continue
+            if rname not in tables or rkey not in tables[rname].column_names:
+                continue
+            left_date = lkey in (date_cols.get(left_name) or {})
+            right_date = rkey in (date_cols.get(rname) or {})
+            if not (left_date or right_date):
+                continue
+            has_time = bool((date_cols.get(left_name) or {}).get(lkey)) or bool((date_cols.get(rname) or {}).get(rkey))
+            pair = (left_name, lkey, rname, rkey)
+            if pair in lookups:
+                continue
+            cached = by_pair.get((*pair, has_time))
+            if cached is not None:
+                lookups[pair] = cached
+                continue
+            lcols = frozenset(tables[left_name].column_names)
+            rcols = frozenset(tables[rname].column_names)
+            lhidden = _join_key_name(lcols, used[left_name], lkey, has_time)
+            rhidden = _join_key_name(rcols, used[rname], rkey, has_time)
+            columns.setdefault(left_name, {})[lhidden] = (lkey, has_time)
+            columns.setdefault(rname, {})[rhidden] = (rkey, has_time)
+            # m3: a null join key gets a distinct sentinel on each side so two nulls never match.
+            null_counter += 1
+            null_keys.setdefault(left_name, {})[lhidden] = f"\x00__jkey_null_l_{null_counter}"
+            null_counter += 1
+            null_keys.setdefault(rname, {})[rhidden] = f"\x00__jkey_null_r_{null_counter}"
+            lookups[pair] = by_pair[(*pair, has_time)] = (lhidden, rhidden)
+    return DateJoinPlan(columns, lookups, null_keys)
+
+
+def _join_key_text(val: Any, has_time: bool) -> Any:
+    text = _normalize_text_date(val) if isinstance(val, str) else _custom_cell(val)
+    if not isinstance(text, str):
+        return text
+    if not has_time:
+        return text[:10]
+    return text if len(text) > 10 else f"{text}T00:00:00"
+
+
+def build_custom_datasets(
+    spec: CustomChart,
+    store: ResultStore,
+    *,
+    date_cols: Mapping[str, Mapping[str, bool]] | None = None,
+    join_cols: Mapping[str, Mapping[str, tuple[str, bool]]] | None = None,
+    join_null_cols: Mapping[str, Mapping[str, str]] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Build inline JSON row arrays containing only columns referenced by ``spec.vega``."""
+    import pyarrow as pa
+
+    refs = _collect_referenced_columns(spec.vega)
+    datasets: dict[str, list[dict[str, Any]]] = {}
+    for name, handle_id in spec.data.items():
+        table = store.load(handle_id)
+        cols = [c for c in table.column_names if c in refs]
+        if not cols and table.column_names:
+            cols = [table.column_names[0]]
+        norm_cols = set((date_cols or {}).get(name) or {})
+        col_lists: dict[str, list[Any]] = {}
+        for c in cols:
+            ftype = table.schema.field(c).type
+            raw_vals = table.column(c).to_pylist()
+            converted: list[Any] = []
+            for v in raw_vals:
+                try:
+                    cv = _normalize_text_date(v) if (c in norm_cols and (pa.types.is_string(ftype) or pa.types.is_large_string(ftype))) else _custom_cell(v)
+                    json.dumps(cv, allow_nan=False)
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise InvalidRequestError(
+                        f"column {c!r} has unsupported type {type(v).__name__}",
+                        hint="cast the column to text or a number in run_sql",
+                    ) from exc
+                converted.append(cv)
+            col_lists[c] = converted
+        join_rows: dict[str, list[Any]] = {}
+        for hidden, (src, has_time) in ((join_cols or {}).get(name) or {}).items():
+            if src not in table.column_names:
+                continue
+            null_token = ((join_null_cols or {}).get(name) or {}).get(hidden, "\x00__jkey_null")
+            join_rows[hidden] = [null_token if v is None else _join_key_text(v, has_time) for v in table.column(src).to_pylist()]
+        n_rows = table.num_rows
+        datasets[name] = [{c: col_lists[c][i] for c in cols} | {h: vals[i] for h, vals in join_rows.items()} for i in range(n_rows)]
+    # Every cell already passed json.dumps(allow_nan=False) above and all keys are str, so this
+    # call cannot fail; the only check left is the size limit.
+    size = len(json.dumps(datasets, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+    if size > MAX_CUSTOM_DATA_BYTES:
+        raise InvalidRequestError(
+            f"custom chart data size {size} bytes exceeds limit {MAX_CUSTOM_DATA_BYTES}",
+            hint="aggregate the data first or bind fewer columns",
+        )
+    return datasets
+
+
+def custom_prepared(spec: CustomChart, store: ResultStore) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
+    """Return the resolved Vega-Lite spec and the dataset rows shared by the browser payload and the renderer."""
+    date_cols = custom_date_columns(spec, store)
+    join_plan = date_join_columns(spec, store, date_cols)
+    prepared = prepare_dates(spec.vega, date_cols, lookup_joins=join_plan.lookups)
+    datasets = build_custom_datasets(spec, store, date_cols=date_cols, join_cols=join_plan.columns, join_null_cols=join_plan.null_keys)
+    return prepared, datasets
+
+
+def _custom_data(spec: CustomChart, store: ResultStore) -> dict[str, Any]:
+    prepared, datasets = custom_prepared(spec, store)
+    return {
+        "views": {
+            "light": resolve_theme(prepared, "light", datasets=datasets),
+            "night": resolve_theme(prepared, "night", datasets=datasets),
+        },
+        "datasets": datasets,
+    }
 
 
 # ---------------------------------------------------------------- helpers

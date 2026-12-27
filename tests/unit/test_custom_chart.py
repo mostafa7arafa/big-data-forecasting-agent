@@ -359,7 +359,9 @@ def test_warnings_and_roundtrip(tmp_path):
     assert isinstance(parsed, CustomChart)
     assert chart_handles(parsed) == [h]
     assert validate_spec(parsed, store, {}) is None
-    assert charts.get(charts.save(parsed, dataset="demo", cutoff=None).chart_id).spec == parsed
+    from analyst.charts.render import render_custom
+
+    assert charts.get(charts.save(parsed, dataset="demo", cutoff=None, picture=render_custom(parsed, store)).chart_id).spec == parsed
     assert "predicted" in ROLES
 
 
@@ -379,7 +381,6 @@ SWEEP_EXCEPTIONS: dict[tuple[str, str, str], str] = {
     ("AXIS_TABLE", "labelAngle", "-1"): "negative angle in [-360, 360] is valid",
     ("HEADER_TABLE", "labelAngle", "-1"): "negative angle in [-360, 360] is valid",
     ("BIN_TABLE", "anchor", "-1"): "negative bin anchor in [-1e9, 1e9] is valid",
-    ("SCALE_TABLE", "domainMid", "-1"): "negative numeric domain bound is valid",
     ("VIEW_TABLE", "encoding", "{'x': 1}"): "dict container; keys validated by _check_channel in _walk_view",
     ("VIEW_TABLE", "spec", "{'x': 1}"): "dict container; validated recursively by _walk_view",
     ("TX_CALCULATE_TABLE", "calculate", "event.view.alert(1)"): "expression checked by check_expression immediately after apply_table",
@@ -806,7 +807,11 @@ def test_fix3_b1_timeunit_strings_blocked(tmp_path, tu: str, payload: str, pos: 
         vega = _base_vega(encoding={"x": {"datum": payload, "timeUnit": tu, "type": "temporal"}, "y": Y})
     else:  # value on text channel (non-pos, non-colour)
         vega = _base_vega(mark="text", encoding={"x": X, "y": Y, "text": {"value": payload, "timeUnit": tu}})
-    _assert_refused(store, _make({"main": h}, vega), "timeunit", "invalid string")
+    if (pos.startswith("filter_") or pos == "cond_test") and tu not in ("year", "month", "yearmonth", "quarter", "date", "day"):
+        # R30: composite / time-of-day filter units are refused before the value is checked.
+        _assert_refused(store, _make({"main": h}, vega), "timeunit", "not allowed in a field filter")
+    else:
+        _assert_refused(store, _make({"main": h}, vega), "timeunit", "invalid string")
 
 
 def test_fix3_b1_month_day_names_allowed_and_temporal_domain_blocked(tmp_path):
@@ -817,7 +822,7 @@ def test_fix3_b1_month_day_names_allowed_and_temporal_domain_blocked(tmp_path):
     assert validate_custom(_make({"main": h}, _base_vega(transform=[{"filter": {"field": "d", "timeUnit": "day", "equal": "monday"}}])), store, _backstop=False) == []
     _assert_refused(store, _make({"main": h}, _base_vega(mark={"type": "line", "clip": True}, encoding={"x": {"field": "d", "type": "temporal", "scale": {"domain": ["warn('zz')"]}}, "y": Y})), "scale.domain[0]", "temporal string")
     _assert_refused(store, _make({"main": h}, _base_vega(encoding={"x": {"field": "d", "type": "temporal"}, "y": Y, "color": {"datum": "warn('zz')", "timeUnit": "hours"}})), "color.datum", "invalid string")
-    _assert_refused(store, _make({"main": h}, _base_vega(transform=[{"filter": {"field": "d", "timeUnit": "hours", "equal": "Jan"}}])), "filter.equal", "invalid string")
+    _assert_refused(store, _make({"main": h}, _base_vega(transform=[{"filter": {"field": "d", "timeUnit": "hours", "equal": "Jan"}}])), "filter.timeUnit", "not allowed in a field filter")
 
 
 def test_fix3_b2_shared_colour_scale_predicted_refused(tmp_path):
@@ -868,12 +873,11 @@ def test_fix4_time_scale_number_format_and_as_m_refused(tmp_path):
         ({"x": X, "y": Y, "row": {**X, "header": {"format": "$15", "formatType": "number"}}}, "encoding.row.header.formatType"),
         ({"x": {"field": "d", "timeUnit": "month", "axis": {"formatType": "number"}}, "y": Y}, "encoding.x.axis.formatType"),
         ({"x": {"field": "d", "scale": {"type": "time"}, "axis": {"formatType": "number"}}, "y": Y}, "encoding.x.axis.formatType"),
-        ({"x": {"field": "d", "scale": {"type": "utc"}, "axis": {"formatType": "number"}}, "y": Y}, "encoding.x.axis.formatType"),
     ):
         _assert_refused(store, _make({"main": h}, _base_vega(encoding=enc_patch)), path, "formatType 'number' is not allowed on a time-scale channel")
 
-    # Route 2: scale.type 'time' / 'utc' implies temporal when type is omitted (axis, legend, text mark)
-    for scale_type in ("time", "utc"):
+    # Route 2: scale.type 'time' implies temporal when type is omitted (axis, legend, text mark)
+    for scale_type in ("time",):
         _assert_refused(store, _make({"main": h}, _base_vega(encoding={"x": {"field": "d", "scale": {"type": scale_type}, "axis": {"format": "$15"}}, "y": Y})), "encoding.x.axis.format", "time format")
         _assert_refused(store, _make({"main": h}, _base_vega(encoding={"x": X, "y": Y, "color": {"field": "d", "scale": {"type": scale_type}, "legend": {"format": "$15"}}})), "encoding.color.legend.format", "time format")
         _assert_refused(store, _make({"main": h}, _base_vega(mark="text", encoding={"x": X, "y": Y, "text": {"field": "d", "scale": {"type": scale_type}, "format": "$15"}})), "encoding.text.format", "time format")
@@ -1049,3 +1053,370 @@ def test_audit_direct_refusals(tmp_path, monkeypatch):
     _assert_refused(store, _make({"main": h}, _tx({"fold": [], "as": ["ka", "va"]})), "transform[0].fold", "list length")
     _assert_refused(store, _make({"main": h}, _base_vega(title="x" * 501)), "title", "text length")
     _assert_refused(store, _make({"main": h}, _enc("color", field="c", type="nominal", scale={"domain": ["A", "B"], "range": ["measured"]})), "scale.range", "match")
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "column_domain",
+        "row_domain",
+        "facet_domain",
+        "facet_domain_row",
+        "facet_domain_column",
+        "concat_0_column_domain",
+        "sel_store",
+    ],
+)
+def test_reserved_generated_dataset_names_refused(tmp_path, bad_name: str):
+    store = ResultStore(tmp_path)
+    h = _save(store, _base_table())
+    spec = _make({bad_name: h}, {"data": {"name": bad_name}, "mark": "point", "encoding": {"x": {"field": "d", "type": "temporal"}, "y": {"field": "y", "type": "quantitative"}}})
+    with pytest.raises(InvalidRequestError) as exc:
+        validate_custom(spec, store)
+    assert "generated dataset name" in exc.value.message.lower()
+    assert "rename" in exc.value.hint.lower()
+
+
+def test_r24_utc_and_domainmid_refused(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(store, _base_table())
+    Y = {"field": "y", "type": "quantitative"}
+    X = {"field": "d", "type": "temporal"}
+
+    for bad_tu in ("utcyear", "utcyearmonthdate", "utcmonth", "utcday", "utchours", "utcyearmonth"):
+        spec = _make({"main": h}, _base_vega(encoding={"x": {"field": "d", "type": "temporal", "timeUnit": bad_tu}, "y": Y}))
+        with pytest.raises(InvalidRequestError) as exc:
+            validate_custom(spec, store)
+        assert "local" in exc.value.hint.lower(), bad_tu
+
+    spec_utc_scale = _make({"main": h}, _base_vega(encoding={"x": {"field": "d", "type": "temporal", "scale": {"type": "utc"}}, "y": Y}))
+    with pytest.raises(InvalidRequestError) as exc:
+        validate_custom(spec_utc_scale, store)
+    assert "time" in exc.value.hint.lower() and "utc" in exc.value.hint.lower()
+
+    spec_mid = _make({"main": h}, _base_vega(encoding={"x": X, "y": Y, "color": {"field": "y", "type": "quantitative", "scale": {"domainMid": 20.0}}}))
+    with pytest.raises(InvalidRequestError) as exc:
+        validate_custom(spec_mid, store)
+    assert "domainmid" in exc.value.message.lower()
+    assert exc.value.hint
+
+
+def _text_date_handle(store: ResultStore) -> str:
+    return _save(
+        store,
+        pa.table({"d": ["2025-01-01", "2025-01-02", "2025-01-03"], "y": [10.0, 11.0, 12.0], "w": [1.0, 2.0, 3.0]}),
+        tag="textdates",
+    )
+
+
+def test_r28_derived_text_dates_refused_as_temporal(tmp_path):
+    store = ResultStore(tmp_path)
+    s = _text_date_handle(store)
+    h = _save(store, _base_table())
+    z = _save(store, pa.table({"d": pa.array([date(2025, 1, 1), date(2025, 1, 2)], type=pa.date32()), "day0": ["2025-01-01", "2025-01-02"]}), tag="z")
+    Y = {"field": "y", "type": "quantitative", "title": "U"}
+    XT = {"field": "dc", "type": "temporal", "title": "D"}
+
+    def vega(transforms: list[dict], x: dict, data: str = "main") -> dict:
+        return {"data": {"name": data}, "transform": transforms, "mark": "point", "encoding": {"x": x, "y": Y}}
+
+    cases = {
+        "calculate": _make({"main": s}, vega([{"calculate": "datum.d", "as": "dc"}], XT)),
+        "window": _make({"main": s}, vega([{"window": [{"op": "first_value", "field": "d", "as": "dc"}], "frame": [0, 0]}], XT)),
+        "fold": _make({"main": s}, vega([{"fold": ["d"], "as": ["kv", "dc"]}], XT)),
+        "lookup": _make({"main": h, "z": z}, vega([{"lookup": "d", "from": {"data": {"name": "z"}, "key": "d", "fields": ["day0"]}, "as": ["dc"]}], XT)),
+    }
+    for name, chart in cases.items():
+        with pytest.raises(InvalidRequestError) as exc:
+            validate_custom(chart, store, _backstop=False)
+        assert "derived text-date column" in exc.value.message, name
+        assert "cast the column to date" in exc.value.hint.lower(), name
+
+    # A timeUnit on the derived column is refused the same way.
+    _assert_refused(
+        store,
+        _make({"main": s}, vega([{"calculate": "datum.d", "as": "dc"}], {**XT, "timeUnit": "yearmonth"})),
+        "encoding.x.field",
+        "derived text-date",
+    )
+    # The same through a real date column keeps working.
+    ok_window = _make({"main": h}, vega([{"window": [{"op": "first_value", "field": "d", "as": "dc"}], "frame": [0, 0]}], XT))
+    assert validate_custom(ok_window, store, _backstop=False) == []
+    ok_calc = _make({"main": h}, vega([{"calculate": "datum.d", "as": "dc"}], XT))
+    assert validate_custom(ok_calc, store, _backstop=False) == []
+
+
+def test_r28_numeric_column_on_temporal_refused(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(store, pa.table({"yr": pa.array([2014, 2015, 2016], type=pa.int64()), "y": [1.0, 2.0, 3.0]}), tag="years")
+    Y = {"field": "y", "type": "quantitative", "title": "U"}
+    enc = {"x": {"field": "yr", "type": "temporal", "title": "Y"}, "y": Y}
+    with pytest.raises(InvalidRequestError) as exc:
+        validate_custom(_make({"main": h}, {"data": {"name": "main"}, "mark": "line", "encoding": enc}), store, _backstop=False)
+    assert "numeric column 'yr' cannot be used as temporal" in exc.value.message
+    assert "ordinal" in exc.value.hint and "date" in exc.value.hint.lower()
+
+    # A timeUnit alone (even with a quantitative type) makes it temporal.
+    enc_tu = {"x": {"field": "yr", "type": "quantitative", "title": "Y", "timeUnit": "year"}, "y": Y}
+    with pytest.raises(InvalidRequestError, match="numeric column 'yr'"):
+        validate_custom(_make({"main": h}, {"data": {"name": "main"}, "mark": "line", "encoding": enc_tu}), store, _backstop=False)
+
+    # Filters and transforms that make the column temporal are refused too.
+    flt = {"data": {"name": "main"}, "transform": [{"filter": {"field": "yr", "timeUnit": "year", "equal": 2015}}], "mark": "line", "encoding": {"x": {"field": "y", "type": "quantitative"}, "y": Y}}
+    with pytest.raises(InvalidRequestError, match="numeric column 'yr'"):
+        validate_custom(_make({"main": h}, flt), store, _backstop=False)
+    tx = {"data": {"name": "main"}, "transform": [{"timeUnit": "year", "field": "yr", "as": "yy"}], "mark": "line", "encoding": {"x": {"field": "y", "type": "quantitative"}, "y": Y}}
+    with pytest.raises(InvalidRequestError, match="numeric column 'yr'"):
+        validate_custom(_make({"main": h}, tx), store, _backstop=False)
+    # Plain ordinal years still draw.
+    ok = {"data": {"name": "main"}, "mark": "bar", "encoding": {"x": {"field": "yr", "type": "ordinal", "title": "Y"}, "y": Y}}
+    assert isinstance(validate_custom(_make({"main": h}, ok), store, _backstop=False), list)
+
+
+def test_parent_encoding_resolved_per_child_handle(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(store, _base_table())
+    s = _save(store, pa.table({"d": ["2025-01-01", "2025-01-02"], "y": [1.0, 2.0]}), tag="s")
+    Y = {"field": "y", "type": "quantitative", "title": "U"}
+    X = {"field": "d", "type": "temporal", "title": "D"}
+    vega = {
+        "encoding": {"x": X, "y": Y},
+        "layer": [{"data": {"name": "m"}, "mark": "line"}, {"data": {"name": "s"}, "mark": "point"}],
+    }
+    # The parent encoding is checked against each child's own handle, not a missing default.
+    assert isinstance(validate_custom(_make({"m": h, "s": s}, vega), store, _backstop=False), list)
+    bad = {
+        "encoding": {"x": {"field": "nope", "type": "temporal"}, "y": Y},
+        "layer": [{"data": {"name": "m"}, "mark": "line"}, {"data": {"name": "s"}, "mark": "point"}],
+    }
+    _assert_refused(store, _make({"m": h, "s": s}, bad), "layer[0].encoding.x.field", "unknown column 'nope'")
+
+
+def test_composite_time_units_accepted(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(store, pa.table({"d": pa.array([date(2025, 1, 1), date(2025, 1, 2)], type=pa.date32()), "y": [1.0, 2.0]}), tag="c")
+    Y = {"field": "y", "type": "quantitative", "title": "U"}
+    for tu in ("yearmonthdatehours", "yearmonthdatehoursminutesseconds", "monthdatehours", "hoursminutes"):
+        vega = {"data": {"name": "main"}, "width": 800, "mark": "bar", "encoding": {"x": {"field": "d", "timeUnit": tu, "type": "ordinal"}, "y": Y}}
+        assert isinstance(validate_custom(_make({"main": h}, vega), store, _backstop=False), list), tu
+
+
+def test_r29_derived_lookup_key_refused_and_hidden_key_kept_out_of_tooltips(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(store, _base_table())
+    s = _save(store, pa.table({"d": ["2025-01-01", "2025-01-02"], "w": [7.0, 8.0]}), tag="s")
+    Y = {"field": "y", "type": "quantitative", "title": "U"}
+    X = {"field": "d", "type": "temporal", "title": "D"}
+
+    def with_lookup(transforms: list[dict]) -> CustomChart:
+        return _make(
+            {"main": h, "s": s},
+            {
+                "data": {"name": "main"},
+                "transform": transforms,
+                "mark": "point",
+                "encoding": {"x": X, "y": Y},
+            },
+        )
+
+    cases = {
+        "timeUnit": [{"timeUnit": "yearmonthdate", "field": "d", "as": "dd"}, {"lookup": "dd", "from": {"data": {"name": "s"}, "key": "d", "fields": ["w"]}, "as": ["wv"]}],
+        "calculate": [{"calculate": "datum.d", "as": "dc"}, {"lookup": "dc", "from": {"data": {"name": "s"}, "key": "d", "fields": ["w"]}, "as": ["wv"]}],
+        "window": [{"window": [{"op": "first_value", "field": "d", "as": "dd"}], "frame": [0, 0]}, {"lookup": "dd", "from": {"data": {"name": "s"}, "key": "d", "fields": ["w"]}, "as": ["wv"]}],
+    }
+    for name, transforms in cases.items():
+        with pytest.raises(InvalidRequestError) as exc:
+            validate_custom(with_lookup(transforms), store, _backstop=False)
+        assert "made by a transform" in exc.value.message, name
+        assert "run_sql" in exc.value.hint.lower(), name
+
+    # A stored date key joins fine, and tooltip: true shows only the encoded fields: the compiled
+    # tooltip signal never mentions the hidden text key.
+    import json
+
+    import vl_convert as vlc
+
+    from analyst.charts.payload import custom_prepared
+    from analyst.charts.theme import resolve_theme
+
+    good = [
+        {"lookup": "d", "from": {"data": {"name": "s"}, "key": "d", "fields": ["w"]}, "as": ["wv"]},
+    ]
+    tooltip_vega = {
+        "data": {"name": "main"},
+        "transform": good,
+        "mark": {"type": "point", "tooltip": True},
+        "encoding": {"x": X, "y": {"field": "wv", "type": "quantitative"}},
+    }
+    chart = _make({"main": h, "s": s}, tooltip_vega)
+    assert isinstance(validate_custom(chart, store, _backstop=False), list)
+    prepared, datasets = custom_prepared(chart, store)
+    light = resolve_theme(prepared, "light")
+    light["datasets"] = datasets
+    compiled = vlc.vegalite_to_vega(light, vl_version="6.4")
+    signals = [
+        m["encode"]["update"]["tooltip"]["signal"]
+        for m in compiled["marks"]
+        if isinstance(m.get("encode", {}).get("update", {}).get("tooltip"), dict)
+        and "signal" in m["encode"]["update"]["tooltip"]
+    ]
+    assert signals, json.dumps(compiled.get("marks"))[:400]
+    assert all("__jkey" not in sig for sig in signals)
+    assert all("datum[\"wv\"]" in sig and "datum[\"d\"]" in sig for sig in signals)
+
+    # mark.tooltip objects stay refused, so {"content": "data"} cannot get in.
+    for bad_tooltip in ({"content": "data"}, {"content": "encoding"}):
+        vega = {**tooltip_vega, "mark": {"type": "point", "tooltip": bad_tooltip}}
+        with pytest.raises(InvalidRequestError) as exc:
+            validate_custom(_make({"main": h, "s": s}, vega), store, _backstop=False)
+        assert "mark.tooltip" in exc.value.message
+        assert exc.value.hint
+
+
+# ---------------------------------------------------------------- fix round 5
+
+
+def test_r30_filter_time_units(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(store, _base_table())
+    Y = {"field": "y", "type": "quantitative"}
+
+    for tu, val in (
+        ("year", "2025-01-02"),
+        ("month", "2025-01-02"),
+        ("yearmonth", "2025-01-02"),
+        ("quarter", "2025-01-02"),
+        ("date", "2025-01-02"),
+        ("day", "thursday"),
+    ):
+        vega = _base_vega(transform=[{"filter": {"field": "d", "timeUnit": tu, "equal": val}}])
+        assert isinstance(validate_custom(_make({"main": h}, vega), store, _backstop=False), list), tu
+
+    for bad in ("yearquarter", "yearweek", "week", "hours", "monthdate", "dayofyear", "yearmonthdate", "hoursminutes"):
+        vega = _base_vega(transform=[{"filter": {"field": "d", "timeUnit": bad, "gte": "2025-01-02"}}])
+        with pytest.raises(InvalidRequestError) as exc:
+            validate_custom(_make({"main": h}, vega), store, _backstop=False)
+        assert "filter.timeUnit" in exc.value.message, bad
+        assert bad in exc.value.message
+        hint = exc.value.hint.lower()
+        assert "range" in hint and "date" in hint, exc.value.hint
+        assert Y  # keep the local shape used across these tests
+
+
+@pytest.mark.parametrize(
+    ("name", "transform"),
+    [
+        ("calculate", {"calculate": "datum.y", "as": "__j"}),
+        ("aggregate", {"aggregate": [{"op": "mean", "field": "y", "as": "__j"}], "groupby": ["c"]}),
+        ("joinaggregate", {"joinaggregate": [{"op": "mean", "field": "y", "as": "__j"}]}),
+        ("window", {"window": [{"op": "mean", "field": "y", "as": "__j"}]}),
+        ("bin", {"bin": True, "field": "y", "as": ["__lo", "__hi"]}),
+        ("timeUnit", {"timeUnit": "month", "field": "d", "as": "__d"}),
+        ("fold", {"fold": ["y"], "as": ["__k", "v"]}),
+        ("lookup", {"lookup": "c", "from": {"data": {"name": "z"}, "key": "c", "fields": ["w"]}, "as": ["__v"]}),
+        ("regression", {"regression": "y", "on": "d", "as": ["__a", "b"]}),
+        ("density", {"density": "y", "as": ["value", "__d"]}),
+    ],
+)
+def test_m4_output_as_names_starting_double_underscore_refused(tmp_path, name: str, transform: dict):
+    store = ResultStore(tmp_path)
+    h = _save(store, _base_table())
+    z = _save(store, pa.table({"c": ["A"], "w": [1.0]}), tag="z")
+    vega = _tx(transform)
+    with pytest.raises(InvalidRequestError) as exc:
+        validate_custom(_make({"main": h, "z": z}, vega), store, _backstop=False)
+    assert "as" in exc.value.message
+    assert "reserved '__'" in exc.value.message, (name, exc.value.message)
+    assert exc.value.hint
+
+
+def test_m5_facet_counts_after_time_unit(tmp_path):
+    from datetime import datetime, timedelta
+
+    store = ResultStore(tmp_path)
+    hourly = _save(
+        store,
+        pa.table(
+            {
+                "ts": [datetime(2025, 6, 2) + timedelta(hours=i) for i in range(72)],
+                "trips": [float(i) for i in range(72)],
+            }
+        ),
+        tag="hourlyfacet",
+    )
+    Y = {"field": "trips", "type": "quantitative", "title": "Trips"}
+    vega = {
+        "data": {"name": "m"},
+        "mark": "line",
+        "encoding": {
+            "x": {"field": "ts", "timeUnit": "hours", "title": "Hour"},
+            "y": Y,
+            "row": {"field": "ts", "timeUnit": "yearmonthdate", "title": "Day"},
+        },
+        "height": 90,
+    }
+    assert isinstance(validate_custom(_make({"m": hourly}, vega), store, _backstop=False), list)
+
+    long = _save(
+        store,
+        pa.table(
+            {
+                "d": [date(2024, 1, 1) + timedelta(days=30 * i) for i in range(40)],
+                "y": [float(i) for i in range(40)],
+            }
+        ),
+        tag="longfacet",
+    )
+    year_vega = {
+        "data": {"name": "m"},
+        "mark": "line",
+        "encoding": {
+            "x": {"field": "d", "type": "temporal"},
+            "y": {"field": "y", "type": "quantitative", "title": "Y"},
+            "row": {"field": "d", "timeUnit": "year"},
+        },
+        "height": 90,
+    }
+    assert isinstance(validate_custom(_make({"m": long}, year_vega), store, _backstop=False), list)
+
+
+def test_m6_warns_when_colour_groups_exceed_colours(tmp_path):
+    store = ResultStore(tmp_path)
+    seven = [f"g{i}" for i in range(7)]
+    h = _save(store, pa.table({"g": seven, "q": list(range(1, 8)), "y": [float(i) for i in range(7)]}), tag="seven")
+    Y = {"field": "y", "type": "quantitative", "title": "Units"}
+    for field, ctype in (("g", "nominal"), ("q", "ordinal")):
+        vega = {
+            "data": {"name": "m"},
+            "mark": "bar",
+            "encoding": {
+                "x": {"field": field, "type": ctype},
+                "y": Y,
+                "color": {"field": field, "type": ctype},
+            },
+        }
+        warnings = validate_custom(_make({"m": h}, vega), store, _backstop=False)
+        assert "7 groups share 6 colours; group the small ones" in warnings, (field, warnings)
+
+    six = _save(store, pa.table({"g": [f"g{i}" for i in range(6)], "y": [1.0] * 6}), tag="six")
+    ok = {
+        "data": {"name": "m"},
+        "mark": "bar",
+        "encoding": {
+            "x": {"field": "g", "type": "nominal"},
+            "y": Y,
+            "color": {"field": "g", "type": "nominal"},
+        },
+    }
+    assert not any("share 6 colours" in w for w in validate_custom(_make({"m": six}, ok), store, _backstop=False))
+
+
+def test_m7_missing_data_hint_names_the_handle(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(store, _base_table())
+    Y = {"field": "y", "type": "quantitative", "title": "Units"}
+    vega = {"mark": "bar", "encoding": {"x": {"field": "d", "type": "temporal"}, "y": Y}}
+    with pytest.raises(InvalidRequestError) as exc:
+        validate_custom(_make({"m": h}, vega), store, _backstop=False)
+    assert "no data" in exc.value.message.lower()
+    assert 'add data: {"name": "m"}' in exc.value.hint

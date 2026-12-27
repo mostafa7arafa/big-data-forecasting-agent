@@ -33,7 +33,40 @@ ALLOWED_SHAPES = frozenset({"circle", "square", "cross", "diamond", "triangle-up
 ALLOWED_TRANSFORMS = frozenset({"aggregate", "joinaggregate", "window", "calculate", "filter", "bin", "timeUnit", "fold", "lookup", "regression", "density"})
 AGGREGATE_OPS = frozenset({"count", "valid", "missing", "distinct", "sum", "product", "mean", "average", "variance", "variancep", "stdev", "stdevp", "stderr", "median", "q1", "q3", "ci0", "ci1", "min", "max"})
 WINDOW_OPS = AGGREGATE_OPS | {"row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value"}
-TIME_UNITS = frozenset({"year", "quarter", "month", "week", "day", "date", "hours", "minutes", "seconds", "yearquarter", "yearmonth", "yearweek", "yearmonthdate", "monthdate", "hoursminutes", "utcyear", "utcyearmonth", "utcyearmonthdate", "utcmonth", "utcday", "utchours"})
+TIME_UNITS = frozenset({
+    "year", "quarter", "month", "week", "day", "dayofyear", "date", "hours", "minutes", "seconds", "milliseconds",
+    "yearquarter", "yearquartermonth", "yearmonth", "yearweek", "yearmonthdate", "yearmonthdatehours",
+    "yearmonthdatehoursminutes", "yearmonthdatehoursminutesseconds", "quartermonth", "monthdate", "monthdatehours",
+    "hoursminutes", "hoursminutesseconds", "minutesseconds", "secondsmilliseconds",
+})
+# R30: a field filter can only compare at these units; every other unit is refused.
+FILTER_TIME_UNITS = frozenset({"year", "month", "yearmonth", "quarter", "date", "day"})
+
+
+def _c_time_unit(v: Any, scope: Scope, path: str) -> None:
+    if isinstance(v, str) and v.startswith("utc"):
+        raise fail(path, f"UTC timeUnit {v!r} is not allowed", "use the local timeUnit without the 'utc' prefix")
+    c_enum(TIME_UNITS, "timeUnit")(v, scope, path)
+
+
+def _c_filter_time_unit(v: Any, scope: Scope, path: str) -> None:
+    _c_time_unit(v, scope, path)
+    if v not in FILTER_TIME_UNITS:
+        raise fail(
+            path,
+            f"timeUnit {v!r} is not allowed in a field filter",
+            "use a range on the date itself instead, e.g. {\"filter\": {\"field\": \"d\", \"range\": [\"2025-01-01\", \"2025-12-31\"]}}",
+        )
+
+
+def _c_scale_type(v: Any, scope: Scope, path: str) -> None:
+    if v == "utc":
+        raise fail(path, "scale type 'utc' is not allowed", "use scale type 'time' (local time) instead of 'utc'")
+    c_enum(frozenset({"linear", "log", "pow", "sqrt", "symlog", "time", "ordinal", "band", "point", "quantile", "quantize", "threshold"}), "scale.type")(v, scope, path)
+
+
+def _c_no_domain_mid(_v: Any, _scope: Scope, path: str) -> None:
+    raise fail(path, "scale.domainMid is not allowed", "remove domainMid; diverging palettes are not part of the Survey Sheet theme")
 EVENT_NAMES = frozenset({"click", "dblclick", "pointerover", "pointerout", "wheel"})
 VEGA_CONSTANTS = frozenset({"PI", "E", "LN2", "LN10", "LOG2E", "LOG10E", "SQRT1_2", "SQRT2", "MAX_VALUE", "MIN_VALUE", "NaN", "Infinity", "POSITIVE_INFINITY", "NEGATIVE_INFINITY", "EPSILON", "MAX_SAFE_INTEGER", "MIN_SAFE_INTEGER", "null", "true", "false", "undefined"})
 FORBIDDEN_PARAM_NAMES = FORBIDDEN_IDENTIFIERS | EXPRESSION_FUNCTIONS | VEGA_CONSTANTS | {"datum", "event", "item", "parent", "group", "view", "width", "height", "padding", "autosize", "background", "cursor"}
@@ -296,6 +329,8 @@ def c_col(v: Any, scope: Scope, path: str) -> None:
 def c_new_col(v: Any, scope: Scope, path: str) -> None:
     if not isinstance(v, str) or not v or v in FORBIDDEN_IDENTIFIERS or not SAFE_COLUMN_RE.fullmatch(v):
         raise fail(path, f"invalid output column name {v!r}", "use letters, digits and underscores")
+    if v.startswith("__"):
+        raise fail(path, f"output column name {v!r} starts with reserved '__'", "use a name starting with a letter")
     check_as_col_digits(v, scope.allow_float, path)
 
 
@@ -560,9 +595,16 @@ RESOLVE_TABLE = TableSpec({
     "axis": c_resolve_map,
     "legend": c_resolve_map,
 })
+def _c_bin_step(v: Any, _s: Scope, path: str) -> None:
+    f = _to_float(v, path)
+    if not (0 < f <= 1e15):
+        raise fail(path, f"bin step {f} must be positive", "use a positive number")
+
+
 BIN_TABLE = TableSpec({
     "maxbins": c_int(2, MAX_BINS),
     "base": c_num(2, 100),
+    "step": _c_bin_step,
     "nice": c_bool,
     "binned": c_bool,
     "anchor": c_num(-1e9, 1e9),
@@ -661,11 +703,11 @@ MARK_TABLE = TableSpec({
     "aria": c_bool,
 }, frozenset({"type"}))
 SCALE_TABLE = TableSpec({
-    "type": c_enum(frozenset({"linear", "log", "pow", "sqrt", "symlog", "time", "utc", "ordinal", "band", "point", "quantile", "quantize", "threshold"}), "scale.type"),
+    "type": _c_scale_type,
     "domain": c_scale_domain,
     "domainMin": c_domain_bound,
     "domainMax": c_domain_bound,
-    "domainMid": c_num(-1e15, 1e15),
+    "domainMid": _c_no_domain_mid,
     "zero": c_bool,
     "nice": c_bool,
     "clamp": c_bool,
@@ -778,7 +820,7 @@ HEADER_TABLE = TableSpec({
 FACET_PART_TABLE = TableSpec({
     "field": c_col,
     "type": c_enum(DATA_TYPES, "facet.type"),
-    "timeUnit": c_enum(TIME_UNITS, "timeUnit"),
+    "timeUnit": _c_time_unit,
     "title": c_nullable(c_traced_str),
     "header": c_nullable(c_table(HEADER_TABLE)),
     "sort": c_sort,
@@ -802,7 +844,7 @@ ENCODING_ITEM_TABLE = TableSpec({
     "type": c_enum(DATA_TYPES, "type"),
     "aggregate": c_enum(AGGREGATE_OPS, "aggregate"),
     "bin": _BIN_FIELD,
-    "timeUnit": c_enum(TIME_UNITS, "timeUnit"),
+    "timeUnit": _c_time_unit,
     "sort": c_sort,
     "scale": c_scale_obj,
     "axis": c_nullable(c_table(AXIS_TABLE)),
@@ -833,7 +875,7 @@ FILTER_PARAM_TABLE = TableSpec({
 }, frozenset({"param"}))
 FILTER_FIELD_TABLE = TableSpec({
     "field": c_col,
-    "timeUnit": c_enum(TIME_UNITS, "timeUnit"),
+    "timeUnit": _c_filter_time_unit,
     "valid": c_bool,
     "equal": c_traced_scalar,
     "lt": c_traced_scalar,
@@ -891,7 +933,7 @@ TX_BIN_TABLE = TableSpec({
     "as": lambda v, s, p: c_new_col(v, s, p) if isinstance(v, str) else c_list(c_new_col, 2, 2)(v, s, p),
 }, frozenset({"bin", "field", "as"}))
 TX_TIMEUNIT_TABLE = TableSpec({
-    "timeUnit": c_enum(TIME_UNITS, "timeUnit"),
+    "timeUnit": _c_time_unit,
     "field": c_col,
     "as": c_new_col,
 }, frozenset({"timeUnit", "field", "as"}))

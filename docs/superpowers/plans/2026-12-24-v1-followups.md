@@ -51,6 +51,30 @@ The first version checked which keys a spec used, but not their values. My probe
 - Repeated joining of date columns can grow long text. The renderer's memory limit has to stop it.
 - A text filter inside a channel that has a time unit is refused, although it would be safe.
 
+## Rulings from Task 3: drawing a custom chart
+
+- **V1-R11: one spec, one set of rows.** The picture the agent sees and the browser are built from the same resolved Vega-Lite spec and rows. Nothing is patched after compiling.
+- **V1-R12: the compiled check is an allowlist** of keys, transform types, functions and event members, and it must hold without the first check. After layout, every colour in the picture must come from the theme, and red needs a bound forecast.
+- **V1-R13: a picture belongs to its chart.** `ChartStore.save` takes a `RenderedChart` and refuses it when its hash is not the hash of the chart being saved.
+- **V1-R14: a chart that draws nothing is an error.** Points without a position, or outside the clipped area, give a warning with the count.
+- **V1-R15: dates.** Times go out as local wall-clock text and a time zone in the data is dropped, not converted. Date text inside expressions is refused; the field filter is the way, and a bound without a time means the whole day. UTC scales and units are removed.
+- **V1-R16: refused with a hint instead of guessed:** a plain number (a year, for example) used as a date, and a text date that was changed inside the chart and then used as a date.
+- **V1-R18: a filter by time unit** takes year, month, yearmonth, quarter, date and day. Other units are refused with a hint to use a date range.
+- **V1-R19: ordered colours** are spread by the number of values, and more groups than colours gives a warning.
+- **V1-R17: joins on a date** use a hidden text copy of the key on both sides.
+
+### Known limits from Task 3
+
+- On a day when the clocks change in the viewer's time zone, two hourly points can share one position in the browser. The cure is to send all times as UTC and rewrite every scale, unit and format.
+- Looks only: weekday names appear twice on a time axis, and box plot whisker ends span the whole band.
+- The render worker runs as the same user. Its limits are memory, CPU, time, output size and a clean environment; it is not a sandbox.
+
 ## Open items
 
-- None yet.
+From the last review of Task 3, none of them blocking; to do with the chart tool in Task 5:
+
+- Ordered colours are counted before a filter inside the chart, so six years filtered to two still get two similar tans.
+- The warning about too many colour groups is wrong for binned colours and for a field filtered to a few values.
+- A copied date without a type on the x axis is refused as "draws no data".
+- Five or six ordered values are hard to tell apart as lines.
+- `width: "container"` is refused late with a poor hint, `tickCount: "month"` is refused, and sorting by a count needs a field.

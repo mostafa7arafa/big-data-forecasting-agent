@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import os
@@ -452,3 +453,455 @@ def test_histogram_prebinned_empty(store):
     )
     d = build_payload(_stored(HistogramChart(title="h", handle=h, bin="b", count="n")), store)["data"]
     assert d == {"edges": [], "counts": []}
+
+
+def test_custom_payload_nulls_types_columns_dates_and_cutoff(store):
+    from decimal import Decimal
+
+    from analyst.charts.custom import CustomChart
+    from analyst.charts.payload import MAX_CUSTOM_DATA_BYTES, build_custom_datasets
+
+    table = pa.table(
+        {
+            "d": pa.array([date(2025, 1, 1), date(2025, 1, 2), date(2025, 1, 3)], type=pa.date32()),
+            "y": pa.array([1.5, None, math.nan], type=pa.float64()),
+            "dec": pa.array([Decimal("12.34"), Decimal("56.78"), None], type=pa.decimal128(10, 2)),
+            "big": pa.array([2**53 + 1, 42, None], type=pa.int64()),
+            "unused": pa.array(["secret1", "secret2", "secret3"]),
+        }
+    )
+    h = _save(store, table, tag="custom_types")
+    spec = CustomChart(
+        title="Custom",
+        data={"main": h},
+        vega={
+            "data": {"name": "main"},
+            "mark": "line",
+            "encoding": {
+                "x": {"field": "d", "type": "temporal"},
+                "y": {"field": "y", "type": "quantitative"},
+                "size": {"field": "dec", "type": "quantitative"},
+                "opacity": {"field": "big", "type": "quantitative"},
+            },
+        },
+    )
+    payload = build_payload(_stored(spec, cutoff=date(2025, 6, 30)), store)
+    assert payload["cutoff"] == "2025-06-30"
+    assert set(payload["data"].keys()) == {"views", "datasets"}
+    assert set(payload["data"]["views"].keys()) == {"light", "night"}
+    rows = payload["data"]["datasets"]["main"]
+    assert len(rows) == 3
+    # Only referenced columns sent.
+    assert set(rows[0].keys()) == {"d", "y", "dec", "big"}
+    # Dates are zone-less ISO datetimes.
+    assert rows[0]["d"] == "2025-01-01T00:00:00"
+    # None and NaN stay null (never 0).
+    assert rows[1]["y"] is None
+    assert rows[2]["y"] is None
+    # Decimals become floats; ints > 2^53 become nearest float.
+    assert isinstance(rows[0]["dec"], float) and rows[0]["dec"] == 12.34
+    assert rows[2]["dec"] is None
+    assert isinstance(rows[0]["big"], float)
+    assert rows[1]["big"] == 42 and isinstance(rows[1]["big"], int)
+
+    # Datasets over 2 MB are refused with a hint.
+    n = 5_000
+    huge = _save(store, pa.table({"s": ["x" * 450] * n}), tag="huge_custom")
+    huge_spec = CustomChart(
+        title="Huge",
+        data={"main": huge},
+        vega={"data": {"name": "main"}, "mark": "point", "encoding": {"x": {"field": "s", "type": "nominal"}}},
+    )
+    with pytest.raises(InvalidRequestError) as exc:
+        build_custom_datasets(huge_spec, store)
+    assert str(MAX_CUSTOM_DATA_BYTES) in exc.value.message
+    assert "aggregate" in exc.value.hint.lower()
+
+
+def test_custom_text_dates_normalized_only_when_temporal_or_timeunit(store):
+    from analyst.charts.custom import CustomChart, validate_custom
+    from analyst.charts.payload import build_custom_datasets, custom_date_columns
+
+    table = pa.table(
+        {
+            "ds": ["2025-01-01", "2025-01-02", None],
+            "mon": ["2025-01", "2025-02", "2025-03"],
+            "ts": ["2025-01-01 08:30:00", "2025-01-02 09:00:00", "2025-01-03 10:15:00"],
+            "nom_d": ["2025-01-01", "2025-01-02", "2025-01-03"],
+            "y": [10.0, 20.0, 30.0],
+        }
+    )
+    h = _save(store, table, tag="text_dates")
+
+    spec_temporal = CustomChart(
+        title="Text Dates",
+        data={"s": h},
+        vega={
+            "data": {"name": "s"},
+            "mark": "bar",
+            "encoding": {
+                "x": {"field": "ds", "type": "temporal"},
+                "y": {"field": "y", "type": "quantitative"},
+                "color": {"field": "mon", "type": "ordinal", "timeUnit": "yearmonth"},
+                "tooltip": [
+                    {"field": "ts", "type": "temporal"},
+                    {"field": "nom_d", "type": "nominal"},
+                ],
+            },
+        },
+    )
+    dcols = custom_date_columns(spec_temporal, store)
+    assert dcols == {"s": {"ds": False, "mon": False, "ts": True}}
+    ds = build_custom_datasets(spec_temporal, store, date_cols=dcols)["s"]
+    assert ds[0]["ds"] == "2025-01-01T00:00:00"
+    assert ds[2]["ds"] is None
+    assert ds[0]["mon"] == "2025-01-01T00:00:00"
+    assert ds[1]["mon"] == "2025-02-01T00:00:00"
+    assert ds[0]["ts"] == "2025-01-01T08:30:00"
+    assert ds[0]["nom_d"] == "2025-01-01"
+
+    # When used as nominal without timeUnit, text stays untouched.
+    spec_nominal = CustomChart(
+        title="Nominal Dates",
+        data={"s": h},
+        vega={
+            "data": {"name": "s"},
+            "mark": "bar",
+            "encoding": {
+                "x": {"field": "mon", "type": "nominal"},
+                "y": {"field": "y", "type": "quantitative"},
+            },
+        },
+    )
+    dcols_nom = custom_date_columns(spec_nominal, store)
+    assert dcols_nom == {"s": {}}
+    ds_nom = build_custom_datasets(spec_nominal, store, date_cols=dcols_nom)["s"]
+    assert ds_nom[0]["mon"] == "2025-01"
+
+    # In validate_custom, text-date column counts toward date_range and exact cell matches.
+    spec_datum = CustomChart(
+        title="Month Filter",
+        data={"s": h},
+        vega={
+            "data": {"name": "s"},
+            "transform": [{"filter": {"field": "mon", "equal": "2025-02"}}],
+            "mark": "bar",
+            "encoding": {
+                "x": {"field": "mon", "type": "temporal", "timeUnit": "yearmonth"},
+                "y": {"field": "y", "type": "quantitative"},
+            },
+        },
+    )
+    assert validate_custom(spec_datum, store) == []
+
+    # Payload views apply prepare_dates before resolve_theme.
+    spec_pred = CustomChart(
+        title="Filtered",
+        data={"s": h},
+        vega={
+            "data": {"name": "s"},
+            "transform": [{"filter": {"field": "ds", "gte": "2025-01-02"}}],
+            "mark": "bar",
+            "encoding": {
+                "x": {"field": "ds", "type": "temporal"},
+                "y": {"field": "y", "type": "quantitative"},
+            },
+        },
+    )
+    payload = build_payload(_stored(spec_pred), store)
+    flt = payload["data"]["views"]["light"]["transform"][0]["filter"]
+    assert flt == {"field": "ds", "timeUnit": "yearmonthdate", "gte": "2025-01-02T00:00:00"}
+
+
+def test_referenced_columns_come_from_the_expression_tokens():
+    from analyst.charts.payload import _collect_referenced_columns
+
+    # I5: spaced and bracketed datum forms are columns too; a second regex would miss them.
+    refs = _collect_referenced_columns(
+        {
+            "data": {"name": "main"},
+            "transform": [
+                {"calculate": "datum. y * 100", "as": "z"},
+                {"filter": "!(datum[ 'y' ] > 15)"},
+                {"filter": {"field": "q", "range": [0, 3]}},
+            ],
+            "mark": "point",
+            "encoding": {"x": {"field": "d", "type": "temporal"}, "y": {"field": "z", "type": "quantitative"}},
+        }
+    )
+    assert {"d", "y", "q"} <= refs
+
+
+def test_custom_date_columns_follow_parent_encoding_into_child_handle(store):
+    from analyst.charts.custom import CustomChart
+    from analyst.charts.payload import build_custom_datasets, custom_date_columns
+
+    m = _save(store, pa.table({"d": pa.array([date(2025, 1, 1), date(2025, 1, 2)], type=pa.date32()), "y": [1.0, 2.0]}), tag="m")
+    s = _save(store, pa.table({"d": ["2025-01-01", "2025-01-02"], "y": [1.0, 2.0]}), tag="s")
+    spec = CustomChart(
+        title="Two Handles",
+        data={"m": m, "s": s},
+        vega={
+            "encoding": {"x": {"field": "d", "type": "temporal"}, "y": {"field": "y", "type": "quantitative"}},
+            "layer": [{"data": {"name": "m"}, "mark": "line"}, {"data": {"name": "s"}, "mark": "point"}],
+        },
+    )
+    # C.3: the child's text-date handle is temporal through the inherited parent encoding.
+    dcols = custom_date_columns(spec, store)
+    assert dcols["m"] == {"d": False}
+    assert dcols["s"] == {"d": False}
+    datasets = build_custom_datasets(spec, store, date_cols=dcols)
+    assert datasets["s"][0]["d"] == "2025-01-01T00:00:00"
+
+
+def test_custom_date_join_gives_both_sides_a_hidden_text_key(store):
+    from analyst.charts.custom import CustomChart
+    from analyst.charts.payload import (
+        custom_date_columns,
+        custom_prepared,
+        date_join_columns,
+    )
+
+    m = _save(store, pa.table({"d": pa.array([date(2025, 1, 1), date(2025, 1, 2)], type=pa.date32()), "y": [1.0, 2.0]}), tag="m")
+    s = _save(store, pa.table({"d": ["2025-01-01", "2025-01-02"], "w": [7.0, 8.0]}), tag="s")
+    spec = CustomChart(
+        title="Lookup",
+        data={"m": m, "s": s},
+        vega={
+            "data": {"name": "m"},
+            "transform": [{"lookup": "d", "from": {"data": {"name": "s"}, "key": "d", "fields": ["w"]}, "as": ["wv"]}],
+            "layer": [
+                {"mark": "line", "encoding": {"x": {"field": "d", "type": "temporal"}, "y": {"field": "y", "type": "quantitative"}}},
+                {"mark": "point", "encoding": {"x": {"field": "d", "type": "temporal"}, "y": {"field": "wv", "type": "quantitative"}}},
+            ],
+        },
+    )
+    dcols = custom_date_columns(spec, store)
+    plan = date_join_columns(spec, store, dcols)
+    # R29: both sides get a hidden text copy of the key; the name never collides with a user column.
+    left_hidden = plan.lookups[("m", "d", "s", "d")][0]
+    right_hidden = plan.lookups[("m", "d", "s", "d")][1]
+    assert left_hidden.startswith("__jkey_") and right_hidden.startswith("__jkey_")
+    assert left_hidden not in {"d", "y"} and right_hidden not in {"d", "w"}
+    prepared, datasets = custom_prepared(spec, store)
+    lookup = prepared["transform"][0]
+    assert lookup["lookup"] == left_hidden
+    assert lookup["from"]["key"] == right_hidden
+    # Day text on both sides (neither has a time of day), so the join compares text to text.
+    assert datasets["m"][0][left_hidden] == "2025-01-01"
+    assert datasets["s"][0][right_hidden] == "2025-01-01"
+    # The copied columns are only in the rows; the user's own dates are untouched.
+    assert datasets["s"][0]["d"] == "2025-01-01T00:00:00"
+
+
+def test_custom_payload_time_and_unsupported_columns(store):
+    from analyst.charts.custom import CustomChart
+    from analyst.charts.payload import build_custom_datasets
+
+    table = pa.table(
+        {
+            "tod": pa.array([datetime(2025, 1, 1, 1, 2, 3).time(), datetime(2025, 1, 1, 4, 5, 6).time()], type=pa.time64("us")),
+            "blob": pa.array([b"\x00\x01", b"\x02\x03"], type=pa.binary()),
+            "y": [1.0, 2.0],
+        }
+    )
+    h = _save(store, table, tag="types")
+    # D.6: a TIME column becomes readable text, never a TypeError.
+    time_spec = CustomChart(
+        title="Times",
+        data={"m": h},
+        vega={"data": {"name": "m"}, "mark": "bar", "encoding": {"x": {"field": "tod", "type": "nominal"}, "y": {"field": "y", "type": "quantitative"}}},
+    )
+    rows = build_custom_datasets(time_spec, store)["m"]
+    assert [r["tod"] for r in rows] == ["01:02:03", "04:05:06"]
+    # Any other type JSON cannot carry is named in an InvalidRequestError, never a bare TypeError.
+    blob_spec = CustomChart(
+        title="Blobs",
+        data={"m": h},
+        vega={"data": {"name": "m"}, "mark": "bar", "encoding": {"x": {"field": "blob", "type": "nominal"}, "y": {"field": "y", "type": "quantitative"}}},
+    )
+    with pytest.raises(InvalidRequestError) as exc:
+        build_custom_datasets(blob_spec, store)
+    assert "column 'blob'" in exc.value.message
+    assert exc.value.hint
+
+
+# ---------------------------------------------------------------- fix round 5
+
+
+def _cie76(c1: str, c2: str) -> float:
+    def rgb(hx: str) -> tuple[float, float, float]:
+        h = hx.lstrip("#")
+        return (int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0)
+
+    def lab(hx: str) -> tuple[float, float, float]:
+        r, g, b = rgb(hx)
+
+        def lin(c: float) -> float:
+            return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+        r, g, b = lin(r), lin(g), lin(b)
+        x = 0.4124564 * r + 0.3575761 * g + 0.1804375 * b
+        y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b
+        z = 0.0193339 * r + 0.1191920 * g + 0.9503041 * b
+
+        def f(t: float) -> float:
+            return t ** (1 / 3) if t > 0.008856 else 7.787 * t + 16 / 116
+
+        fx, fy, fz = f(x / 0.95047), f(y / 1.0), f(z / 1.08883)
+        return (116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz))
+
+    l1, l2 = lab(c1), lab(c2)
+    return sum((a - b) ** 2 for a, b in zip(l1, l2)) ** 0.5
+
+
+def test_custom_ordinal_colour_range_spreads_by_distinct_values(store):
+    from analyst.charts.custom import CustomChart, validate_custom
+    from analyst.charts.payload import _custom_data
+    from analyst.charts.theme import theme_config
+
+    n = 12
+    table = pa.table(
+        {
+            "d": [date(2025, 1, 1 + i) for i in range(n)],
+            "y": [float(i) for i in range(n)],
+            "g2": [i % 2 + 1 for i in range(n)],
+            "g3": [i % 3 + 1 for i in range(n)],
+            "g4": [i % 4 + 1 for i in range(n)],
+        }
+    )
+    h = _save(store, table, tag="ordspread")
+
+    def chart(field: str, **extra) -> CustomChart:
+        return CustomChart(
+            title="Ordinal",
+            data={"m": h},
+            vega={
+                "data": {"name": "m"},
+                "mark": "point",
+                "encoding": {
+                    "x": {"field": "d", "type": "temporal"},
+                    "y": {"field": "y", "type": "quantitative"},
+                    "color": {"field": field, "type": "ordinal", **extra},
+                },
+            },
+        )
+
+    for field, count in (("g2", 2), ("g3", 3), ("g4", 4)):
+        spec = chart(field)
+        validate_custom(spec, store)
+        views = _custom_data(spec, store)["views"]
+        for theme_name in ("light", "night"):
+            ordinal = theme_config(theme_name)["range"]["ordinal"]
+            rng = views[theme_name]["encoding"]["color"]["scale"]["range"]
+            assert len(rng) == count
+            assert rng[0] == ordinal[0] and rng[-1] == ordinal[-1]
+            for a, b in itertools.pairwise(rng):
+                assert _cie76(a, b) >= 15.0, (theme_name, field, a, b)
+
+    # A spec-set domain or range is never touched.
+    explicit = chart("g2", scale={"domain": [1, 2], "range": ["cat-1", "cat-2"]})
+    views = _custom_data(explicit, store)["views"]
+    assert views["light"]["encoding"]["color"]["scale"]["domain"] == [1, 2]
+    assert views["light"]["encoding"]["color"]["scale"]["range"] == [theme_config("light")["range"]["category"][0], theme_config("light")["range"]["category"][1]]
+
+    # A derived field and a timeUnit field use the category colours.
+    derived = CustomChart(
+        title="Derived",
+        data={"m": h},
+        vega={
+            "data": {"name": "m"},
+            "transform": [{"calculate": "datum.y * 1", "as": "der"}],
+            "mark": "point",
+            "encoding": {
+                "x": {"field": "d", "type": "temporal"},
+                "y": {"field": "y", "type": "quantitative"},
+                "color": {"field": "der", "type": "ordinal"},
+            },
+        },
+    )
+    validate_custom(derived, store)
+    views = _custom_data(derived, store)["views"]
+    for theme_name in ("light", "night"):
+        assert views[theme_name]["encoding"]["color"]["scale"]["range"] == theme_config(theme_name)["range"]["category"]
+
+    tu_spec = chart("d", timeUnit="month")
+    validate_custom(tu_spec, store)
+    views = _custom_data(tu_spec, store)["views"]
+    for theme_name in ("light", "night"):
+        assert views[theme_name]["encoding"]["color"]["scale"]["range"] == theme_config(theme_name)["range"]["category"]
+
+
+def test_custom_date_join_null_keys_never_match(store):
+    from analyst.charts.custom import CustomChart, validate_custom
+    from analyst.charts.payload import (
+        build_custom_datasets,
+        custom_date_columns,
+        date_join_columns,
+    )
+
+    m = _save(store, pa.table({"d": [None, date(2025, 1, 1), date(2025, 1, 2)], "y": [1.0, 2.0, 3.0]}), tag="lnull")
+    r = _save(store, pa.table({"d": [None, date(2025, 1, 1), date(2025, 1, 3)], "w": [7.0, 8.0, 9.0]}), tag="rnull")
+    spec = CustomChart(
+        title="Null Join",
+        data={"m": m, "r": r},
+        vega={
+            "data": {"name": "m"},
+            "transform": [{"lookup": "d", "from": {"data": {"name": "r"}, "key": "d", "fields": ["w"]}, "as": ["wv"]}],
+            "mark": "point",
+            "encoding": {"x": {"field": "d", "type": "temporal"}, "y": {"field": "wv", "type": "quantitative"}},
+        },
+    )
+    validate_custom(spec, store)
+    dcols = custom_date_columns(spec, store)
+    plan = date_join_columns(spec, store, dcols)
+    left_hidden, right_hidden = plan.lookups[("m", "d", "r", "d")]
+    rows = build_custom_datasets(spec, store, date_cols=dcols, join_cols=plan.columns, join_null_cols=plan.null_keys)
+    assert rows["m"][0][left_hidden] is not None and rows["r"][0][right_hidden] is not None
+    assert rows["m"][0][left_hidden] != rows["r"][0][right_hidden]
+    assert rows["m"][1][left_hidden] == rows["r"][1][right_hidden]
+
+
+def test_hidden_join_key_avoids_handle_columns(store):
+    from analyst.charts.custom import CustomChart, validate_custom
+    from analyst.charts.payload import (
+        build_custom_datasets,
+        custom_date_columns,
+        date_join_columns,
+    )
+
+    m = _save(
+        store,
+        pa.table({"d": [date(2025, 1, 1), date(2025, 1, 2)], "y": [1.0, 2.0], "__jkey_d": ["user-left", "user-left-2"]}),
+        tag="left",
+    )
+    r = _save(
+        store,
+        pa.table({"d": [date(2025, 1, 1), date(2025, 1, 2)], "w": [7.0, 8.0], "__jkey_d": ["user-right", "user-right-2"]}),
+        tag="right",
+    )
+    spec = CustomChart(
+        title="Hidden Key Collision",
+        data={"m": m, "r": r},
+        vega={
+            "data": {"name": "m"},
+            "transform": [{"lookup": "d", "from": {"data": {"name": "r"}, "key": "d", "fields": ["w"]}, "as": ["wv"]}],
+            "mark": "point",
+            "encoding": {
+                "x": {"field": "d", "type": "temporal"},
+                "y": {"field": "wv", "type": "quantitative"},
+                "tooltip": {"field": "__jkey_d", "type": "nominal"},
+            },
+        },
+    )
+    validate_custom(spec, store)
+    dcols = custom_date_columns(spec, store)
+    plan = date_join_columns(spec, store, dcols)
+    left_hidden, right_hidden = plan.lookups[("m", "d", "r", "d")]
+    assert left_hidden.startswith("__jkey_") and right_hidden.startswith("__jkey_")
+    assert left_hidden not in {"d", "y", "__jkey_d", "w"}
+    assert right_hidden not in {"d", "y", "__jkey_d", "w"}
+    rows = build_custom_datasets(spec, store, date_cols=dcols, join_cols=plan.columns, join_null_cols=plan.null_keys)
+    assert rows["m"][0]["__jkey_d"] == "user-left"
+    assert rows["r"][0]["__jkey_d"] == "user-right"
+    assert rows["m"][0][left_hidden] == rows["r"][0][right_hidden] == "2025-01-01"
