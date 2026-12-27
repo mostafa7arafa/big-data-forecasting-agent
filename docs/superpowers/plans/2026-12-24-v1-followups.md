@@ -166,6 +166,7 @@ Two more runs, each with the 25-bar chart and "the 12 busiest zones as horizonta
 - **V1-R48: the newest answer with a chart shows the selected version; earlier answers keep theirs** with a plain tag and the download.
 - **V1-R49: writes to one chart's history go out one at a time, in order.** A click overtaken before it was sent is skipped; after a failure the card shows what the Store holds. While the list is unknown (first read, or a failed read) version, undo and type are off and "Try again" is offered, because a switch would start a second history.
 - **V1-R50: the PNG is composed from the card**: title, handle, plot, legend, notes, at 2x, in the current theme and zoom, at most 8,000 px a side and 32 million pixels.
+- **V1-R51: counts of chart parts in a question are its wording, not results**: "25 bars", "6 panels", "168 labelled points" may be repeated in the answer. "Points" alone stay checked, because "rose 5 points" is a measured change.
 
 ### Live check of Task 9 (2026-12-27)
 
@@ -191,4 +192,3 @@ Asked for a separate second chart, it made one in 4 of 4 with the final wording.
 - For the owner's review: averages in a table show up to six decimals, a different number in each row (30.58519 above 30.914222).
 - From the live check of Task 7, for the owner's review: monthly bars on a time axis come out very thin (a time unit with a band would widen them), and a custom chart has a hover box only when the agent asks for one.
 - Five or six ordered values are hard to tell apart as lines. For the owner's review.
-- "168 points" in a question does not exempt 168 in the answer's prose, unlike "25 zones". Older than V1; look at it before the eval of Task 10.

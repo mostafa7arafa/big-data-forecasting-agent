@@ -3619,3 +3619,20 @@ def test_a_long_column_without_values_is_no_error():
 
     cols, _, _ = _extract_columns(pa.table({"x": pa.array([None] * 3000, pa.float64())}))
     assert cols == [[]]
+
+
+@pytest.mark.parametrize(
+    ("question", "answer", "left"),
+    [
+        ("Draw 25 bars with full labels", "The chart shows 25 bars.", []),
+        ("Split it into six small panels", "There are 6 panels.", []),
+        ("Plot 168 labelled points", "All 168 points are labelled.", []),
+        ("Plot 168 data points", "All 168 points are shown.", []),
+        # a change in points is a result, whoever named it first
+        ("Did the share rise 5 points?", "It rose 5 points.", [5.0]),
+        ("Did it rise 5 percentage points?", "It rose 5 percentage points.", [5.0]),
+        ("Plot 168 labelled points", "The peak is 169.", [169.0]),
+    ],
+)
+def test_counts_of_chart_parts_in_the_question(question, answer, left):
+    assert [n.value for n in extract_numbers(answer, exclude=question)] == left

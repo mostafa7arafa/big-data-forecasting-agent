@@ -254,6 +254,10 @@ _RANK_COUNT = [
     re.compile(r"\b(\d+)\s+(?:busiest|largest|highest|lowest|most|least)\b", re.IGNORECASE),
     # One modifier may sit between ("five dropoff zones").
     re.compile(r"\b(\d+)\s+(?:[A-Za-z-]+\s+)?(?:zones?|hours?|days?|months?|charts?)\b", re.IGNORECASE),
+    # Parts of a chart the question orders. Points only with a word that makes them
+    # marks: "rose 5 points" is a measured change and stays checked.
+    re.compile(r"\b(\d+)\s+(?:[A-Za-z-]+\s+)?(?:bars?|panels?|labels?)\b", re.IGNORECASE),
+    re.compile(r"\b(\d+)\s+(?:data|labell?ed|plotted)\s+points?\b", re.IGNORECASE),
 ]
 
 # A threshold a question sets ("the mean plus one sample standard deviation", "ddof=1")
