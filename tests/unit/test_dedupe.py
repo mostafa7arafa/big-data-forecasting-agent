@@ -159,7 +159,14 @@ def test_errors_not_cached():
 def test_never_dedupes(tool_name: str):
     assert tool_name not in DEDUPE_TOOLS
     assert DEDUPE_TOOLS == frozenset(
-        {"describe", "read_knowledge", "query_metrics", "make_chart", "make_table"}
+        {
+            "describe",
+            "read_knowledge",
+            "query_metrics",
+            "make_chart",
+            "make_table",
+            "draw_chart",
+        }
     )
     assert not (DEDUPE_TOOLS & ASYNC_TASK_TOOL_NAMES)
 
@@ -448,9 +455,9 @@ def test_make_chart_repeat_returns_same_chart_id(monkeypatch):
 
 def test_artifact_tool_names_shared():
     assert ARTIFACT_TOOLS == frozenset(
-        {"make_chart", "make_table", "select_chart_version"}
+        {"make_chart", "make_table", "select_chart_version", "draw_chart"}
     )
-    assert frozenset({"make_chart", "make_table"}) <= DEDUPE_TOOLS
+    assert frozenset({"make_chart", "make_table", "draw_chart"}) <= DEDUPE_TOOLS
     # select_chart_version changes state: never deduplicated.
     assert "select_chart_version" not in DEDUPE_TOOLS
 

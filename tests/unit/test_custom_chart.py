@@ -324,7 +324,7 @@ def test_facet_panel_and_row_limits(tmp_path):
 def test_bounds_constants_and_nesting(tmp_path):
     store = ResultStore(tmp_path)
     h = _save(store, _base_table())
-    for dim in (MAX_DIMENSION, {"step": 40}, "container"):
+    for dim in (MAX_DIMENSION, {"step": 40}):
         assert validate_custom(_make({"main": h}, _base_vega(width=dim, height=dim)), store, _backstop=False) == []
     _assert_refused(store, _make({"main": h}, _base_vega(width=MAX_DIMENSION + 1)), "width", "2000")
     _assert_refused(store, _make({"main": h}, _base_vega(mark={"type": "point", "size": MAX_MARK_SIZE + 1})), "mark.size", "range")
@@ -386,6 +386,7 @@ SWEEP_EXCEPTIONS: dict[tuple[str, str, str], str] = {
     ("TX_CALCULATE_TABLE", "calculate", "event.view.alert(1)"): "expression checked by check_expression immediately after apply_table",
     ("TX_CALCULATE_TABLE", "calculate", "99,999"): "expression checked by check_expression immediately after apply_table",
     ("TX_CALCULATE_TABLE", "calculate", "#ff0000"): "expression checked by check_expression immediately after apply_table",
+    ("AXIS_TABLE", "tickMinStep", "1e300"): "a finite positive tickMinStep is valid",
 }
 # Channel-specific exceptions: (table, key, label, channel) -> reason
 SWEEP_CHANNEL_EXCEPTIONS: frozenset[tuple[str, str, str, str]] = frozenset({
@@ -1420,3 +1421,244 @@ def test_m7_missing_data_hint_names_the_handle(tmp_path):
         validate_custom(_make({"m": h}, vega), store, _backstop=False)
     assert "no data" in exc.value.message.lower()
     assert 'add data: {"name": "m"}' in exc.value.hint
+
+
+# --- Fix round 1: validator rules for container, sequential role, hidden axes, tickMinStep ---
+
+
+def test_container_dimension_refused_without_recommending_it(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(store, _base_table())
+    for key in ("width", "height"):
+        with pytest.raises(InvalidRequestError) as exc:
+            validate_custom(
+                _make({"main": h}, _base_vega(**{key: "container"})),
+                store,
+                _backstop=False,
+            )
+        assert "container" in exc.value.message.lower()
+        assert "container" not in exc.value.hint.lower()
+        assert exc.value.hint
+
+
+def test_sequential_role_only_in_scale_range(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(store, _base_table())
+    for vega, path in (
+        (_base_vega(mark={"type": "rect", "color": "sequential"}), "mark.color"),
+        (
+            _base_vega(
+                encoding={
+                    "x": {"field": "d", "type": "temporal", "title": "Day"},
+                    "y": {"field": "y", "type": "quantitative", "title": "Units"},
+                    "color": {"value": "sequential"},
+                }
+            ),
+            "encoding.color.value",
+        ),
+        (
+            _enc(
+                "color",
+                field="c",
+                type="nominal",
+                condition={
+                    "test": {"field": "c", "equal": "A"},
+                    "value": "sequential",
+                },
+            ),
+            "encoding.color.condition.value",
+        ),
+    ):
+        with pytest.raises(InvalidRequestError) as exc:
+            validate_custom(_make({"main": h}, vega), store, _backstop=False)
+        assert "sequential" in exc.value.message.lower(), path
+        assert "measured" in exc.value.hint.lower(), path
+        assert "quantitative" in exc.value.hint.lower(), path
+
+    ok_heatmap = _base_vega(
+        mark="rect",
+        encoding={
+            "x": {"field": "d", "type": "temporal", "title": "Day"},
+            "y": {"field": "y", "type": "quantitative", "title": "Units"},
+            "color": {"field": "y", "type": "quantitative"},
+        },
+    )
+    assert validate_custom(_make({"main": h}, ok_heatmap), store, _backstop=False) == []
+    ok_range = _enc(
+        "color",
+        field="y",
+        type="quantitative",
+        scale={"range": ["sequential"]},
+    )
+    assert validate_custom(_make({"main": h}, ok_range), store, _backstop=False) == []
+
+
+def _line_layer(*, y_axis=None, x_axis=None, title: str = "Units") -> dict:
+    y = {"field": "y", "type": "quantitative", "title": title}
+    if y_axis is not None:
+        y["axis"] = y_axis
+    x = {"field": "d", "type": "temporal", "title": "Day"}
+    if x_axis is not None:
+        x["axis"] = x_axis
+    return {"mark": "line", "encoding": {"x": x, "y": y}}
+
+
+def test_axis_hidden_warning_layered_shared_vs_independent(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(store, _base_table())
+
+    shared = {
+        "data": {"name": "main"},
+        "layer": [
+            _line_layer(),
+            {
+                "mark": "line",
+                "encoding": {
+                    "x": {"field": "d", "type": "temporal", "title": "Day"},
+                    "y": {
+                        "field": "y",
+                        "type": "quantitative",
+                        "title": "Units",
+                        "axis": None,
+                    },
+                },
+            },
+        ],
+    }
+    warnings = validate_custom(_make({"main": h}, shared), store, _backstop=False)
+    assert any("hidden" in w.lower() and "'y'" in w for w in warnings), warnings
+
+    independent = {
+        **shared,
+        "resolve": {"scale": {"y": "independent"}},
+    }
+    warnings = validate_custom(_make({"main": h}, independent), store, _backstop=False)
+    assert not any("hidden" in w.lower() for w in warnings), warnings
+
+    sparkline = _base_vega(
+        mark="line",
+        encoding={
+            "x": {"field": "d", "type": "temporal", "title": "Day", "axis": None},
+            "y": {"field": "y", "type": "quantitative", "title": "Units", "axis": None},
+        },
+    )
+    warnings = validate_custom(_make({"main": h}, sparkline), store, _backstop=False)
+    assert any("'x'" in w and "hidden" in w.lower() for w in warnings), warnings
+    assert any("'y'" in w and "hidden" in w.lower() for w in warnings), warnings
+
+    concat = {
+        "data": {"name": "main"},
+        "hconcat": [
+            {
+                "width": 200,
+                "height": 150,
+                "mark": "line",
+                "encoding": {
+                    "x": {"field": "d", "type": "temporal", "title": "Day"},
+                    "y": {
+                        "field": "y",
+                        "type": "quantitative",
+                        "title": "Units",
+                        "axis": None,
+                    },
+                },
+            },
+            {
+                "width": 200,
+                "height": 150,
+                "mark": "line",
+                "encoding": {
+                    "x": {"field": "d", "type": "temporal", "title": "Day"},
+                    "y": {"field": "y", "type": "quantitative", "title": "Units"},
+                },
+            },
+        ],
+    }
+    warnings = validate_custom(_make({"main": h}, concat), store, _backstop=False)
+    hidden = [w for w in warnings if "hidden" in w.lower()]
+    assert len(hidden) == 1 and "hconcat[0]" in hidden[0] and "'y'" in hidden[0], warnings
+
+    facet = {
+        "data": {"name": "main"},
+        "facet": {"field": "c", "type": "nominal"},
+        "spec": {
+            "width": 200,
+            "height": 150,
+            "mark": "line",
+            "encoding": {
+                "x": {"field": "d", "type": "temporal", "title": "Day"},
+                "y": {
+                    "field": "y",
+                    "type": "quantitative",
+                    "title": "Units",
+                    "axis": None,
+                },
+            },
+        },
+    }
+    warnings = validate_custom(_make({"main": h}, facet), store, _backstop=False)
+    assert any("hidden" in w.lower() and "'y'" in w for w in warnings), warnings
+
+
+def test_tick_min_step_on_axis_positive_finite_only(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(store, _base_table())
+    for value in (0.5, 1, 1.5, 1e300):
+        ok = _enc("y", axis={"tickMinStep": value})
+        assert validate_custom(_make({"main": h}, ok), store, _backstop=False) == []
+    for value in (0, -1, "1", True, 10**400):
+        bad = _enc("y", axis={"tickMinStep": value})
+        with pytest.raises(InvalidRequestError) as exc:
+            validate_custom(_make({"main": h}, bad), store, _backstop=False)
+        assert "tickminstep" in exc.value.message.lower() or "number" in exc.value.message.lower()
+        assert exc.value.hint
+    bad_scale = _enc("y", scale={"tickMinStep": 1})
+    with pytest.raises(InvalidRequestError) as exc:
+        validate_custom(_make({"main": h}, bad_scale), store, _backstop=False)
+    assert "tickminstep" in exc.value.message.lower()
+    assert exc.value.hint
+
+
+def test_nested_layer_independent_scale_no_false_axis_warning(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(store, _base_table())
+    X = {"field": "d", "type": "temporal", "title": "Day"}
+    Y = {"field": "y", "type": "quantitative", "title": "Units"}
+    inner = {
+        "resolve": {"scale": {"y": "independent"}},
+        "layer": [
+            {"mark": "line", "encoding": {"x": X, "y": {**Y, "axis": None}}},
+            {"mark": "line", "encoding": {"x": X, "y": Y}},
+        ],
+    }
+    outer = {"data": {"name": "main"}, "layer": [inner]}
+    warnings = validate_custom(_make({"main": h}, outer), store, _backstop=False)
+    assert not any("hidden" in w.lower() for w in warnings), warnings
+
+
+def test_duplicate_resolved_colour_roles_warn(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(store, _base_table())
+
+    def chart(colour_range):
+        return _enc(
+            "color",
+            field="c",
+            type="nominal",
+            scale={"domain": ["A", "B"], "range": colour_range},
+        )
+
+    for bad in (["cat-1", "measured"], ["comparison", "comparison"]):
+        warnings = validate_custom(
+            _make({"main": h}, chart(bad)), store, _backstop=False
+        )
+        assert any("same theme colour" in w.lower() for w in warnings), (
+            bad,
+            warnings,
+        )
+    good = validate_custom(
+        _make({"main": h}, chart(["measured", "comparison"])),
+        store,
+        _backstop=False,
+    )
+    assert not any("same theme colour" in w.lower() for w in good), good

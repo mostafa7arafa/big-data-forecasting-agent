@@ -95,6 +95,7 @@ from analyst.middleware.budget import (
 from analyst.middleware.budget import (
     retry_model_error as _retry_model_error,
 )
+from analyst.middleware.chart_preview import ChartPreview
 from analyst.middleware.chart_versions import ChartVersions
 from analyst.middleware.cost import _with_cost
 from analyst.middleware.dedupe import DedupeReadCalls
@@ -457,7 +458,10 @@ def build_analyst_agent(
     #     them, and reserves each helper's maximum against that guard.
     # 11. analyst_budget() — soft budget notes (40/25) + hard guard (150/60, end).
     # 12. extra_middleware — caller and later-task extensions.
-    # 13. SteerInbox — drains the steer inbox before each model call. Analyst
+    # 13. ChartPreview — attaches the latest custom chart picture to the next
+    #     outgoing model request only (vision models; never saved in state).
+    #     Placed just before SteerInbox so a steer cannot hide the picture.
+    # 14. SteerInbox — drains the steer inbox before each model call. Analyst
     #     only: the background worker and helpers do not get this middleware.
     middleware: list[AgentMiddleware] = [
         FilesystemMiddleware(backend=backend, tools=list(FS_TOOLS)),
@@ -482,6 +486,7 @@ def build_analyst_agent(
         HelperLedger(),
         *analyst_budget(),
         *extra_middleware,
+        ChartPreview(),
         SteerInbox(),
     ]
     specs = [

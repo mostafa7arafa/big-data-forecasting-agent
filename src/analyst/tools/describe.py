@@ -30,7 +30,7 @@ def describe(target: str, runtime: ToolRuntime[AnalystContext]) -> Result:
             except UnknownNameError as exc:
                 raise UnknownNameError(
                     f"unknown chart {target}",
-                    hint="use a chart id returned by make_chart or make_table in this segment",
+                    hint="use a chart id returned by make_chart, draw_chart or make_table in this segment",
                 ) from exc
             spec = json.dumps(
                 stored.spec.model_dump(mode="json"),
@@ -41,7 +41,7 @@ def describe(target: str, runtime: ToolRuntime[AnalystContext]) -> Result:
         if target.startswith("c_"):
             raise InvalidRequestError(
                 f"unknown chart id {target!r}",
-                hint="chart ids look like c_<10 hex characters>; use a chart id returned by make_chart or make_table",
+                hint="chart ids look like c_<10 hex characters>; use a chart id returned by make_chart, draw_chart or make_table",
             )
         try:
             text = service.describe(target)

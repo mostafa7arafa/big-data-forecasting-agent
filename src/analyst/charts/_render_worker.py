@@ -293,6 +293,147 @@ def _check_scenegraph_colors(sg: dict[str, Any], *, allow_predicted: bool) -> No
     walk(sg)
 
 
+def _vl_independent(node: dict[str, Any], ch: str) -> bool:
+    resolve = node.get("resolve") if isinstance(node.get("resolve"), dict) else {}
+    raw_scale = resolve.get("scale") if isinstance(resolve.get("scale"), dict) else {}
+    return isinstance(raw_scale, dict) and raw_scale.get(ch) == "independent"
+
+
+def _vl_channel_item(encoding: dict[str, Any], ch: str) -> dict[str, Any] | None:
+    defn = encoding.get(ch)
+    items = defn if isinstance(defn, list) else ([defn] if isinstance(defn, dict) else [])
+    for item in items:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("field"), str)
+            and item.get("type") in (None, "nominal", "ordinal")
+        ):
+            return item
+    return None
+
+
+def _vl_merge_encoding(node: dict[str, Any], inherited: dict[str, Any]) -> dict[str, Any]:
+    enc = dict(inherited)
+    if isinstance(node.get("encoding"), dict):
+        enc.update(node["encoding"])
+    return enc
+
+
+def _vl_collect_group(
+    node: dict[str, Any],
+    inherited_enc: dict[str, Any],
+    ch: str,
+) -> tuple[list[dict[str, Any]], list[tuple[dict[str, Any], dict[str, Any]]]]:
+    enc = _vl_merge_encoding(node, inherited_enc)
+    contributors: list[dict[str, Any]] = []
+    independent_children: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    if isinstance(node.get("layer"), list):
+        for child in node["layer"]:
+            if not isinstance(child, dict) or not ("mark" in child or "layer" in child):
+                continue
+            if "layer" in child and _vl_independent(child, ch):
+                independent_children.append((child, enc))
+                continue
+            child_contribs, child_independent = _vl_collect_group(child, enc, ch)
+            contributors.extend(child_contribs)
+            independent_children.extend(child_independent)
+    elif "mark" in node:
+        contributors.append(enc)
+    return contributors, independent_children
+
+
+def _has_stateful_sort(item: dict[str, Any]) -> bool:
+    return "sort" in item and item.get("sort") != "ascending"
+
+
+def _scale_domain_fields(domain: Any) -> list[str]:
+    if not isinstance(domain, dict):
+        return []
+    if isinstance(domain.get("field"), str):
+        return [domain["field"]]
+    fields = domain.get("fields")
+    if isinstance(fields, list):
+        return [
+            entry["field"]
+            for entry in fields
+            if isinstance(entry, dict) and isinstance(entry.get("field"), str)
+        ]
+    return []
+
+
+def _compiled_axis_scale_sort_true(
+    vg_spec: dict[str, Any], field: str, ch: str
+) -> bool:
+    for scale in vg_spec.get("scales", []):
+        if not isinstance(scale, dict):
+            continue
+        name = scale.get("name")
+        if not isinstance(name, str):
+            continue
+        if not (name == ch or name.endswith(f"_{ch}")):
+            continue
+        domain = scale.get("domain")
+        if field not in _scale_domain_fields(domain):
+            continue
+        if isinstance(domain, dict) and domain.get("sort") is True:
+            return True
+    return False
+
+
+def _sort_warning_text(ep: str, ch: str) -> str:
+    return (
+        f"{ep}.{ch}: layers sharing this {ch} axis have sorts that cannot combine, "
+        "so Vega-Lite drops every sort; use the same sort list or the same sort in "
+        f"every layer that has this channel (over the same handle), or leave {ch} "
+        "off the label layer. The same sort list in every layer always works "
+        "when the column has the same name in all of them."
+    )
+
+
+def _check_sort_warnings(vl_spec: dict[str, Any], vg_spec: dict[str, Any]) -> list[str]:
+    warnings: list[str] = []
+
+    def add(ep: str, ch: str) -> None:
+        msg = _sort_warning_text(ep, ch)
+        if msg not in warnings:
+            warnings.append(msg)
+
+    def walk(node: Any, path: str) -> None:
+        if not isinstance(node, dict):
+            return
+        if isinstance(node.get("layer"), list):
+            ep = f"{path}.encoding" if path else "encoding"
+            for ch in ("x", "y"):
+                if _vl_independent(node, ch):
+                    continue
+                contributors, _ = _vl_collect_group(node, {}, ch)
+                items = [i for enc in contributors if (i := _vl_channel_item(enc, ch))]
+                # Layers may name the shared column differently: judge the axis as a whole.
+                if len(items) < 2:
+                    continue
+                if any(
+                    _has_stateful_sort(item)
+                    and _compiled_axis_scale_sort_true(vg_spec, item["field"], ch)
+                    for item in items
+                ):
+                    add(ep, ch)
+            for index, child in enumerate(node["layer"]):
+                child_path = f"{path}.layer[{index}]" if path else f"layer[{index}]"
+                walk(child, child_path)
+        for key in ("hconcat", "vconcat", "concat"):
+            children = node.get(key)
+            if isinstance(children, list):
+                for index, child in enumerate(children):
+                    child_path = f"{path}.{key}[{index}]" if path else f"{key}[{index}]"
+                    walk(child, child_path)
+        if isinstance(node.get("spec"), dict):
+            spec_path = f"{path}.spec" if path else "spec"
+            walk(node["spec"], spec_path)
+
+    walk(vl_spec, "")
+    return warnings
+
+
 def main() -> int:
     # First, before any limit: a crash here must not be recorded as a desktop crash notice.
     _make_undumpable()
@@ -315,6 +456,7 @@ def main() -> int:
 
         vg_spec = vlc.vegalite_to_vega(vl_spec, vl_version="6.4")
         check_compiled(vg_spec, allow_predicted=allow_predicted)
+        warnings = _check_sort_warnings(vl_spec, vg_spec)
         sg = vlc.vega_to_scenegraph(vg_spec, allowed_base_urls=[])
         w = float(sg.get("width", 0))
         h = float(sg.get("height", 0))
@@ -323,7 +465,7 @@ def main() -> int:
                 f"laid-out chart size {int(w)}x{int(h)}px exceeds limit {_MAX_LAYOUT_PX}x{_MAX_LAYOUT_PX}px"
             )
         _check_scenegraph_colors(sg, allow_predicted=allow_predicted)
-        warnings = _check_scenegraph_data(sg, vg_spec)
+        warnings.extend(_check_scenegraph_data(sg, vg_spec))
         for msg in warnings:
             sys.stderr.write(f"WARNING: {msg}\n")
         if w > 0 and h > 0:

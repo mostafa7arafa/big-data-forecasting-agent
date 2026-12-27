@@ -161,10 +161,10 @@ def _service(dataset: DatasetConfig, cutoff: date | None) -> DataService:
 
 def _chart(service: DataService, dataset: DatasetConfig, cutoff: date | None, chart_id: str) -> StoredChart:
     if not CHART_ID_RE.fullmatch(chart_id):
-        raise HttpError(404, "unknown chart", "use a chart id returned by make_chart or make_table")
+        raise HttpError(404, "unknown chart", "use a chart id returned by make_chart, draw_chart or make_table")
     stored = service.charts.get(chart_id)
     if stored.dataset != dataset.name or stored.cutoff != cutoff:
-        raise HttpError(404, f"unknown chart {chart_id}", "use a chart id returned by make_chart or make_table")
+        raise HttpError(404, f"unknown chart {chart_id}", "use a chart id returned by make_chart, draw_chart or make_table")
     return stored
 
 

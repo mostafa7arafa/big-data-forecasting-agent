@@ -79,9 +79,46 @@ The first version checked which keys a spec used, but not their values. My probe
 - Looks only: weekday names appear twice on a time axis, and box plot whisker ends span the whole band.
 - The render worker runs as the same user. Its limits are memory, CPU, time, output size and a clean environment; it is not a sandbox.
 
+## Rulings from Task 6: draw_chart and looking
+
+- **V1-R26: a chart that cannot be drawn is not stored.** The plan's test wanted the chart back when its picture fails; V1-R13 stores a custom chart only with its checked picture, and that wins. The agent gets the reason. Only when a stored picture cannot be read back later does the chart stay, without a look.
+- **V1-R27: three draws per chart and question, counted by the distinct charts drawn.** Refused and repeated draws do not count. First there was no rule over different charts; then a live run, refused its fourth draw, drew the same data as a "new" chart, and the answer showed two charts. So a chart over the same results as one at its limit is refused too, and one question can draw at most six charts.
+- **V1-R28: at most two charts are drawn at a time in one server process**, because each may use 1 GB.
+- **V1-R29: the picture goes to the model once, on the outgoing request only.** It is never in the state, a checkpoint or the run trace.
+
+### Live check of Task 6 (2026-12-27)
+
+`openai:gpt-6-luna`, two threads at once, tracing off, on a copy of the code with the skill's example already corrected. A separate offline check showed that this model's outgoing request carries exactly one picture.
+
+| Turn | Draw calls (refused) | Time | Cost |
+|---|---|---|---|
+| A1 average fare by hour, 3-hour rolling average, peak marked | 2 (1) | 38 s | $0.0030 |
+| A2 bigger peak label, rename the rolling line | 1 | 11 s | $0.0010 |
+| B1 the same question as A1 | 1 | 46 s | $0.0036 |
+| B2 shade 16 to 19 | 1 | 20 s | $0.0018 |
+| B3 undo | 0 | 8 s | $0.0007 |
+
+Both threads found the same peak ($26.02 at hour 5), the changes kept the rest of the chart, and undo chose version 1. The refused call used `axis.tickMinStep`; the shaded band was too faint. Both went into the fix round.
+
+A second run asked for two crowded charts on purpose (25 bars with full labels in 420 px; 168 labelled points). The model looked and drew again: 3 draws, 107 s, $0.0090, and 2 draws, 51 s, $0.0045. The labels got better, not perfect: it cannot make 168 labels fit. The pictures showed two flaws the validator now warns about: layers with different sorts lose all sorting, and two roles with the same colour.
+
+Two more runs, each with the 25-bar chart and "the 12 busiest zones as horizontal bars, largest on top". The first ($0.0095 and $0.0122) showed that the sort warning was wrong in both directions and that the draw limit could be walked around. On the final code ($0.0156 and $0.0037) the 12-zone chart was right after 2 draws in 46 s. In the 25-bar chart the agent got the sort warning, fixed the order, made it worse on the third draw and went back with `select_chart_version`. All live checks together cost about 7 cents.
+
+- **V1-R30: whether a sort order was dropped is read from the compiled chart,** not guessed from the spec (`domain.sort` is `true` on the shared axis). Compared with the drawn order of 75 combinations.
+- **V1-R31: every data tool answers a wrong argument with at most three short errors and a hint,** for the chart kind the caller named, and never repeats the input.
+
+### Known limits from Task 6
+
+- A run stopped while a chart is being drawn may leave a stored chart that belongs to no version list. It is never shown.
+- LangSmith records what is sent to the model, so with tracing on the picture probably goes there too (not checked).
+
 ## Open items
 
-From the last review of Task 3, none of them blocking; to do with the chart tool in Task 5:
+- **An empty label is drawn as the word "null"** in a custom chart's text layer (seen live). Draw nothing, or warn.
+- **After going back to an earlier version the agent does not see that version again,** and once described the newer one in its answer. Show the picture after `select_chart_version` too.
+- **The answer check does not accept "25 busiest zones" as a count from the question** (it accepts "top 25"), nor "168 points". Such answers get one needless retry and the label "not verified". Older than V1; look at it before the eval of Task 10.
+
+From the last review of Task 3, none of them blocking; to do in Task 6, after `draw_chart`:
 
 - Ordered colours are counted before a filter inside the chart, so six years filtered to two still get two similar tans.
 - The warning about too many colour groups is wrong for binned colours and for a field filtered to a few values.

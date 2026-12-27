@@ -23,14 +23,14 @@ def _check_revises(charts, revises: str) -> None:
     if not isinstance(revises, str) or not CHART_ID_RE.fullmatch(revises):
         raise InvalidRequestError(
             f"invalid chart id {revises!r} to revise",
-            hint="use a chart id returned by make_chart or make_table in this segment",
+            hint="use a chart id returned by make_chart, draw_chart or make_table in this segment",
         )
     try:
         charts.get(revises)
     except UnknownNameError as exc:
         raise InvalidRequestError(
             f"cannot revise unknown chart {revises!r}",
-            hint="use a chart id returned by make_chart or make_table in this segment",
+            hint="use a chart id returned by make_chart, draw_chart or make_table in this segment",
         ) from exc
 
 

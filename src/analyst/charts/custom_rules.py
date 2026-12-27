@@ -315,6 +315,17 @@ def c_role(v: Any, scope: Scope, path: str) -> None:
         raise fail(path, "role 'predicted' is reserved for forecast handles", "use 'measured' for historical data")
 
 
+def c_direct_role(v: Any, scope: Scope, path: str) -> None:
+    """A colour role for a mark or encoding value: not the range-only sequential role."""
+    c_role(v, scope, path)
+    if v == "sequential":
+        raise fail(
+            path,
+            "role 'sequential' is only for a colour scale range",
+            "use measured, comparison, range or cat-1 to cat-6 here; for a heatmap put a quantitative field on color with no scale, or scale.range ['sequential']",
+        )
+
+
 def c_col(v: Any, scope: Scope, path: str) -> None:
     if not isinstance(v, str) or not v:
         raise fail(path, "column name must be a non-empty string", "pass a valid column name")
@@ -369,22 +380,32 @@ def c_param_ref(v: Any, scope: Scope, path: str) -> None:
 
 def c_dimension(v: Any, scope: Scope, path: str) -> None:
     if v == "container":
-        return
+        raise fail(
+            path,
+            "dimension 'container' is not allowed",
+            f"use a number <= {MAX_DIMENSION} or {{'step': n}}",
+        )
     if is_num(v):
         f = _to_float(v, path)
         if not (0 < f <= MAX_DIMENSION):
-            raise fail(path, f"dimension {f} must be in (0, {MAX_DIMENSION}]", f"use a number <= {MAX_DIMENSION}, {{'step': n}}, or 'container'")
+            raise fail(path, f"dimension {f} must be in (0, {MAX_DIMENSION}]", f"use a number <= {MAX_DIMENSION} or {{'step': n}}")
         return
     if isinstance(v, dict):
         apply_table(v, STEP_TABLE, scope, path)
         return
-    raise fail(path, f"invalid dimension {v!r}", f"use a number <= {MAX_DIMENSION}, {{'step': n}}, or 'container'")
+    raise fail(path, f"invalid dimension {v!r}", f"use a number <= {MAX_DIMENSION} or {{'step': n}}")
 
 
 def c_step_num(v: Any, _s: Scope, path: str) -> None:
     f = _to_float(v, path)
     if not (0 < f <= MAX_DIMENSION):
         raise fail(path, f"step {f} must be in (0, {MAX_DIMENSION}]", f"use a step <= {MAX_DIMENSION}")
+
+
+def c_tick_min_step(v: Any, _s: Scope, path: str) -> None:
+    f = _to_float(v, path)
+    if f <= 0:
+        raise fail(path, f"tickMinStep {f} must be above 0", "use a finite number above 0")
 
 
 def c_sort(v: Any, scope: Scope, path: str) -> None:
@@ -477,7 +498,7 @@ def c_channel_value(v: Any, scope: Scope, path: str) -> None:
     """Rule 3 colour=role; Rule 5 pos=pixel 0..2000 or width/height."""
     ch = scope.channel
     if ch in COLOR_CHANNELS:
-        c_role(v, scope, path)
+        c_direct_role(v, scope, path)
     elif ch in _BOUNDED_VAL_CHECKS:
         _BOUNDED_VAL_CHECKS[ch](v, scope, path)
     elif ch in POS_CHANNELS:
@@ -553,9 +574,9 @@ _BOUNDED_VAL_CHECKS: dict[str, Checker] = {
 _PX, _FS, _OFF = c_num(0, MAX_STR), c_num(1, 100), c_num(-MAX_STR, MAX_STR)
 _TRACED_LIST = c_list(c_traced_scalar, 0, MAX_LIST)
 _MARK_STYLE: dict[str, Checker] = {
-    "color": c_role,
-    "fill": c_nullable(c_role),
-    "stroke": c_nullable(c_role),
+    "color": c_direct_role,
+    "fill": c_nullable(c_direct_role),
+    "stroke": c_nullable(c_direct_role),
     "opacity": c_num(0, 1),
     "fillOpacity": c_num(0, 1),
     "strokeOpacity": c_num(0, 1),
@@ -752,6 +773,7 @@ AXIS_TABLE = TableSpec({
     "gridWidth": c_num(0, 20),
     "ticks": c_bool,
     "tickCount": c_int(1, 100),
+    "tickMinStep": c_tick_min_step,
     "tickSize": c_num(0, 50),
     "tickRound": c_bool,
     "tickExtra": c_bool,

@@ -372,10 +372,11 @@ def test_query_metrics_time_range_as_list():
 
 
 def test_query_metrics_time_range_wrong_length_is_rejected():
-    from pydantic import ValidationError
-
-    with pytest.raises(ValidationError):
-        invoke(query_metrics, {**MONTH, "time_range": ["2024-01-01"]})
+    msg = invoke(query_metrics, {**MONTH, "time_range": ["2024-01-01"]})
+    assert msg.status == "error"
+    assert msg.content.startswith("ERROR: invalid arguments for query_metrics:")
+    assert "time_range" in msg.content
+    assert "HINT: " in msg.content
 
 
 def test_tool_content_capped_with_artifact_kept():

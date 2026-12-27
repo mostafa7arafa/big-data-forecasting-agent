@@ -1370,6 +1370,7 @@ def test_worker_real_tools_have_no_select_chart_version():
     worker = build_worker(model=ScriptedModel(script=[]))
     names = set(worker.nodes["tools"].bound.tools_by_name)
     assert "select_chart_version" not in names
+    assert "draw_chart" not in names
     assert names == {
         "query_metrics",
         "run_sql",
@@ -1390,6 +1391,7 @@ def test_worker_real_tools_have_no_select_chart_version():
     from analyst.helpers import HELPER_TOOLS
 
     assert "select_chart_version" not in [t.name for t in HELPER_TOOLS]
+    assert "draw_chart" not in [t.name for t in HELPER_TOOLS]
 
 
 def test_add_version_writes_fixture_shape():
@@ -1504,3 +1506,121 @@ def test_add_version_reads_store_once(tmp_path):
     )
     assert root == old.chart_id
     assert store.reads == 1
+
+
+def test_draw_tracker_bounds_to_500_threads_and_saved_messages_count():
+    from analyst.middleware.chart_versions import MAX_DRAW_THREADS, ChartVersions
+
+    assert MAX_DRAW_THREADS == 500
+    mw = ChartVersions()
+    question = [HumanMessage("question", id="q-f3")]
+    root = "c_aaaaaaaaaa"
+    for index in range(MAX_DRAW_THREADS):
+        mw._remember_draw(f"t{index}", question, root, f"c_{index:010x}")
+    assert len(mw._draws) == MAX_DRAW_THREADS
+    # Touching t0 makes it recent, so the next insert drops t1, not t0 or current.
+    mw._tracker("t0", "q-f3")
+    mw._remember_draw("current", question, root, "c_bbbbbbbbbb")
+    assert len(mw._draws) == MAX_DRAW_THREADS
+    assert "current" in mw._draws
+    assert "t0" in mw._draws
+    assert "t1" not in mw._draws
+
+    # The dropped thread still counts from its saved turn messages.
+    saved = [
+        HumanMessage("question", id="q-saved"),
+        ToolMessage(
+            "chart c_1111111111 drawn",
+            name="draw_chart",
+            tool_call_id="d1",
+            artifact={
+                "chart_id": "c_1111111111",
+                "kind": "custom",
+                "handles": [],
+                "revises": None,
+                "root": root,
+                "png": True,
+            },
+        ),
+        ToolMessage(
+            "chart c_2222222222 drawn",
+            name="draw_chart",
+            tool_call_id="d2",
+            artifact={
+                "chart_id": "c_2222222222",
+                "kind": "custom",
+                "handles": [],
+                "revises": None,
+                "root": root,
+                "png": True,
+            },
+        ),
+        ToolMessage(
+            "chart c_3333333333 drawn",
+            name="draw_chart",
+            tool_call_id="d3",
+            artifact={
+                "chart_id": "c_3333333333",
+                "kind": "custom",
+                "handles": [],
+                "revises": None,
+                "root": root,
+                "png": True,
+            },
+        ),
+    ]
+    fresh = ChartVersions()
+    assert fresh._draw_ids("t1-dropped", saved, root) == {
+        "c_1111111111",
+        "c_2222222222",
+        "c_3333333333",
+    }
+    request = SimpleNamespace(
+        tool_call={"name": "draw_chart", "args": {"revises": root}, "id": "d4"},
+        runtime=None,
+        state={"messages": saved},
+    )
+    refusal = asyncio.run(fresh._draw_refusal(request, "t1-dropped"))
+    assert refusal is not None
+    assert refusal.status == "error"
+    assert "answer with the best version" in refusal.content.lower()
+    assert "new chart" not in refusal.content.lower()
+
+
+def test_draw_refuses_same_handles_from_saved_messages():
+    from analyst.middleware.chart_versions import ChartVersions
+
+    root = "c_aaaaaaaaaa"
+    handle = "r_1111111111"
+    saved = [HumanMessage("question", id="q-saved-handles")]
+    for index in range(1, 4):
+        saved.append(
+            ToolMessage(
+                "chart drawn",
+                name="draw_chart",
+                tool_call_id=f"d{index}",
+                artifact={
+                    "chart_id": f"c_000000000{index}",
+                    "kind": "custom",
+                    "handles": [handle],
+                    "revises": None,
+                    "root": root,
+                    "png": True,
+                },
+            )
+        )
+    request = SimpleNamespace(
+        tool_call={
+            "name": "draw_chart",
+            "args": {"data": {"renamed": handle}, "spec": {}},
+            "id": "d4",
+        },
+        runtime=None,
+        state={"messages": saved},
+    )
+    fresh = ChartVersions()
+    refusal = asyncio.run(fresh._draw_refusal(request, "t-saved-handles"))
+    assert refusal is not None
+    assert refusal.status == "error"
+    assert "answer with the best version" in refusal.content.lower()
+    assert "select_chart_version" in refusal.content

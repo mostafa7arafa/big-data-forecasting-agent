@@ -728,7 +728,143 @@ def _check_facet_col(col: str, state: _ViewState, run: _Run, path: str, *, is_bi
     return count
 
 
-def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *, is_root: bool = False) -> tuple[float, float, int, float, float]:
+def _axis_items(encoding: dict[str, Any], ch: str) -> list[dict[str, Any]]:
+    defn = encoding.get(ch)
+    items = defn if isinstance(defn, list) else ([defn] if isinstance(defn, dict) else [])
+    return [
+        item
+        for item in items
+        if isinstance(item, dict) and isinstance(item.get("field"), str)
+    ]
+
+
+def _axis_hidden_in_layer(encoding: dict[str, Any], ch: str) -> bool:
+    return any(
+        "axis" in item and item["axis"] is None for item in _axis_items(encoding, ch)
+    )
+
+
+def _merge_encoding(node: dict[str, Any], inherited: dict[str, Any]) -> dict[str, Any]:
+    enc = dict(inherited)
+    if isinstance(node.get("encoding"), dict):
+        enc.update(node["encoding"])
+    return enc
+
+
+def _view_data_name(node: dict[str, Any], inherited: str | None) -> str | None:
+    data = node.get("data")
+    if isinstance(data, dict) and isinstance(data.get("name"), str):
+        return data["name"]
+    return inherited
+
+
+def _channel_independent(node: dict[str, Any], ch: str) -> bool:
+    resolve = node.get("resolve") if isinstance(node.get("resolve"), dict) else {}
+    raw_scale = resolve.get("scale") if isinstance(resolve.get("scale"), dict) else {}
+    return isinstance(raw_scale, dict) and raw_scale.get(ch) == "independent"
+
+
+def _collect_channel_group(
+    node: dict[str, Any],
+    inherited_enc: dict[str, Any],
+    inherited_data: str | None,
+    ch: str,
+) -> tuple[list[tuple[str | None, dict[str, Any]]], list[tuple[dict[str, Any], dict[str, Any], str | None]]]:
+    data_name = _view_data_name(node, inherited_data)
+    enc = _merge_encoding(node, inherited_enc)
+    contributors: list[tuple[str | None, dict[str, Any]]] = []
+    independent_children: list[tuple[dict[str, Any], dict[str, Any], str | None]] = []
+    if isinstance(node.get("layer"), list):
+        for child in node["layer"]:
+            if not isinstance(child, dict) or not ("mark" in child or "layer" in child):
+                continue
+            if "layer" in child and _channel_independent(child, ch):
+                independent_children.append((child, enc, data_name))
+                continue
+            child_contribs, child_independent = _collect_channel_group(
+                child, enc, data_name, ch
+            )
+            contributors.extend(child_contribs)
+            independent_children.extend(child_independent)
+    elif "mark" in node:
+        contributors.append((data_name, enc))
+    return contributors, independent_children
+
+
+def _check_axis_group(
+    node: dict[str, Any],
+    inherited_enc: dict[str, Any],
+    inherited_data: str | None,
+    run: _Run,
+    ep: str,
+    ch: str,
+) -> None:
+    if "layer" in node:
+        independent = _channel_independent(node, ch)
+        contributors, independent_children = _collect_channel_group(
+            node, inherited_enc, inherited_data, ch
+        )
+        contribs = [enc for _, enc in contributors if _axis_items(enc, ch)]
+        if contribs:
+            nulls = [_axis_hidden_in_layer(enc, ch) for enc in contribs]
+            msg = None
+            if independent:
+                if all(nulls):
+                    msg = f"{ep}.{ch}: no layer shows axis {ch!r} (axis: null)"
+            elif any(nulls):
+                msg = (
+                    f"{ep}.{ch}: axis {ch!r} is hidden by axis: null on a layer "
+                    "sharing the scale"
+                )
+            if msg is not None and msg not in run.warnings:
+                run.warnings.append(msg)
+        for child, child_enc, child_data in independent_children:
+            _check_axis_group(child, child_enc, child_data, run, ep, ch)
+    elif "mark" in node:
+        enc = _merge_encoding(node, inherited_enc)
+        if _axis_items(enc, ch) and _axis_hidden_in_layer(enc, ch):
+            msg = f"{ep}.{ch}: axis {ch!r} is hidden (axis: null)"
+            if msg not in run.warnings:
+                run.warnings.append(msg)
+
+
+def _warn_hidden_axes(
+    node: dict[str, Any],
+    inherited_enc: dict[str, Any],
+    inherited_data: str | None,
+    run: _Run,
+    ep: str,
+) -> None:
+    for ch in ("x", "y"):
+        _check_axis_group(node, inherited_enc, inherited_data, run, ep, ch)
+
+
+def _duplicate_range_colours(item: dict[str, Any]) -> bool:
+    scale = item.get("scale")
+    if not isinstance(scale, dict):
+        return False
+    colour_range = scale.get("range")
+    if not isinstance(colour_range, list) or len(colour_range) < 2:
+        return False
+    from analyst.charts.theme import role_colors
+
+    for theme_name in ("light", "night"):
+        roles = role_colors(theme_name)
+        resolved = [
+            roles.get(role, role) if isinstance(role, str) else role
+            for role in colour_range
+        ]
+        seen: set[str] = set()
+        for colour in resolved:
+            if not isinstance(colour, str):
+                continue
+            if colour in seen:
+                return True
+            seen.add(colour)
+    return False
+
+
+def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *, is_root: bool = False, axis_checked: bool = False) -> tuple[float, float, int, float, float]:
     if "repeat" in node:
         raise fail(f"{path}.repeat" if path else "repeat", "repeat is not allowed", "use layer, hconcat or facet instead")
     if not is_root and "$schema" in node:
@@ -743,6 +879,8 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
         raise fail(path or "vega", msg, "use exactly one view kind per object")
     kind = kinds[0]
     ep = f"{path}.encoding" if path else "encoding"
+    if not axis_checked and kind in ("mark", "layer"):
+        _warn_hidden_axes(node, state.encoding, state.data_name, run, ep)
     if kind in ("hconcat", "vconcat", "concat", "facet") and "encoding" in node:
         raise fail(ep, f"encoding is not allowed on {kind}", "put encoding on each child view")
 
@@ -869,6 +1007,13 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
                 ctu = citem.get("timeUnit") if isinstance(citem.get("timeUnit"), str) else None
                 nvals = run.count_distinct(cur.data_name, cfld, f"{ep}.{ch}.field", time_unit=ctu, exact=True)
                 cscale = citem.get("scale")
+                if _duplicate_range_colours(citem):
+                    dup_msg = (
+                        f"{ep}.{ch}: two entries of scale.range resolve to the same "
+                        "theme colour; use distinct role names"
+                    )
+                    if dup_msg not in run.warnings:
+                        run.warnings.append(dup_msg)
                 if isinstance(cscale, dict) and isinstance(cscale.get("range"), list):
                     ncolours = len(cscale["range"])
                 else:
@@ -892,7 +1037,26 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
             raise fail(cp, f"{kind} must be a non-empty list", f"provide child specs in {kind}")
         sib_params = set(cur.params) | {p["name"] for c in children if isinstance(c, dict) and isinstance(c.get("params"), list) for p in c["params"] if isinstance(p, dict) and isinstance(p.get("name"), str)}
         req_clip = cur.require_clip or (kind == "layer" and _layer_has_xy_domain(node))
-        sizes = [_walk_view(c, f"{cp}[{i}]", cur._replace(params=frozenset(sib_params), require_clip=req_clip), run) for i, c in enumerate(children)]
+        sizes = []
+        for i, c in enumerate(children):
+            child_kind = next(
+                (
+                    k
+                    for k in ("mark", "layer", "hconcat", "vconcat", "concat", "facet")
+                    if isinstance(c, dict) and k in c
+                ),
+                None,
+            )
+            child_checked = kind == "layer" and child_kind in ("mark", "layer")
+            sizes.append(
+                _walk_view(
+                    c,
+                    f"{cp}[{i}]",
+                    cur._replace(params=frozenset(sib_params), require_clip=req_clip),
+                    run,
+                    axis_checked=child_checked,
+                )
+            )
         if kind == "layer":
             res_scale = (node.get("resolve") or {}).get("scale") if isinstance(node.get("resolve"), dict) else {}
             ux = 0.0 if (is_num(cur.width) or (isinstance(res_scale, dict) and res_scale.get("x") == "independent")) else sum(s[3] for s in sizes)
@@ -921,7 +1085,7 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
         f_cols *= _check_facet_col(cdef["field"], cur, run, f"{fp}.column.field", time_unit=cdef.get("timeUnit") if isinstance(cdef.get("timeUnit"), str) else None)
     if f_rows * f_cols > MAX_FACET_PANELS:
         raise fail(fp, f"facet panels {f_rows * f_cols} exceed limit {MAX_FACET_PANELS}", f"keep panels <= {MAX_FACET_PANELS}")
-    sw, sh, inner, _, _ = _walk_view(node["spec"], f"{path}.spec" if path else "spec", cur, run)
+    sw, sh, inner, _, _ = _walk_view(node["spec"], f"{path}.spec" if path else "spec", cur, run, axis_checked=False)
     tp_n, tw, th = f_rows * f_cols * max(1, inner), sw * f_cols, sh * f_rows
     if tp_n > MAX_TOTAL_PANELS:
         raise fail(path or "vega", f"total panels {tp_n} exceed limit {MAX_TOTAL_PANELS}", "reduce nested facets or views")

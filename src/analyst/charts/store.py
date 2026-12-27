@@ -145,6 +145,11 @@ class ChartStore:
         self._validate_chart_id(chart_id)
         return (self._charts_dir / f"{chart_id}.json").is_file()
 
+    def png_path(self, chart_id: str) -> Path:
+        """Path of the stored full-width PNG of a custom chart."""
+        self._validate_chart_id(chart_id)
+        return self._charts_dir / f"{chart_id}.png"
+
     def _validate_chart_id(self, chart_id: str) -> None:
         if not CHART_ID_RE.fullmatch(chart_id):
             raise _unknown_chart(chart_id)
@@ -160,5 +165,5 @@ def _chart_id(spec: ChartSpec, *, dataset: str, cutoff: date | None) -> str:
 def _unknown_chart(chart_id: str) -> UnknownNameError:
     return UnknownNameError(
         f"unknown chart {chart_id}",
-        hint="use a chart id returned by make_chart or make_table",
+        hint="use a chart id returned by make_chart, draw_chart or make_table",
     )

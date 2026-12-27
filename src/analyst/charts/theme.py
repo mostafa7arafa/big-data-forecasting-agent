@@ -59,6 +59,12 @@ def theme_colors(theme: ThemeName | None = None, *, include_predicted: bool = Tr
     return frozenset(out)
 
 
+def role_colors(theme: ThemeName) -> dict[str, str]:
+    """Resolved colour for each named role in one theme."""
+    roles = _THEME_DATA[theme]["roles"]
+    return {key: val for key, val in roles.items() if isinstance(val, str)}
+
+
 def _hex_to_rgb(hx: str) -> tuple[int, int, int]:
     h = hx.lstrip("#")
     return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))

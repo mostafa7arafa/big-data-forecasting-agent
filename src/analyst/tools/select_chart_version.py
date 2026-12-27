@@ -49,7 +49,7 @@ async def select_chart_version(
         if lineage is None:
             raise InvalidRequestError(
                 f"chart {chart_id} has no version history in this thread",
-                hint="use a chart id returned by make_chart or make_table in this thread",
+                hint="use a chart id returned by make_chart, draw_chart or make_table in this thread",
             )
         count = len(lineage.versions)
         if version < 1 or version > count:

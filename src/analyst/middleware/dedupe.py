@@ -48,6 +48,7 @@ DEDUPE_TOOLS: frozenset[str] = frozenset(
         "query_metrics",
         "make_chart",
         "make_table",
+        "draw_chart",
     }
 )
 

@@ -714,6 +714,7 @@ _AXIS_OPTION_GROUPS: list[dict[str, object]] = [
         "gridWidth": 1,
         "ticks": True,
         "tickCount": 5,
+        "tickMinStep": 0.5,
         "tickSize": 4,
         "tickRound": True,
         "tickExtra": False,

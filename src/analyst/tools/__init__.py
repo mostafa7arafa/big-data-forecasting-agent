@@ -1,6 +1,7 @@
 from langchain_core.tools import BaseTool
 
 from analyst.tools.describe import describe
+from analyst.tools.draw_chart import draw_chart
 from analyst.tools.forecast import forecast
 from analyst.tools.make_chart import make_chart
 from analyst.tools.make_table import make_table
@@ -22,12 +23,13 @@ DATA_TOOLS: list[BaseTool] = [
 ]
 
 #: Analyst-only tools (not on the background worker or helpers).
-ANALYST_TOOLS: list[BaseTool] = [*DATA_TOOLS, select_chart_version]
+ANALYST_TOOLS: list[BaseTool] = [*DATA_TOOLS, draw_chart, select_chart_version]
 
 __all__ = [
     "ANALYST_TOOLS",
     "DATA_TOOLS",
     "describe",
+    "draw_chart",
     "forecast",
     "make_chart",
     "make_table",

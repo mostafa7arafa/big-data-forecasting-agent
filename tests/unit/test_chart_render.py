@@ -586,6 +586,69 @@ def test_worker_clean_env_and_size_caps_and_semaphore(tmp_path, monkeypatch):
         render_mod._WORKER_SEM.release()
 
 
+def test_worker_data_headroom_is_one_gb():
+    from analyst.charts import _render_worker as rw
+
+    assert rw._DATA_HEADROOM_BYTES == 1_000_000_000
+
+
+def test_at_most_two_renders_at_a_time(tmp_path):
+    import analyst.charts.render as render_mod
+
+    assert render_mod.MAX_CONCURRENT_RENDERS == 2
+    started_dir = tmp_path / "started"
+    started_dir.mkdir()
+    release = tmp_path / "release"
+    stub = tmp_path / "wait_worker.py"
+    stub.write_text(
+        "import os, pathlib, sys, time\n"
+        f"started = pathlib.Path({str(started_dir)!r})\n"
+        f"release = pathlib.Path({str(release)!r})\n"
+        "(started / f'{os.getpid()}.started').write_text('x')\n"
+        "end = time.monotonic() + 8\n"
+        "while not release.exists() and time.monotonic() < end:\n"
+        "    time.sleep(0.01)\n"
+        "sys.stdout.buffer.write(b'\\x89PNG\\r\\n\\x1a\\n')\n",
+        encoding="utf-8",
+    )
+    results: list[int] = []
+    errors: list[BaseException] = []
+
+    def run_one(index: int) -> None:
+        try:
+            render_mod._run_worker_full(
+                {},
+                width=200,
+                timeout_s=7.0,
+                total_timeout_s=9.0,
+                worker_script=stub,
+            )
+            results.append(index)
+        except BaseException as exc:  # noqa: BLE001 - recorded for the assertion
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run_one, args=(i,)) for i in range(3)]
+    try:
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and len(list(started_dir.iterdir())) < 2:
+            time.sleep(0.02)
+        time.sleep(0.25)
+        assert len(list(started_dir.iterdir())) == 2
+    finally:
+        release.write_text("go")
+    for thread in threads:
+        thread.join(timeout=6.0)
+    assert not any(thread.is_alive() for thread in threads)
+    assert errors == []
+    assert sorted(results) == [0, 1, 2]
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and len(list(started_dir.iterdir())) < 3:
+        time.sleep(0.02)
+    assert len(list(started_dir.iterdir())) == 3
+
+
 def test_worker_memory_limit_kills_2gb_allocation(tmp_path):
     alloc_worker = tmp_path / "alloc_worker.py"
     alloc_worker.write_text(
@@ -680,6 +743,10 @@ def test_layout_limit_and_height_cap_and_rlimit_before_stdin(tmp_path):
     _, h_px = _png_size(png_tall)
     assert 0 < h_px <= MAX_PNG_HEIGHT
 
+    # The worker adds 1 GB of data headroom (named constant) to VmData.
+    from analyst.charts import _render_worker as rw
+
+    assert rw._DATA_HEADROOM_BYTES == 1_000_000_000
     # RLIMIT_DATA is already set BEFORE main() reads stdin.
     worker_src = Path("src/analyst/charts/_render_worker.py").read_text(encoding="utf-8")
     assert worker_src.index("_warmup_and_apply_data_limit()") < worker_src.index("sys.stdin.buffer.read()")
@@ -1390,3 +1457,259 @@ def test_worker_runs_scenegraph_colour_guard():
     )
     with pytest.raises(InvalidRequestError, match="theme|scenegraph"):
         _run_worker_full(vl, width=200)
+
+
+# --- F8 sort warnings come from the render worker's compiled scale ---
+
+_SORT_ROWS = {"z": list("dbcae"), "n": [5, 2, 9, 7, 1], "m": [1, 2, 3, 4, 5]}
+_SORT_TOP = {"z": ["c"], "n": [9], "m": [3]}
+_SORT_LIST = list("cadbe")
+_SORTS = {
+    "none": None,
+    "-y": "-y",
+    "fld": {"field": "n", "order": "descending"},
+    "fldop": {"field": "n", "op": "sum", "order": "descending"},
+    "list": _SORT_LIST,
+    "asc": "ascending",
+    "desc": "descending",
+    "null": "NULL",
+}
+_WANT_ORDER = {
+    "-y": "cadbe",
+    "fld": "cadbe",
+    "fldop": "cadbe",
+    "list": "cadbe",
+    "asc": "abcde",
+    "desc": "edcba",
+    "none": "abcde",
+    "null": "dbcae",
+}
+
+
+def _sort_combos():
+    import itertools
+
+    out = []
+    for (k1, s1), (k2, s2), (d2, f2) in itertools.product(
+        _SORTS.items(), _SORTS.items(), [("a", "n"), ("a", "m"), ("t", "n")]
+    ):
+        if k1 == "none" and k2 == "none":
+            continue
+        if not (
+            k1 == k2
+            or "none" in (k1, k2)
+            or (k1, k2) in (("-y", "list"), ("list", "-y"), ("fld", "-y"), ("asc", "list"))
+        ):
+            continue
+        out.append((k1, s1, k2, s2, d2, f2))
+    return out
+
+
+_SORT_COMBOS = _sort_combos()
+
+
+@pytest.fixture(scope="module")
+def sort_env(tmp_path_factory):
+    root = tmp_path_factory.mktemp("sort")
+    store = ResultStore(root)
+    data = {
+        "a": store.save(
+            pa.table(_SORT_ROWS),
+            produced_by="run_sql",
+            source="sort:a",
+            governed=False,
+            elapsed_s=0.0,
+        ).handle_id,
+        "t": store.save(
+            pa.table(_SORT_TOP),
+            produced_by="run_sql",
+            source="sort:t",
+            governed=False,
+            elapsed_s=0.0,
+        ).handle_id,
+    }
+    return store, data
+
+
+def _sort_spec(s1, s2, d2, f2="n", mark2="text"):
+    def x(s):
+        item = {"field": "z", "type": "nominal"}
+        if s is not None:
+            item["sort"] = None if s == "NULL" else s
+        return item
+
+    layers = [
+        {
+            "mark": {"type": "bar"},
+            "encoding": {"x": x(s1), "y": {"field": "n", "type": "quantitative"}},
+        },
+        {
+            "mark": {"type": mark2},
+            "encoding": {
+                "x": x(s2),
+                "y": {"field": f2, "type": "quantitative"},
+            },
+        },
+    ]
+    if mark2 == "text":
+        layers[1]["encoding"]["text"] = {"field": f2}
+    if d2 != "a":
+        layers[1]["data"] = {"name": d2}
+    return {"data": {"name": "a"}, "layer": layers}
+
+
+def _compiled_sort(chart, store):
+    import vl_convert as vlc
+
+    from analyst.charts.payload import custom_prepared
+    from analyst.charts.theme import resolve_theme
+
+    prepared, datasets = custom_prepared(chart, store)
+    light = resolve_theme(prepared, "light", datasets=datasets)
+    light["datasets"] = datasets
+    vg = vlc.vegalite_to_vega(light, vl_version="6.4")
+    return light, vg, vlc
+
+
+def _label_order(vg, vlc):
+    sg = vlc.vega_to_scenegraph(vg, allowed_base_urls=[])
+    labels = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("role") == "axis-label":
+                labels.append(
+                    [
+                        item.get("text")
+                        for item in sorted(
+                            node.get("items", []), key=lambda item: item.get("x") or 0
+                        )
+                    ]
+                )
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(sg)
+    return next(
+        ("".join(found) for found in labels if set(found) <= set("abcde")), "?"
+    )
+
+
+@pytest.mark.parametrize(
+    ("k1", "s1", "k2", "s2", "d2", "f2"),
+    _SORT_COMBOS,
+    ids=[f"{k1}+{k2}-{d2}-{f2}" for k1, _, k2, _, d2, f2 in _SORT_COMBOS],
+)
+def test_sort_warning_matches_real_label_order_compile_only(
+    sort_env, k1, s1, k2, s2, d2, f2
+):
+    from analyst.charts._render_worker import _check_sort_warnings
+    from analyst.charts.custom import validate_custom
+
+    store, data = sort_env
+    chart = CustomChart(
+        title="Sort", data=data, vega=_sort_spec(s1, s2, d2, f2)
+    )
+    assert not any(
+        "sort" in warning.lower() for warning in validate_custom(chart, store)
+    )
+    light, vg, vlc = _compiled_sort(chart, store)
+    warnings = _check_sort_warnings(light, vg)
+    actual = _label_order(vg, vlc)
+    non_default = [key for key in (k1, k2) if key not in ("none", "asc")]
+    expected_order = _WANT_ORDER[non_default[0]] if non_default else "abcde"
+    lost = actual != expected_order
+    assert bool(warnings) == lost, (k1, k2, d2, f2, actual, warnings)
+    if warnings:
+        text = warning_text = warnings[0].lower()
+        assert "layers sharing this x axis" in text
+        assert "same sort list" in warning_text and "always works" in warning_text
+    if {k1, k2} == {"none", "null"}:
+        assert warnings, "a none+null pair must count as lost"
+
+
+def test_sort_warning_concat_panels_judged_separately(sort_env):
+    from analyst.charts._render_worker import _check_sort_warnings
+    from analyst.charts.custom import validate_custom
+
+    store, data = sort_env
+    panel_sorted = {
+        "width": 200,
+        "height": 150,
+        "mark": {"type": "bar", "color": "measured"},
+        "encoding": {
+            "x": {"field": "z", "type": "nominal", "sort": "-y"},
+            "y": {"field": "n", "type": "quantitative", "title": "N"},
+        },
+    }
+    panel_plain = {
+        "width": 200,
+        "height": 150,
+        "mark": {"type": "bar", "color": "measured"},
+        "encoding": {
+            "x": {"field": "z", "type": "nominal"},
+            "y": {"field": "n", "type": "quantitative", "title": "N"},
+        },
+    }
+    chart = CustomChart(
+        title="Concatenated sorts",
+        data=data,
+        vega={"data": {"name": "a"}, "hconcat": [panel_sorted, panel_plain]},
+    )
+    validate_custom(chart, store)
+    light, vg, _vlc = _compiled_sort(chart, store)
+    assert _check_sort_warnings(light, vg) == []
+
+
+def test_sort_warning_independent_scale_no_warning(sort_env):
+    from analyst.charts._render_worker import _check_sort_warnings
+    from analyst.charts.custom import validate_custom
+
+    store, data = sort_env
+    spec = _sort_spec(None, "-y", "a", "n")
+    spec["resolve"] = {"scale": {"x": "independent"}}
+    chart = CustomChart(title="Independent sorts", data=data, vega=spec)
+    validate_custom(chart, store)
+    light, vg, _vlc = _compiled_sort(chart, store)
+    assert _check_sort_warnings(light, vg) == []
+
+
+def test_sort_warning_when_layers_name_the_column_differently(sort_env):
+    from analyst.charts._render_worker import _check_sort_warnings
+
+    store, data = sort_env
+    other = store.save(
+        pa.table({"label_zone": ["c"], "n": [9]}),
+        produced_by="run_sql", source="other", governed=False, elapsed_s=0.0,
+    ).handle_id
+    order = list("cadbe")
+    for first, second, lost in [("-y", None, True), (order, order, True), (None, None, False)]:
+        spec = _sort_spec(first, second, "a", "n")
+        spec["layer"][1]["data"] = {"name": "other"}
+        spec["layer"][1]["encoding"]["x"]["field"] = "label_zone"
+        chart = CustomChart(title="Two names", data={**data, "other": other}, vega=spec)
+        light, vg, _vlc = _compiled_sort(chart, store)
+        assert bool(_check_sort_warnings(light, vg)) is lost, (first, second)
+
+
+def test_sort_warning_reaches_rendered_chart_warnings(sort_env):
+    store, data = sort_env
+    chart = CustomChart(
+        title="Lost sort",
+        data=data,
+        vega=_sort_spec(None, "-y", "a", "n"),
+    )
+    from analyst.charts.custom import validate_custom
+
+    assert not any("sort" in w.lower() for w in validate_custom(chart, store))
+    rendered = render_custom(chart, store)
+    assert rendered.png.startswith(PNG_SIGNATURE)
+    assert any(
+        "layers sharing this x axis" in warning
+        and "same sort list" in warning
+        and "always works" in warning
+        for warning in rendered.warnings
+    ), rendered.warnings

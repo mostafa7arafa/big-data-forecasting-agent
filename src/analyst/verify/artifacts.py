@@ -16,7 +16,7 @@ __all__ = ["ARTIFACT_TOOLS", "collect_artifacts"]
 #: from :data:`analyst.middleware.dedupe.DEDUPE_TOOLS`: ``select_chart_version``
 #: changes state and is never deduplicated.
 ARTIFACT_TOOLS: frozenset[str] = frozenset(
-    {"make_chart", "make_table", "select_chart_version"}
+    {"make_chart", "make_table", "draw_chart", "select_chart_version"}
 )
 
 _CHARTS_LINE = re.compile(

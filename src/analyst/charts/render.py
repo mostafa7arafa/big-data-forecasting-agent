@@ -29,8 +29,10 @@ MAX_PNG_WIDTH = 1_024
 MAX_PNG_HEIGHT = 2_048
 MAX_WORKER_STDOUT_BYTES = 10 * 1024 * 1024
 MAX_WORKER_STDERR_BYTES = 64 * 1024
+#: At most this many render workers run at once in the process (each may use 1 GB).
+MAX_CONCURRENT_RENDERS = 2
 _WORKER_SCRIPT = Path(__file__).with_name("_render_worker.py")
-_WORKER_SEM = threading.Semaphore(2)
+_WORKER_SEM = threading.Semaphore(MAX_CONCURRENT_RENDERS)
 _PATH_LEAK_RE = re.compile(r"(?:/[A-Za-z0-9_.\-]+){2,}|[A-Za-z0-9_\-]+\.(?:rs|py|js):\d+")
 
 

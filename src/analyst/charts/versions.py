@@ -377,7 +377,7 @@ async def add_version(
                 if old_chart is None:
                     raise InvalidRequestError(
                         f"cannot revise unknown chart {revises!r}",
-                        hint="use a chart id returned by make_chart or make_table in this segment",
+                        hint="use a chart id returned by make_chart, draw_chart or make_table in this segment",
                     )
                 seed = old_chart
                 target = lineages.get(root)
