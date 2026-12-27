@@ -253,6 +253,32 @@ def _with_root(
     return result
 
 
+def _table_beside_new_chart(request: ToolCallRequest) -> ToolCallRequest:
+    """A table that revises a chart made in the same turn stands beside it instead.
+
+    An answer shows one version per chart, so the table would hide a chart the user
+    never saw, such as the forecast the question asked for.
+    """
+    args = request.tool_call.get("args")
+    if request.tool_call["name"] != "make_table" or not isinstance(args, Mapping):
+        return request
+    revises = args.get("revises")
+    state = request.state if isinstance(request.state, Mapping) else {}
+    messages = list(state.get("messages") or ())
+    idx = turn_start_index(messages)
+    for message in messages[idx + 1 :] if idx is not None else ():
+        if (
+            isinstance(message, ToolMessage)
+            and message.name in ("make_chart", "draw_chart")
+            and message.status != "error"
+            and isinstance(message.artifact, Mapping)
+            and message.artifact.get("chart_id") == revises
+        ):
+            kept = {k: v for k, v in args.items() if k != "revises"}
+            return request.override(tool_call={**request.tool_call, "args": kept})
+    return request
+
+
 @dataclass
 class _TurnNotes:
     """The version notes of one turn, and the charts that stood there before it."""
@@ -538,6 +564,7 @@ class ChartVersions(AgentMiddleware):
             refusal = await self._ask_revises(request, thread_id)
         if refusal is not None:
             return refusal
+        request = _table_beside_new_chart(request)
         result = await handler(request)
         message = _extract_tool_message(result, request.tool_call["id"])
         if message is None or message.status == "error":

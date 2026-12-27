@@ -847,6 +847,36 @@ def test_the_rows_of_a_chart_are_not_asked_about():
     assert _statuses(results) == ["success"]
 
 
+def test_a_table_does_not_hide_a_chart_made_in_the_same_turn():
+    """The answer shows one version per chart: as a revision the table took its place."""
+    service = registry.get_service("events", None)
+    handle = service.query_metrics(
+        MetricQuery(metrics=["event_count"], grain="month")
+    ).handle_id
+    new_id = _save_chart(service, handle, "New").chart_id  # ids follow from the content
+    rows = {"handle": handle, "title": "The rows"}
+    results, _ = _ask_case(
+        "t-beside", versions=[], selected=0,
+        script=lambda h, saved: [
+            [_line_call(handle, "New", "a")],
+            [call("make_table", {**rows, "revises": new_id}, "b")],
+        ],
+    )
+    chart, table = results
+    assert _statuses(results) == ["success"] * 2
+    assert chart.artifact["root"] == new_id
+    assert table.artifact["root"] == table.artifact["chart_id"] != new_id
+
+    # A chart the user saw before can still be turned into a table.
+    results, ids = _ask_case(
+        "t-into-table", versions=[("Seen", "month")], selected=0,
+        script=lambda h, saved: [
+            [call("make_table", {**rows, "revises": saved[0].chart_id}, "a")],
+        ],
+    )
+    assert results[0].artifact["root"] == ids[0]
+
+
 def test_the_question_is_about_the_selected_version_only():
     versions = [("Monthly", "month"), ("Daily", "day")]
     results, ids = _ask_case(
