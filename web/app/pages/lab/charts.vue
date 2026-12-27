@@ -7,9 +7,44 @@
 import ChartCard from "../../components/charts/ChartCard.vue";
 import ChartFrame from "../../components/charts/ChartFrame.vue";
 import ChartSkeleton from "../../components/charts/ChartSkeleton.vue";
+import type { ChartLineage } from "../../composables/useChartVersions";
 import { rememberGeometry } from "../../lib/geo";
 
 const labEnabled = Boolean(useRuntimeConfig().public.lab);
+
+const DEMO_LINEAGE: ChartLineage = {
+  root: "c_1a2b3c4d5e",
+  selected: "c_2b3c4d5e6f",
+  versions: [
+    {
+      root: "c_1a2b3c4d5e",
+      chart_id: "c_1a2b3c4d5e",
+      kind: "line",
+      title: "Average fare by hour",
+      segment: "full",
+      created_at: "2026-12-27T01:02:03.456Z",
+      by: "agent",
+    },
+    {
+      root: "c_1a2b3c4d5e",
+      chart_id: "c_2b3c4d5e6f",
+      kind: "line",
+      title: "Average fare by hour, rolling average",
+      segment: "full",
+      created_at: "2026-12-27T01:02:04.457Z",
+      by: "agent",
+    },
+    {
+      root: "c_1a2b3c4d5e",
+      chart_id: "c_3c4d5e6f7a",
+      kind: "bar",
+      title: "Fare by hour",
+      segment: "full",
+      created_at: "2026-12-27T01:02:05.458Z",
+      by: "user",
+    },
+  ],
+};
 
 const KINDS = [
   "line", "area", "forecast_fan", "bar", "heatmap", "map",
@@ -118,6 +153,12 @@ const views = computed(() => {
         <div class="lab-charts__frame" data-kind="table">
           <span class="lab-charts__kind">table</span>
           <ChartCard :payload="views.fixtures.table" />
+        </div>
+
+        <h2 class="lab-charts__theme">Controls</h2>
+        <div class="lab-charts__frame" data-kind="controls">
+          <span class="lab-charts__kind">controls · versions, undo, type switch and download</span>
+          <ChartCard :payload="views.fixtures.line" controls="live" :lineage="DEMO_LINEAGE" />
         </div>
       </section>
     </div>

@@ -1,6 +1,6 @@
 // HTTP client for the backend's /meta, /charts, /geo, /feedback and /threads routes.
 
-import { PayloadError, parsePayload, type ChartPayload, type RevealPayload, type TablePayload } from "./payload";
+import { PayloadError, parsePayload, type ChartPayload, type RevealPayload, type SwitchKind, type TablePayload } from "./payload";
 
 export class ApiError extends Error {
   constructor(
@@ -128,6 +128,28 @@ export function api(baseUrl: string) {
     },
     reveal: (dataset: string, segment: string, id: string) =>
       getJson(`/charts/${enc(dataset)}/${enc(segment)}/${enc(id)}/reveal`) as Promise<RevealPayload>,
+    async switchChart(
+      dataset: string,
+      segment: string,
+      id: string,
+      kind: SwitchKind,
+    ): Promise<{ chart_id: string }> {
+      const res = await request(`/charts/${enc(dataset)}/${enc(segment)}/${enc(id)}/switch`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind }),
+      });
+      let body: unknown;
+      try {
+        body = await res.json();
+      } catch {
+        throw new ApiError(res.status, "the server sent a body that is not JSON");
+      }
+      if (!body || typeof body !== "object" || typeof (body as { chart_id?: unknown }).chart_id !== "string") {
+        throw new ApiError(res.status, "the server did not return a chart id");
+      }
+      return { chart_id: (body as { chart_id: string }).chart_id };
+    },
     geo: (dataset: string, name: string) => getJson(`/geo/${enc(dataset)}/${enc(name)}`),
     async feedback(item: FeedbackItem): Promise<void> {
       await request("/feedback", {

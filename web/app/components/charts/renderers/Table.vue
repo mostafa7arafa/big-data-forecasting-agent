@@ -49,6 +49,8 @@ const props = defineProps<{
   segment?: string;
   chartId?: string;
   apiUrl?: string;
+  /** Hide the footer CSV link when ChartCard renders it in ChartActions. */
+  hideCsv?: boolean;
 }>();
 const emit = defineEmits<{ drawn: [] }>();
 
@@ -758,7 +760,7 @@ defineExpose({
           <button type="button" class="tbl__retry" @click="retryPage">Try again</button>
         </span>
       </div>
-      <a v-if="csvHref" :href="csvHref" download class="tbl__csv">CSV</a>
+      <a v-if="csvHref && !hideCsv" :href="csvHref" download class="tbl__csv">CSV</a>
     </div>
   </div>
 </template>

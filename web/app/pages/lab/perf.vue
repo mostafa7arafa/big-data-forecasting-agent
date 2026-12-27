@@ -19,12 +19,15 @@
 // (tests/e2e/perf.spec.ts). Thread mode is driven by tests/e2e/scroll.spec.ts.
 // The Task 1 spike drew raw uPlot and webgl-plot here; its numbers are kept in
 // docs/superpowers/plans/2026-11-15-plan-w2-followups.md.
-import { onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from "vue";
 import Line from "../../components/charts/renderers/Line.vue";
 import ForecastFan from "../../components/charts/renderers/ForecastFan.vue";
 import TableChart from "../../components/charts/renderers/Table.vue";
 import ChartCard from "../../components/charts/ChartCard.vue";
+import ChatColumn from "../../components/chat/ChatColumn.vue";
+import { useChartVersions, type ChartVersionsClient } from "../../composables/useChartVersions";
 import type { FanData, LineData, TableCell, TableData } from "../../lib/payload";
+import type { Turn } from "../../lib/turns";
 import { rememberGeometry } from "../../lib/geo";
 
 interface FrameStats {
@@ -63,8 +66,15 @@ const rendererKind =
       ? "table"
       : route.query.renderer === "table-live"
         ? "table-live"
-        : "line";
+        : route.query.renderer === "controls-live"
+          ? "controls-live"
+          : "line";
 const tallMode = route.query.tall === "1";
+const storeDelayMs = Math.max(0, Number(route.query.storeDelay ?? 0) || 0);
+const storeFailOnce = route.query.storeFailOnce === "1";
+const controlsTheme = route.query.theme === "night" ? "night" : "light";
+const wideCustom = route.query.wideCustom === "1";
+const customCardId = typeof route.query.cardId === "string" && route.query.cardId ? route.query.cardId : null;
 const pointsParam = Number(route.query.points ?? route.query.rows ?? 100_000);
 const pointCount = Number.isFinite(pointsParam) && pointsParam >= 2 ? Math.floor(pointsParam) : 100_000;
 const colsParam = Number(route.query.cols ?? 5);
@@ -292,10 +302,96 @@ async function runThread(): Promise<void> {
   thread.value = items;
 }
 
+// --- controls-live harness (V1 Task 9 real-Chromium E2E) ------------------------
+const controlsStoreItems = new Map<string, Record<string, unknown>>([
+  [
+    "c_1a2b3c4d5e:2026-12-27T01:02:03.456Z:c_1a2b3c4d5e",
+    {
+      root: "c_1a2b3c4d5e",
+      chart_id: "c_1a2b3c4d5e",
+      kind: "line",
+      title: "Average fare by hour",
+      segment: "full",
+      created_at: "2026-12-27T01:02:03.456Z",
+      by: "agent",
+    },
+  ],
+  [
+    "c_1a2b3c4d5e:2026-12-27T01:02:04.457Z:c_2b3c4d5e6f",
+    {
+      root: "c_1a2b3c4d5e",
+      chart_id: "c_2b3c4d5e6f",
+      kind: "bar",
+      title: "Average fare by hour (bars)",
+      segment: "full",
+      created_at: "2026-12-27T01:02:04.457Z",
+      by: "agent",
+    },
+  ],
+  ["c_1a2b3c4d5e:selected", { root: "c_1a2b3c4d5e", chart_id: "c_2b3c4d5e6f" }],
+]);
+
+let remainingStoreFails = storeFailOnce ? 1 : 0;
+const controlsClient: ChartVersionsClient = {
+  store: {
+    async searchItems() {
+      if (storeDelayMs > 0) await new Promise((r) => setTimeout(r, storeDelayMs));
+      if (remainingStoreFails > 0) {
+        remainingStoreFails--;
+        throw new Error("store unavailable");
+      }
+      return { items: [...controlsStoreItems.entries()].map(([key, value]) => ({ key, value })) };
+    },
+    async putItem(_ns, key, value) {
+      controlsStoreItems.set(key, value);
+    },
+  },
+};
+
+const controlsThreadId = ref<string | null>(rendererKind === "controls-live" ? "t-e2e" : null);
+const controlsVersions = rendererKind === "controls-live" ? useChartVersions(controlsClient, controlsThreadId) : null;
+const controlsTurns = computed<Turn[]>(() => {
+  if (rendererKind !== "controls-live") return [];
+  const makeAns = (charts: string[], narrative: string) => ({
+    narrative,
+    claims: [],
+    charts,
+    sql: [],
+    verification: null,
+    background_tasks: [],
+    partial: false,
+    remaining: [],
+  });
+  return [
+    {
+      id: "turn-1",
+      question: "Plot average fare by hour.",
+      origin: "asked",
+      steers: [],
+      earlier: [],
+      answer: makeAns(["c_1a2b3c4d5e"], "First version as a line chart."),
+      trace: null,
+      interrupted: false,
+      runId: "r-1",
+    },
+    {
+      id: "turn-2",
+      question: "Make it a bar chart.",
+      origin: "asked",
+      steers: [],
+      earlier: [],
+      answer: makeAns(customCardId ? [customCardId] : wideCustom ? ["c_9999999999"] : ["c_2b3c4d5e6f"], "Updated chart."),
+      trace: null,
+      interrupted: false,
+      runId: "r-2",
+    },
+  ];
+});
+
 onMounted(() => {
   if (!labEnabled) return;
   if (threadCount) void runThread();
-  else if (rendererKind !== "table-live") void runRenderer();
+  else if (rendererKind !== "table-live" && rendererKind !== "controls-live") void runRenderer();
 });
 
 onBeforeUnmount(() => {
@@ -326,6 +422,28 @@ onBeforeUnmount(() => {
       <ChartCard dataset="demo" segment="full" chart-id="c_live" kind="table" api-url="" />
     </div>
   </main>
+  <main
+    v-else-if="labEnabled && rendererKind === 'controls-live'"
+    class="lab-perf lab-perf--controls"
+    :class="{ 'lab-perf--tall': tallMode }"
+    :data-theme="controlsTheme"
+  >
+    <h1>Live controls harness</h1>
+    <p class="label">illustrative data — served through ChatColumn and ChartCard</p>
+    <ChatColumn
+      :turns="controlsTurns"
+      :busy="false"
+      :thread-loading="false"
+      :live="null"
+      :error="null"
+      :queued="[]"
+      dataset="demo"
+      segment="full"
+      thread-id="t-e2e"
+      api-url=""
+      :chart-versions="controlsVersions"
+    />
+  </main>
   <main v-else-if="labEnabled" class="lab-perf">
     <h1>Renderer perf</h1>
     <p class="label">illustrative data — a seeded random walk generated in the browser</p>
@@ -352,6 +470,9 @@ onBeforeUnmount(() => {
 }
 .lab-perf--tall {
   min-height: 8000px;
+}
+.lab-perf--controls {
+  padding: 12px;
 }
 .lab-live-card {
   width: min(560px, 100%);

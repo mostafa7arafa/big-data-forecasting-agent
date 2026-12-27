@@ -54,6 +54,8 @@ export type TableData = {
   shown: number;
 };
 
+export type SwitchKind = "line" | "area" | "bar" | "hbar" | "table";
+
 export type ChartBase = {
   version: 1;
   chart_id: string;
@@ -62,6 +64,8 @@ export type ChartBase = {
   title: string;
   notes: string[];
   downsampled: { from: number; to: number } | null;
+  /** Valid type-switch destinations from the server (empty when none apply). */
+  switch: SwitchKind[];
   /** The chart spec as stored; its optional fields vary by kind. */
   spec: Record<string, unknown>;
 };
@@ -141,6 +145,7 @@ const REQUIRED: Record<string, string[]> = {
 };
 
 const TABLE_COL_TYPES = new Set<string>(["number", "integer", "date", "text", "boolean"]);
+const SWITCH_KINDS = new Set<string>(["line", "area", "bar", "hbar", "table"]);
 
 const isNonNegInt = (v: unknown): v is number =>
   typeof v === "number" && Number.isInteger(v) && v >= 0;
@@ -203,10 +208,14 @@ export function parsePayload(json: unknown): ChartPayload {
   const ds = json.downsampled;
   const downsampled =
     isObj(ds) && typeof ds.from === "number" && typeof ds.to === "number" ? { from: ds.from, to: ds.to } : null;
+  const sw = Array.isArray(json.switch)
+    ? json.switch.filter((k): k is SwitchKind => typeof k === "string" && SWITCH_KINDS.has(k))
+    : [];
   return {
     ...(json as object),
     notes: Array.isArray(json.notes) ? (json.notes as string[]) : [],
     spec: isObj(json.spec) ? json.spec : {},
+    switch: sw,
     downsampled,
     cutoff: typeof json.cutoff === "string" ? json.cutoff : null,
   } as ChartPayload;

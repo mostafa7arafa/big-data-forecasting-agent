@@ -3,7 +3,11 @@
 // under tests/e2e/__screenshots__/gallery.spec.ts/, and no console errors.
 // Deterministic: fixed viewport, scale and time zone, Public Sans loaded before capture,
 // reduced motion, animations and caret off.
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
+
+const FIXTURES = resolve(process.cwd(), "../tests/fixtures/charts");
 
 // A zone west of UTC: a chart that read payload stamps as local time would shift
 // every tick a day back here, and the goldens would pin the mistake.
@@ -601,5 +605,315 @@ test("table I1 & I2: deep scroll restores after real browser eviction clamping, 
   await page.evaluate(() => window.scrollTo(0, 0));
   // Without any new scroll inside .tbl__scroll, page 1 loads automatically!
   await page.waitForFunction(() => document.querySelector<HTMLElement>(".tbl__scroll")!.scrollHeight > 60_000, null, { timeout: 10_000 });
+  expect(errors).toEqual([]);
+});
+
+test("gallery: card with controls matches its goldens in both themes, with no console errors", async ({ page }) => {
+  const errors: string[] = [];
+  await openGallery(page, errors);
+  for (const t of THEMES) {
+    const frame = page.locator(`section[data-theme=${t}] .lab-charts__frame[data-kind=controls]`);
+    await frame.scrollIntoViewIfNeeded();
+    const card = frame.locator(".chart-card");
+    await expect(card).toHaveAttribute("data-drawn", "true");
+    await expect(card).not.toHaveAttribute("data-frozen");
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await expect(frame).toHaveScreenshot(`controls-${t}.png`);
+  }
+  expect(errors).toEqual([]);
+});
+
+test("controls (Task 9): menus never clip in last card at 360 px, zero layout shift on load, type switch to table and back, and real PNG export (light, night, wide custom, frozen)", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("console", (m) => {
+    if (m.type() === "error") errors.push(m.text());
+  });
+  page.on("pageerror", (e) => errors.push(String(e)));
+
+  const lineFixture = JSON.parse(readFileSync(join(FIXTURES, "line.json"), "utf8"));
+  const barFixture = JSON.parse(readFileSync(join(FIXTURES, "bar.json"), "utf8"));
+  const tableFixture = JSON.parse(readFileSync(join(FIXTURES, "table.json"), "utf8"));
+  const customFixture = JSON.parse(readFileSync(join(FIXTURES, "custom.json"), "utf8"));
+
+  // Make a 720 px wide custom chart so it overflows a 360 px card and tests whole-chart PNG export.
+  const wideCustomPayload = JSON.parse(JSON.stringify(customFixture));
+  wideCustomPayload.chart_id = "c_9999999999";
+  wideCustomPayload.title = "Wide custom export";
+  wideCustomPayload.data.views.light.width = 720;
+  wideCustomPayload.data.views.night.width = 720;
+
+  const payloads: Record<string, unknown> = {
+    c_1a2b3c4d5e: { ...lineFixture, chart_id: "c_1a2b3c4d5e", title: "Average fare by hour", switch: ["area", "bar", "table"] },
+    c_2b3c4d5e6f: { ...barFixture, chart_id: "c_2b3c4d5e6f", title: "Average fare by hour (bars)", switch: ["line", "area", "hbar", "table"] },
+    c_3c4d5e6f7a: { ...tableFixture, chart_id: "c_3c4d5e6f7a", title: "Average fare by hour (table)", switch: [] },
+    c_9999999999: wideCustomPayload,
+  };
+
+  await page.route("**/charts/demo/full/**", async (route) => {
+    const req = route.request();
+    const u = new URL(req.url());
+    if (req.method() === "POST" && u.pathname.endsWith("/switch")) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ chart_id: "c_3c4d5e6f7a" }),
+      });
+      return;
+    }
+    const id = u.pathname.split("/").pop()!;
+    const body = payloads[id];
+    if (!body) {
+      await route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: "not found", hint: "" }) });
+      return;
+    }
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  });
+
+  // 1. At 360 px with delayed Store read: zero layout shift when versions arrive, menus stay inside viewport in last card, no sideways scroll.
+  await page.setViewportSize({ width: 360, height: 640 });
+  await page.goto("/lab/perf?renderer=controls-live&storeDelay=300");
+  const lastCard = page.locator(".chart-card").last();
+  await expect(lastCard).toHaveAttribute("data-drawn", "true");
+  const topBeforeVersions = await lastCard.locator(".chart-card__plot").evaluate((el) => Math.round(el.getBoundingClientRect().top));
+  await expect(lastCard.locator('[data-part="version-trigger"]')).toBeVisible({ timeout: 5000 });
+  const topAfterVersions = await lastCard.locator(".chart-card__plot").evaluate((el) => Math.round(el.getBoundingClientRect().top));
+  expect(topAfterVersions).toBe(topBeforeVersions);
+
+  // Earlier answer keeps v1 static tag without mutating buttons.
+  const firstCard = page.locator(".chart-card").first();
+  await expect(firstCard.locator('[data-part="version-tag"]')).toHaveText("v1");
+  await expect(firstCard.locator('[data-part="version-trigger"]')).toHaveCount(0);
+
+  // Scroll last card to bottom edge of viewport and open both menus; check viewport containment & Escape focus return.
+  await lastCard.scrollIntoViewIfNeeded();
+  for (const triggerSel of ['[data-part="version-trigger"]', '[data-part="type-trigger"]']) {
+    const btn = lastCard.locator(triggerSel);
+    await btn.click();
+    const menu = page.locator('[role="menu"]');
+    await expect(menu).toBeVisible();
+    const box = await menu.boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.x).toBeGreaterThanOrEqual(0);
+    expect(box!.y).toBeGreaterThanOrEqual(0);
+    expect(box!.x + box!.width).toBeLessThanOrEqual(360);
+    expect(box!.y + box!.height).toBeLessThanOrEqual(640);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+    const focused = await btn.evaluate((el) => document.activeElement === el);
+    expect(focused).toBe(true);
+  }
+
+  // 2. Real PNG download on built-in chart (light): check filename, 2x dimensions, paper color, non-blank bands.
+  const inspectDownload = async (trigger: () => Promise<void>) => {
+    const [dl] = await Promise.all([page.waitForEvent("download"), trigger()]);
+    const filename = dl.suggestedFilename();
+    const filePath = await dl.path();
+    const buf = readFileSync(filePath!);
+    const b64 = buf.toString("base64");
+    const info = await page.evaluate(async (data) => {
+      const img = new Image();
+      await new Promise<void>((res, rej) => {
+        img.onload = () => res();
+        img.onerror = () => rej(new Error("img decode failed"));
+        img.src = `data:image/png;base64,${data}`;
+      });
+      const c = document.createElement("canvas");
+      c.width = img.naturalWidth;
+      c.height = img.naturalHeight;
+      const ctx = c.getContext("2d")!;
+      ctx.drawImage(img, 0, 0);
+      const px = (x: number, y: number) => [...ctx.getImageData(x, y, 1, 1).data];
+      const hasInkInBand = (y0: number, y1: number) => {
+        const bg = px(2, 2);
+        const d = ctx.getImageData(0, y0, c.width, Math.max(1, y1 - y0)).data;
+        let diff = 0;
+        for (let i = 0; i < d.length; i += 4) {
+          if (Math.abs(d[i]! - bg[0]!) + Math.abs(d[i + 1]! - bg[1]!) + Math.abs(d[i + 2]! - bg[2]!) > 20) diff++;
+        }
+        return diff;
+      };
+      return {
+        width: img.naturalWidth,
+        height: img.naturalHeight,
+        bg: px(2, 2),
+        titleInk: hasInkInBand(0, Math.min(90, c.height)),
+        plotInk: hasInkInBand(Math.min(90, c.height), Math.max(91, c.height - 40)),
+      };
+    }, b64);
+    return { filename, ...info };
+  };
+
+  await page.setViewportSize({ width: 900, height: 800 });
+  const lightPng = await inspectDownload(() => lastCard.locator('[data-part="download-png"]').click());
+  expect(lightPng.filename).toBe("Average-fare-by-hour-bars.png");
+  expect(lightPng.width).toBeGreaterThanOrEqual(800);
+  expect(lightPng.width).toBeLessThanOrEqual(8000);
+  expect(lightPng.width * lightPng.height).toBeLessThanOrEqual(32_000_000);
+  // Survey paper #f7f6f1 = (247, 246, 241)
+  expect(lightPng.bg.slice(0, 3)).toEqual([247, 246, 241]);
+  expect(lightPng.titleInk).toBeGreaterThan(50);
+  expect(lightPng.plotInk).toBeGreaterThan(200);
+
+  // 3. Switch to Table and back via Undo; verify CSV link carries sort and is NOT shown twice.
+  await lastCard.locator('[data-part="type-trigger"]').click();
+  await page.locator('[role="menuitem"]', { hasText: "Table" }).click();
+  await expect(lastCard).toHaveAttribute("data-kind", "table");
+  await expect(lastCard.locator('[data-part="download-png"]')).toHaveCount(0);
+  await expect(lastCard.locator('a[download]')).toHaveCount(1);
+  await lastCard.locator("thead th button").first().click();
+  await expect(lastCard.locator('[data-part="download-csv"]')).toHaveAttribute("href", /\?sort=year&desc=false/);
+  await lastCard.locator('[data-part="undo"]').click();
+  await expect(lastCard).toHaveAttribute("data-kind", "bar");
+
+  // 4. Night theme + wider-than-card Custom chart (720 px plot in 360 px viewport) exports whole at 2x (>= 1440 px) in night colors.
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto("/lab/perf?renderer=controls-live&theme=night&wideCustom=1");
+  const wideCard = page.locator(".chart-card").last();
+  await expect(wideCard).toHaveAttribute("data-drawn", "true");
+  const widePng = await inspectDownload(() => wideCard.locator('[data-part="download-png"]').click());
+  expect(widePng.filename).toBe("Wide-custom-export.png");
+  expect(widePng.width).toBeGreaterThanOrEqual(1440);
+  expect(widePng.bg.slice(0, 3)).toEqual([16, 21, 28]); // #10151c night ground
+  expect(widePng.titleInk).toBeGreaterThan(50);
+  expect(widePng.plotInk).toBeGreaterThan(200);
+
+  // 5. Frozen card thaws, draws, exports PNG, and freezes again.
+  await page.setViewportSize({ width: 900, height: 800 });
+  await page.goto("/lab/perf?renderer=controls-live&tall=1");
+  const topCard = page.locator(".chart-card").first();
+  await expect(topCard).toHaveAttribute("data-drawn", "true");
+  await page.evaluate(() => window.scrollTo(0, 5000));
+  await expect(topCard).toHaveAttribute("data-frozen", "");
+  const frozenPng = await inspectDownload(() =>
+    topCard.locator('[data-part="download-png"]').evaluate((el) => (el as HTMLButtonElement).click()),
+  );
+  expect(frozenPng.filename).toBe("Average-fare-by-hour.png");
+  expect(frozenPng.bg.slice(0, 3)).toEqual([247, 246, 241]);
+  expect(frozenPng.plotInk).toBeGreaterThan(200);
+  await expect(topCard).toHaveAttribute("data-frozen", "");
+
+  expect(errors).toEqual([]);
+});
+
+test("controls (Task 9 Fix 1): keyboard focus on Tab/Shift+Tab, Undo->v1, type switch error & Table switch, plus failed Store read retry (Chromium 360 and 1280)", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("console", (m) => {
+    if (m.type() === "error" && !m.text().includes("status of 400")) errors.push(m.text());
+  });
+  page.on("pageerror", (e) => errors.push(String(e)));
+
+  const lineFixture = JSON.parse(readFileSync(join(FIXTURES, "line.json"), "utf8"));
+  const barFixture = JSON.parse(readFileSync(join(FIXTURES, "bar.json"), "utf8"));
+  const tableFixture = JSON.parse(readFileSync(join(FIXTURES, "table.json"), "utf8"));
+
+  let failSwitch = true;
+  await page.route("**/charts/demo/full/**", async (route) => {
+    const req = route.request();
+    const u = new URL(req.url());
+    if (req.method() === "POST" && u.pathname.endsWith("/switch")) {
+      if (failSwitch) {
+        await route.fulfill({
+          status: 400,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "cannot switch", hint: "available: line, table" }),
+        });
+      } else {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ chart_id: "c_3c4d5e6f7a" }),
+        });
+      }
+      return;
+    }
+    const id = u.pathname.split("/").pop()!;
+    const body =
+      id === "c_1a2b3c4d5e"
+        ? { ...lineFixture, chart_id: id, title: "Line v1", switch: ["bar", "table"] }
+        : id === "c_3c4d5e6f7a"
+          ? { ...tableFixture, chart_id: id, title: "Table v3", switch: [] }
+          : { ...barFixture, chart_id: id, title: "Bar v2", switch: ["line", "table"] };
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(body) });
+  });
+
+  const activePart = () =>
+    page.evaluate(() => {
+      const a = document.activeElement as HTMLElement | null;
+      if (!a || a === document.body) return "BODY";
+      return a.dataset.part || a.className || a.tagName;
+    });
+
+  for (const vw of [360, 1280]) {
+    failSwitch = true;
+    await page.setViewportSize({ width: vw, height: 640 });
+    await page.goto("/lab/perf?renderer=controls-live");
+    const card = page.locator(".chart-card").last();
+    await expect(card.locator('[data-part="version-trigger"]')).toBeVisible();
+
+    // Case 1a: Tab from open version menu moves naturally to Undo (NOT "trace").
+    const verBtn = card.locator('[data-part="version-trigger"]');
+    await verBtn.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator('[role="menu"]')).toBeVisible();
+    await page.keyboard.press("Tab");
+    await expect(page.locator('[role="menu"]')).toHaveCount(0);
+    expect(await activePart()).toBe("undo");
+
+    // Case 1b: Shift+Tab from open version menu moves backwards from trigger (NOT "Wrong" at end of page).
+    await verBtn.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator('[role="menu"]')).toBeVisible();
+    await page.keyboard.press("Shift+Tab");
+    await expect(page.locator('[role="menu"]')).toHaveCount(0);
+    const prevText = await page.evaluate(() => document.activeElement?.textContent?.trim() ?? "");
+    expect(prevText).not.toBe("Wrong");
+    expect(await activePart()).not.toBe("BODY");
+
+    // Case 2: Undo reaching v1 disables Undo and hands focus to version-trigger (NEVER BODY).
+    await card.locator('[data-part="undo"]').focus();
+    await page.keyboard.press("Enter");
+    await expect(verBtn).toContainText("v1");
+    await expect(card.locator('[data-part="undo"]')).toBeDisabled();
+    expect(await activePart()).toBe("version-trigger");
+    await expect(card).toHaveAttribute("data-kind", "line");
+
+    // Case 3a: Type switch error returns focus to type-trigger (NEVER BODY).
+    const typeBtn = card.locator('[data-part="type-trigger"]');
+    await typeBtn.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator('[role="menu"]')).toBeVisible();
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await expect(card.locator('[data-part="actions-error"]')).toContainText("available: line, table");
+    expect(await activePart()).toBe("type-trigger");
+
+    // Case 3b: Type switch success to Table (which removes type-trigger) moves focus to version-trigger (NEVER BODY).
+    failSwitch = false;
+    await typeBtn.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.locator('[role="menu"]')).toBeVisible();
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await expect(card).toHaveAttribute("data-kind", "table");
+    expect(await activePart()).toBe("version-trigger");
+  }
+
+  // C4: failed initial Store read shows "Couldn't load the versions" + Try again, disables Type, keeps PNG, and retry recovers.
+  await page.setViewportSize({ width: 900, height: 640 });
+  await page.goto("/lab/perf?renderer=controls-live&storeFailOnce=1");
+  const lastCard = page.locator(".chart-card").last();
+  await expect(lastCard.locator('[data-part="versions-load-error"]')).toContainText("Couldn't load the versions");
+  await expect(lastCard.locator('[data-part="type-trigger"]')).toBeDisabled();
+  await expect(lastCard.locator('[data-part="download-png"]')).toBeEnabled();
+  await lastCard.locator('[data-part="retry-versions"]').focus();
+  await page.keyboard.press("Enter");
+  await expect(lastCard.locator('[data-part="version-trigger"]')).toBeVisible();
+  await expect(lastCard.locator('[data-part="versions-load-error"]')).toHaveCount(0);
+  await expect(lastCard.locator('[data-part="type-trigger"]')).toBeEnabled();
+  // The retry button is gone: the keyboard user lands on a control, not on BODY.
+  await expect(lastCard.locator('[data-part="type-trigger"]')).toBeFocused();
+
   expect(errors).toEqual([]);
 });

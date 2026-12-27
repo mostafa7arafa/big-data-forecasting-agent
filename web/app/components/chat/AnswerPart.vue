@@ -12,6 +12,7 @@ import Scorecard from "./Scorecard.vue";
 import QueryDetails from "./QueryDetails.vue";
 import PlanList from "./PlanList.vue";
 import QuestionCard from "./QuestionCard.vue";
+import { versionNumberOf, type ChartLineage, type ChartVersionsApi } from "../../composables/useChartVersions";
 import type { ChartPayload, FanData } from "../../lib/payload";
 import type { LiveText } from "../../lib/live";
 import type { Asked, Question, QuestionAnswers } from "../../lib/questions";
@@ -19,7 +20,7 @@ import { isNothingToCheck, type Answer } from "../../lib/turns";
 import type { SwarmState } from "../../lib/swarm/states";
 import type { Todo } from "../../lib/trace";
 
-defineProps<{
+const props = defineProps<{
   answer: Answer | null;
   charts: string[];
   dataset: string;
@@ -43,6 +44,17 @@ defineProps<{
   live?: LiveText | null;
   interruptedText?: string;
   revealable?: boolean;
+  /** Thread id for chart controls; null/absent omits version/type controls. */
+  threadId?: string | null;
+  /** Turn id + part index for matching live chart slots. */
+  turnId?: string;
+  partIndex?: number;
+  /** True while a run is going in the thread. */
+  busy?: boolean;
+  /** Store-backed chart versions for this thread. */
+  chartVersions?: ChartVersionsApi | null;
+  /** Set of "${turnId}:${partIndex}:${rawChartId}" slots that carry live controls. */
+  liveSlots?: ReadonlySet<string> | null;
 }>();
 
 const emit = defineEmits<{
@@ -56,6 +68,31 @@ const loaded = shallowReactive(new Map<string, ChartPayload>());
 function onLoaded(id: string, payload: ChartPayload) {
   loaded.set(id, payload);
   emit("loaded", id, payload);
+}
+
+function lineageFor(rawId: string): ChartLineage | null {
+  return props.chartVersions?.lineageOf(rawId) ?? null;
+}
+
+function isLiveSlot(rawId: string): boolean {
+  if (!props.liveSlots) return true;
+  return props.liveSlots.has(`${props.turnId ?? ""}:${props.partIndex ?? 0}:${rawId}`);
+}
+
+function shownIdFor(rawId: string): string {
+  const lin = lineageFor(rawId);
+  if (lin && isLiveSlot(rawId)) return lin.selected;
+  return rawId;
+}
+
+function controlsFor(rawId: string): "live" | "static" | false {
+  if (!props.threadId && !props.chartVersions) return false;
+  return isLiveSlot(rawId) ? "live" : "static";
+}
+
+function tagFor(rawId: string): number | null {
+  if (isLiveSlot(rawId)) return null;
+  return versionNumberOf(lineageFor(rawId), rawId);
 }
 
 type FacetCard = { name: string; scorecard: FanData["scorecard"] };
@@ -138,9 +175,15 @@ function facetScorecards(p: ChartPayload | undefined): FacetCard[] {
         <ChartCard
           :dataset="dataset"
           :segment="segment"
-          :chart-id="id"
+          :chart-id="shownIdFor(id)"
+          :source-chart-id="id"
           :api-url="apiUrl"
           :revealable="!!revealable && mode === 'answered'"
+          :controls="controlsFor(id)"
+          :lineage="lineageFor(id)"
+          :version-tag="tagFor(id)"
+          :busy="busy"
+          :chart-versions="chartVersions"
           @loaded="(p) => onLoaded(id, p)"
         />
         <Scorecard v-if="fanScorecard(loaded.get(id))" :scorecard="fanScorecard(loaded.get(id))!" />

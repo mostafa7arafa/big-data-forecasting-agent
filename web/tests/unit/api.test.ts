@@ -104,4 +104,23 @@ describe("api", () => {
       "/charts/demo/full/c_1/csv?sort=x&desc=true",
     );
   });
+  it("posts switchChart with kind and returns new chart_id or surfaces server hint on 400", async () => {
+    const f = vi
+      .fn()
+      .mockResolvedValueOnce(json(200, { chart_id: "c_2b3c4d5e6f" }))
+      .mockResolvedValueOnce(json(400, { error: "cannot switch a scatter chart to 'bar'", hint: "available: table" }));
+    vi.stubGlobal("fetch", f);
+    const a = api("http://h/");
+    const res = await a.switchChart("demo", "2026-06-30", "c_1a2b3c4d5e", "bar");
+    expect(res).toEqual({ chart_id: "c_2b3c4d5e6f" });
+    const [url, init] = f.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("http://h/charts/demo/2026-06-30/c_1a2b3c4d5e/switch");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({ kind: "bar" });
+    await expect(a.switchChart("demo", "full", "c_1a2b3c4d5e", "bar")).rejects.toMatchObject({
+      status: 400,
+      error: "cannot switch a scatter chart to 'bar'",
+      hint: "available: table",
+    });
+  });
 });
