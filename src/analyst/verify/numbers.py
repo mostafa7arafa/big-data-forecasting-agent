@@ -535,6 +535,20 @@ def _std_dev_thresholds(text: str) -> dict[int, tuple[str, float]]:
     return found
 
 
+def _normalize_question(question: str) -> str:
+    return _NUMBER_WORD.sub(lambda m: _NUMBER_WORDS[m.group(0).lower()], question)
+
+
+def question_count_values(question: str) -> set[float]:
+    """The rank/count numbers a question names, as ``extract_numbers`` exempts them."""
+    normalized = _normalize_question(question)
+    return {
+        float(m.group(1))
+        for pattern in _RANK_COUNT
+        for m in pattern.finditer(normalized)
+    }
+
+
 def extract_numbers(text: str, *, exclude: str = "") -> list[StatedNumber]:
     """Numbers stated in ``text``, minus calendar tokens and the rank/count
     numbers of ``exclude`` (the question): "top five zones" in the question
@@ -543,8 +557,8 @@ def extract_numbers(text: str, *, exclude: str = "") -> list[StatedNumber]:
     numbers = _extract(text)
     if not exclude:
         return numbers
-    exclude = _NUMBER_WORD.sub(lambda m: _NUMBER_WORDS[m.group(0).lower()], exclude)
-    skip = {float(m.group(1)) for pattern in _RANK_COUNT for m in pattern.finditer(exclude)}
+    exclude = _normalize_question(exclude)
+    skip = question_count_values(exclude)
     asked = set(_std_dev_thresholds(exclude).values())
     thresholds = {at for at, t in _std_dev_thresholds(text).items() if t in asked}
     return [

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any, NamedTuple
 
+from analyst.charts.custom_rules import TIME_TICK_INTERVALS
 from analyst.charts.theme import theme_colors
 from analyst.errors import InvalidRequestError
 
@@ -1151,6 +1152,8 @@ def check_compiled(vega: dict[str, Any], *, allow_predicted: bool = True) -> Non
                 if key in _BOOL_KEYS and isinstance(val, str):
                     raise _fail(cp, f"{key!r} must be a boolean or a checked signal", "use true, false, or {'signal': '<expression>'}")
                 if key == "offset" and val in ("zero", "center", "normalize"):
+                    continue
+                if key == "tickCount" and isinstance(val, str) and val in TIME_TICK_INTERVALS:
                     continue
                 if (key not in _NON_NUMERIC_KEYS and (_NUMERIC_KEY_RE.search(key) or key in _EXTRA_NUMERIC_KEYS)) and not _is_encode_entry_container(val):
                     _check_numeric_value(val, cp, key)

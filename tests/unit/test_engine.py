@@ -326,3 +326,26 @@ def test_cancel_before_slot_acquired_does_not_run(synthetic_dataset, monkeypatch
     monkeypatch.setattr(engine, "_execute", Mock(side_effect=AssertionError("ran")))
     with pytest.raises(QueryError, match="cancelled"):
         _in_run("t-late", lambda: engine.execute("select 1"))
+
+
+def test_engine_session_time_zone_is_utc_and_plain_timestamps_do_not_change(synthetic_dataset):
+    engine = Engine(synthetic_dataset, cutoff=date(2024, 1, 31))
+    assert (
+        engine.execute("SELECT current_setting('TimeZone') AS tz")[0][0].as_py()
+        == "UTC"
+    )
+    # Plain TIMESTAMP values of the test dataset are unchanged.
+    result = engine.execute(
+        "SELECT min(ts) AS lo, max(ts) AS hi, CAST(TIMESTAMP '2024-01-01 12:34:56' AS VARCHAR) AS lit FROM events"
+    )
+    assert result["lo"][0].as_py() == datetime(2024, 1, 1)
+    assert result["hi"][0].as_py() == datetime(2024, 1, 31, 23)
+    assert result["lit"][0].as_py() == "2024-01-01 12:34:56"
+    assert engine.coverage().end == datetime(2024, 1, 31, 23)
+    # The session zone cannot be changed from SQL.
+    with pytest.raises(QueryError):
+        engine.execute("SET TimeZone='America/New_York'")
+    assert (
+        engine.execute("SELECT current_setting('TimeZone') AS tz")[0][0].as_py()
+        == "UTC"
+    )

@@ -3454,3 +3454,118 @@ def test_more_ratio_words_need_their_numbers(tmp_path, text):
 def test_ratio_words_beside_their_numbers_and_counted_times_pass(tmp_path, text):
     for result in _labels(ResultStore(tmp_path), text, [100.0, 204.0]):
         assert result.label == "verified", result
+
+
+def test_count_from_question_in_claim_values_has_clear_message(tmp_path):
+    store = ResultStore(tmp_path)
+    h = save(store, [100.0])
+    question = "What are the 25 busiest zones by trips?"
+    answer = Answer(
+        narrative="The 25 busiest zones are shown.",
+        claims=[
+            Claim(
+                text="The 25 busiest zones had 100 trips.",
+                type="descriptive",
+                values=[25.0, 100.0],
+                handles=[h],
+            )
+        ],
+    )
+    result = run(answer, {}, store, question=question)
+    assert result.label == "not_verified"
+    assert (
+        "25 is a count from the question, not a result: remove it from the claim's values"
+        in result.problems
+    )
+    assert "untraced number 25" not in result.problems
+
+    # A value the question does not name stays an ordinary untraced number.
+    other = Answer(
+        narrative="There were 168 points.",
+        claims=[
+            Claim(
+                text="There were 168 points.",
+                type="descriptive",
+                values=[168.0, 100.0],
+                handles=[h],
+            )
+        ],
+    )
+    res_other = run(other, {}, store, question="What are the 25 busiest zones?")
+    assert "untraced number 168" in res_other.problems
+
+
+def test_question_count_message_keeps_existing_case_verdicts(tmp_path, monkeypatch):
+    import analyst.verify.claims as claims_mod
+
+    def verify_case(case, root):
+        store = ResultStore(root / case["id"])
+        handles_cited: list[str] = []
+        if case.get("handle_values"):
+            meta: dict = {}
+            if case.get("backtest_values"):
+                meta["backtest_handle"] = save(
+                    store,
+                    case["backtest_values"],
+                    produced_by="backtest",
+                    governed=case.get("governed", True),
+                    tag=f"bt_{case['id']}",
+                )
+            card = store.save(
+                pa.table({"v": pa.array(case["handle_values"], type=pa.float64())}),
+                produced_by=case.get("produced_by", "query_metrics"),
+                source=f"{case['id']}:{case['handle_values']}",
+                governed=case.get("governed", True),
+                elapsed_s=0.0,
+                meta=meta,
+            )
+            handles_cited = [card.handle_id]
+        claim = Claim(
+            text=case["sentence"],
+            type=case.get("claim_type", "descriptive"),
+            values=case.get("claim_values", []),
+            handles=handles_cited,
+        )
+        answer = Answer(narrative=case["sentence"], claims=[claim])
+        return verify_answer(
+            answer,
+            question="",
+            handles={},
+            memory=make_memory(),
+            cutoff=date(2026, 3, 1),
+            store=store,
+        )
+
+    cases = _load_h1_cases()
+    real_problem = claims_mod._question_count_problem
+    monkeypatch.setattr(claims_mod, "_question_count_problem", lambda value, question: None)
+    old = [verify_case(case, tmp_path / "old") for case in cases]
+    monkeypatch.setattr(claims_mod, "_question_count_problem", real_problem)
+    new = [verify_case(case, tmp_path / "new") for case in cases]
+    assert [(r.label, r.problems) for r in old] == [
+        (r.label, r.problems) for r in new
+    ]
+
+    # Where the new message applies, the verdict stays not_verified.
+    store = ResultStore(tmp_path / "count")
+    h = save(store, [100.0])
+    answer = Answer(
+        narrative="The 25 busiest zones had 100 trips.",
+        claims=[
+            Claim(
+                text="The 25 busiest zones had 100 trips.",
+                type="descriptive",
+                values=[25.0, 100.0],
+                handles=[h],
+            )
+        ],
+    )
+    monkeypatch.setattr(claims_mod, "_question_count_problem", lambda value, question: None)
+    old_count = run(answer, {}, store, question="What are the 25 busiest zones?")
+    monkeypatch.setattr(claims_mod, "_question_count_problem", real_problem)
+    new_count = run(answer, {}, store, question="What are the 25 busiest zones?")
+    assert old_count.label == new_count.label == "not_verified"
+    assert old_count.problems == ["untraced number 25"]
+    assert new_count.problems == [
+        "25 is a count from the question, not a result: remove it from the claim's values"
+    ]

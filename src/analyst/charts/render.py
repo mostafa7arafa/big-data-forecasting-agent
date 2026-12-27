@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from analyst.charts.custom import CustomChart, validate_custom
-from analyst.charts.payload import custom_prepared
+from analyst.charts.payload import custom_colour_counts, custom_prepared
 from analyst.charts.store import RenderedChart, StoredChart, custom_spec_hash
 from analyst.charts.theme import resolve_theme
 from analyst.data.results import ResultStore
@@ -248,7 +248,10 @@ def render_custom(
     validate_warnings = validate_custom(spec, store)
     allow_predicted = any(store.card(hid).produced_by == "forecast" for hid in spec.data.values())
     prepared, datasets = custom_prepared(spec, store)
-    light = resolve_theme(prepared, "light", datasets=datasets)
+    colour_counts = custom_colour_counts(spec, store)
+    light = resolve_theme(
+        prepared, "light", datasets=datasets, colour_counts=colour_counts
+    )
     light["datasets"] = datasets
     png, render_warnings = _run_worker_full(
         light,

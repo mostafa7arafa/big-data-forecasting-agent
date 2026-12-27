@@ -408,6 +408,34 @@ def c_tick_min_step(v: Any, _s: Scope, path: str) -> None:
         raise fail(path, f"tickMinStep {f} must be above 0", "use a finite number above 0")
 
 
+TIME_TICK_INTERVALS: frozenset[str] = frozenset({"year", "quarter", "month", "week", "day", "hour"})
+
+
+def c_tick_count(v: Any, scope: Scope, path: str) -> None:
+    if isinstance(v, str):
+        if scope.channel_type != "temporal":
+            raise fail(
+                path,
+                f"tickCount {v!r} is only allowed on a temporal axis",
+                "use an integer between 1 and 100, or a time interval name on a temporal axis",
+            )
+        if v not in TIME_TICK_INTERVALS:
+            raise fail(
+                path,
+                f"invalid time interval {v!r} for tickCount",
+                f"use one of: {', '.join(sorted(TIME_TICK_INTERVALS))}",
+            )
+        return
+    if not isinstance(v, int) or isinstance(v, bool):
+        raise fail(
+            path,
+            f"expected integer or time interval name, got {type(v).__name__}",
+            "use an integer between 1 and 100, or a time interval name on a temporal axis",
+        )
+    if v < 1 or v > 100:
+        raise fail(path, f"integer {v} out of range [1, 100]", "use an integer between 1 and 100")
+
+
 def c_sort(v: Any, scope: Scope, path: str) -> None:
     """Rule 11: 'ascending', 'descending', [-]?channel name, label list, or {field, op, order}."""
     if v is None:
@@ -416,7 +444,12 @@ def c_sort(v: Any, scope: Scope, path: str) -> None:
         if v in _SORT_ORDERS or v.removeprefix("-") in ALLOWED_CHANNELS:
             return
         raise fail(path, f"invalid sort {v!r}", "use 'ascending', 'descending', a channel name like '-x', a list of labels, or {'field', 'op'}")
-    c_list(c_traced_scalar, 0, MAX_LIST)(v, scope, path) if isinstance(v, list) else c_table(SORT_FIELD_TABLE)(v, scope, path)
+    if isinstance(v, list):
+        c_list(c_traced_scalar, 0, MAX_LIST)(v, scope, path)
+    elif isinstance(v, dict) and v.get("op") == "count" and "field" not in v:
+        c_table(SORT_COUNT_TABLE)(v, scope, path)
+    else:
+        c_table(SORT_FIELD_TABLE)(v, scope, path)
 
 
 def c_resolve_map(v: Any, _s: Scope, path: str) -> None:
@@ -636,6 +669,7 @@ SORT_FIELD_TABLE = TableSpec({
     "op": c_enum(AGGREGATE_OPS, "sort op"),
     "order": c_enum(_SORT_ORDERS, "sort order"),
 }, frozenset({"field"}))
+SORT_COUNT_TABLE = TableSpec(SORT_FIELD_TABLE.fields, frozenset({"op"}))
 SELECT_TABLE = TableSpec({
     "type": c_enum(frozenset({"point", "interval"}), "selection type"),
     "encodings": c_list(c_enum(frozenset({"x", "y", "color"}), "encoding"), 1, 3),
@@ -772,7 +806,7 @@ AXIS_TABLE = TableSpec({
     "gridOpacity": c_num(0, 1),
     "gridWidth": c_num(0, 20),
     "ticks": c_bool,
-    "tickCount": c_int(1, 100),
+    "tickCount": c_tick_count,
     "tickMinStep": c_tick_min_step,
     "tickSize": c_num(0, 50),
     "tickRound": c_bool,

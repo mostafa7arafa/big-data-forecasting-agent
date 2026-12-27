@@ -112,17 +112,16 @@ Two more runs, each with the 25-bar chart and "the 12 busiest zones as horizonta
 - A run stopped while a chart is being drawn may leave a stored chart that belongs to no version list. It is never shown.
 - LangSmith records what is sent to the model, so with tracing on the picture probably goes there too (not checked).
 
+### Closed in Task 6b (2026-12-27)
+
+- **V1-R32: an empty label is hidden by a condition on the text, never by dropping its row.** Dropping rows made Vega-Lite forget the sort order of the bars and changed counted labels.
+- **V1-R33: colours are counted after the chart's own filters,** where the filter can be judged exactly as Vega does; otherwise all values count. The count may be too high, never too low.
+- **V1-R34: the engine's session runs in UTC.** Plain timestamps, such as the dataset's own, are not affected.
+- After going back to an earlier custom version, the agent sees that version's picture.
+- A date copied without a type draws; `tickCount` takes interval names on a time axis; sorting by a count needs no field; `width: "container"` is refused at once.
+- An untraced claim value that is a count from the question gets a message that says so. What the check accepts is unchanged.
+
 ## Open items
 
-- **An empty label is drawn as the word "null"** in a custom chart's text layer (seen live). Draw nothing, or warn.
-- **After going back to an earlier version the agent does not see that version again,** and once described the newer one in its answer. Show the picture after `select_chart_version` too.
-- **The answer check does not accept "25 busiest zones" as a count from the question** (it accepts "top 25"), nor "168 points". Such answers get one needless retry and the label "not verified". Older than V1; look at it before the eval of Task 10.
-
-From the last review of Task 3, none of them blocking; to do in Task 6, after `draw_chart`:
-
-- Ordered colours are counted before a filter inside the chart, so six years filtered to two still get two similar tans.
-- The warning about too many colour groups is wrong for binned colours and for a field filtered to a few values.
-- A copied date without a type on the x axis is refused as "draws no data".
-- Five or six ordered values are hard to tell apart as lines.
-- A `TIMESTAMP WITH TIME ZONE` column is shown in the server's zone, because the engine never sets one. Found in Task 4, older than V1. The dataset's own times have no zone, so only a query that casts to one is affected.
-- `width: "container"` is refused late with a poor hint, `tickCount: "month"` is refused, and sorting by a count needs a field.
+- Five or six ordered values are hard to tell apart as lines. For the owner's review.
+- "168 points" in a question does not exempt 168 in the answer's prose, unlike "25 zones". Older than V1; look at it before the eval of Task 10.

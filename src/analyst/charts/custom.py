@@ -6,7 +6,7 @@ import json
 import math
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import date, datetime
 from decimal import DecimalException
 from typing import Any, Literal, NamedTuple
@@ -126,8 +126,10 @@ def iter_views(
         txs: tuple[dict[str, Any], ...],
     ) -> Iterator[ViewNode]:
         nd = node.get("data")
-        cur_dn = nd["name"] if isinstance(nd, dict) and isinstance(nd.get("name"), str) else dname
-        cur_txs = txs + tuple(t for t in node.get("transform") or [] if isinstance(t, dict))
+        owns_data = isinstance(nd, dict) and isinstance(nd.get("name"), str)
+        cur_dn = nd["name"] if owns_data else dname
+        base_txs = () if owns_data else txs
+        cur_txs = base_txs + tuple(t for t in node.get("transform") or [] if isinstance(t, dict))
         cur_enc = {**enc, **node["encoding"]} if isinstance(node.get("encoding"), dict) else enc
         yield ViewNode(node, cur_dn, cur_enc, cur_txs)
         for key in ("layer", "hconcat", "vconcat", "concat"):
@@ -197,6 +199,7 @@ class _ViewState(NamedTuple):
     numeric_cols: frozenset[str] = frozenset()
     derived_text_date_cols: frozenset[str] = frozenset()
     data_explicit: bool = False
+    view_transforms: tuple[dict[str, Any], ...] = ()
 
 
 def _time_unit_bucket(v: Any, unit: str) -> Any:
@@ -255,6 +258,258 @@ def _time_unit_bucket(v: Any, unit: str) -> Any:
         "secondsmilliseconds": (second, ms),
     }
     return keys.get(unit, (year, month, date_num))
+
+
+DEFAULT_BIN_MAXBINS = 10
+
+
+def _step_bin_count(values: Any, step: float) -> int:
+    numbers: list[float] = []
+    for value in values or ():
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(number):
+            numbers.append(number)
+    if not numbers:
+        return 1
+    low, high = min(numbers), max(numbers)
+    start = math.floor(low / step) * step
+    stop = math.ceil(high / step) * step
+    return max(1, math.ceil((stop - start) / step - 1e-12))
+
+
+def bin_maxbins(bin_spec: Any, values: Any = None) -> int | None:
+    """Bins of a binned colour channel: step from the data extent, else maxbins (default 10)."""
+    if isinstance(bin_spec, bool):
+        return DEFAULT_BIN_MAXBINS if bin_spec else None
+    if isinstance(bin_spec, dict):
+        step = bin_spec.get("step")
+        if isinstance(step, int | float) and not isinstance(step, bool) and step > 0:
+            return _step_bin_count(values, float(step))
+        raw = bin_spec.get("maxbins")
+        return raw if isinstance(raw, int) and not isinstance(raw, bool) else DEFAULT_BIN_MAXBINS
+    return None
+
+
+def plain_view_filters(
+    transforms: tuple[dict[str, Any], ...], columns: frozenset[str] | set[str]
+) -> tuple[dict[str, Any], ...] | None:
+    """Evaluable filters of a view (equal, oneOf, range on a plain handle column), else None."""
+    filters: list[dict[str, Any]] = []
+    for tx in transforms:
+        if not isinstance(tx, dict) or set(tx) != {"filter"}:
+            return None
+        pred = tx["filter"]
+        if not isinstance(pred, dict):
+            return None
+        field = pred.get("field")
+        if not isinstance(field, str) or field not in columns:
+            return None
+        keys = set(pred) - {"field"}
+        if keys == {"equal"}:
+            pass
+        elif keys == {"oneOf"}:
+            if not isinstance(pred["oneOf"], list):
+                return None
+        elif keys == {"range"}:
+            rng = pred["range"]
+            if not isinstance(rng, list) or len(rng) != 2:
+                return None
+        else:
+            return None
+        filters.append(pred)
+    return tuple(filters)
+
+
+def _parse_date_scalar(scalar: Any) -> Any:
+    if isinstance(scalar, datetime):
+        return scalar.replace(tzinfo=None) if scalar.tzinfo is not None else scalar
+    if isinstance(scalar, date):
+        return datetime(scalar.year, scalar.month, scalar.day)
+    if isinstance(scalar, str):
+        text = scalar.strip()
+        try:
+            if len(text) == 10:
+                d = date.fromisoformat(text)
+                return datetime(d.year, d.month, d.day)
+            iso = text.replace(" ", "T")
+            if iso.endswith("Z"):
+                iso = iso[:-1] + "+00:00"
+            dt = datetime.fromisoformat(iso)
+            return dt.replace(tzinfo=None) if dt.tzinfo is not None else dt
+        except ValueError:
+            return None
+    return None
+
+
+def _comparable_pair(value: Any, scalar: Any) -> tuple[Any, Any] | None:
+    if value is None or scalar is None:
+        return None
+    if isinstance(value, datetime | date):
+        left = value if isinstance(value, datetime) else datetime(value.year, value.month, value.day)
+        if left.tzinfo is not None:
+            left = left.replace(tzinfo=None)
+        right = _parse_date_scalar(scalar)
+        if right is None:
+            return None
+        if isinstance(scalar, str) and len(scalar.strip()) == 10:
+            return (left.date(), right.date())
+        return (left, right)
+    if isinstance(value, bool):
+        return (value, scalar) if isinstance(scalar, bool) else None
+    if isinstance(value, int | float):
+        if isinstance(scalar, int | float) and not isinstance(scalar, bool):
+            return (float(value), float(scalar))
+        return None
+    if isinstance(value, str):
+        return (value, scalar) if isinstance(scalar, str) else None
+    return (value, scalar) if type(value) is type(scalar) else None
+
+
+def _row_matches_predicate(value: Any, pred: dict[str, Any]) -> bool | None:
+    """Vega's result for one row, or None when it cannot be matched exactly."""
+    if "equal" in pred:
+        scalar = pred["equal"]
+        if scalar is None or value is None:
+            return scalar is None and value is None
+        pair = _comparable_pair(value, scalar)
+        if pair is None:
+            return None
+        return pair[0] == pair[1]
+    if "oneOf" in pred:
+        unknown = False
+        for scalar in pred["oneOf"]:
+            if scalar is None or value is None:
+                if scalar is None and value is None:
+                    return True
+                continue
+            pair = _comparable_pair(value, scalar)
+            if pair is None:
+                unknown = True
+                continue
+            if pair[0] == pair[1]:
+                return True
+        return None if unknown else False
+    if "range" in pred:
+        if value is None:
+            return None
+        bounds = pred["range"]
+        if len(bounds) != 2:
+            return None
+        low_bound, high_bound = bounds
+        if low_bound is not None:
+            low_pair = _comparable_pair(value, low_bound)
+            if low_pair is None:
+                return None
+        else:
+            low_pair = None
+        if high_bound is not None:
+            high_pair = _comparable_pair(value, high_bound)
+            if high_pair is None:
+                return None
+        else:
+            high_pair = None
+        try:
+            if low_pair is not None and high_pair is not None:
+                low, high = sorted((low_pair[1], high_pair[1]))
+                return low <= low_pair[0] <= high
+            if low_bound is None and high_pair is not None:
+                return high_pair[0] <= high_pair[1]
+            if high_bound is None and low_pair is not None:
+                return low_pair[0] >= low_pair[1]
+        except TypeError:
+            return None
+        return None
+    return None
+
+
+def row_matches_filters(row: Mapping[str, Any], filters: tuple[dict[str, Any], ...]) -> bool:
+    return all(
+        _row_matches_predicate(row.get(pred["field"]), pred) is not False
+        for pred in filters
+    )
+
+
+def _distinct_values_count(values: list[Any], time_unit: str | None) -> int:
+    base = time_unit.removeprefix("utc") if time_unit is not None else None
+    seen: set[Any] = set()
+    for value in values:
+        if value is None or (isinstance(value, float) and math.isnan(value)):
+            continue
+        key: Any = _time_unit_bucket(value, base) if base is not None else value
+        try:
+            seen.add(key)
+        except TypeError as exc:
+            raise fail("field", "column contains unhashable values", "use a scalar column") from exc
+    return max(1, len(seen))
+
+
+def _distinct_count_after_filters(
+    table: pa.Table,
+    field: str,
+    filters: tuple[dict[str, Any], ...],
+    time_unit: str | None = None,
+) -> int:
+    if field not in table.column_names:
+        return 1
+    fields = {field, *(pred["field"] for pred in filters)}
+    if any(name not in table.column_names for name in fields):
+        return 1
+    columns = {name: table.column(name).to_pylist() for name in fields}
+    raw_count = _distinct_values_count(columns[field], time_unit)
+    for pred in filters:
+        if "range" in pred and any(
+            value is None or (isinstance(value, float) and math.isnan(value))
+            for value in columns[pred["field"]]
+        ):
+            return raw_count
+    seen: set[Any] = set()
+    base = time_unit.removeprefix("utc") if time_unit is not None else None
+    for index in range(table.num_rows):
+        matched = True
+        for pred in filters:
+            outcome = _row_matches_predicate(columns[pred["field"]][index], pred)
+            if outcome is None:
+                return raw_count
+            if not outcome:
+                matched = False
+                break
+        if not matched:
+            continue
+        value = columns[field][index]
+        if value is None or (isinstance(value, float) and math.isnan(value)):
+            continue
+        key: Any = _time_unit_bucket(value, base) if base is not None else value
+        try:
+            seen.add(key)
+        except TypeError as exc:
+            raise fail(f"field {field!r}", f"column {field!r} contains unhashable values", "use a scalar column") from exc
+    return max(1, len(seen))
+
+
+def count_field_values(
+    table: pa.Table,
+    field: str,
+    transforms: tuple[dict[str, Any], ...],
+    *,
+    time_unit: str | None = None,
+    bin_spec: Any = None,
+) -> int:
+    if table is not None and field in table.column_names:
+        values = table.column(field).to_pylist()
+    else:
+        values = []
+    count = bin_maxbins(bin_spec, values)
+    if count is not None:
+        return count
+    filters = plain_view_filters(transforms, frozenset(table.column_names))
+    if filters is None:
+        filters = ()
+    return _distinct_count_after_filters(table, field, filters, time_unit)
 
 
 class _Run:
@@ -905,6 +1160,7 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
             numeric_cols=h.numeric_cols,
             derived_text_date_cols=frozenset(),
             data_explicit=True,
+            view_transforms=(),
         )
     if "params" in node:
         pp = f"{path}.params" if path else "params"
@@ -922,6 +1178,10 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
         tp = f"{path}.transform" if path else "transform"
         if not isinstance(node["transform"], list):
             raise fail(tp, "transform must be a list", "pass a list of transform objects")
+        cur = cur._replace(
+            view_transforms=cur.view_transforms
+            + tuple(t for t in node["transform"] if isinstance(t, dict))
+        )
         cur = _check_transforms(node["transform"], cur, run, tp)
 
     apply_table(node, VIEW_TABLE, run.make_scope(cur), path)
@@ -1002,10 +1262,33 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
                     continue
                 cfld = citem.get("field")
                 ctype = default_channel_type(citem)
-                if not isinstance(cfld, str) or ctype not in ("nominal", "ordinal") or cfld in cur.created_cols:
+                if not isinstance(cfld, str) or ctype not in ("nominal", "ordinal"):
+                    continue
+                table = (
+                    run.handles[cur.data_name].table
+                    if cur.data_name is not None
+                    else None
+                )
+                values = (
+                    table.column(cfld).to_pylist()
+                    if table is not None and cfld in table.column_names
+                    else []
+                )
+                bins = bin_maxbins(citem.get("bin"), values)
+                if cfld in cur.created_cols and bins is None:
                     continue
                 ctu = citem.get("timeUnit") if isinstance(citem.get("timeUnit"), str) else None
-                nvals = run.count_distinct(cur.data_name, cfld, f"{ep}.{ch}.field", time_unit=ctu, exact=True)
+                if bins is not None:
+                    nvals = bins
+                elif table is not None and cfld in table.column_names:
+                    nvals = count_field_values(
+                        table,
+                        cfld,
+                        cur.view_transforms,
+                        time_unit=ctu,
+                    )
+                else:
+                    nvals = run.count_distinct(cur.data_name, cfld, f"{ep}.{ch}.field", time_unit=ctu, exact=True)
                 cscale = citem.get("scale")
                 if _duplicate_range_colours(citem):
                     dup_msg = (

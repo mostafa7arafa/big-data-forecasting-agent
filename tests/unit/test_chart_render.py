@@ -1713,3 +1713,500 @@ def test_sort_warning_reaches_rendered_chart_warnings(sort_env):
         and "always works" in warning
         for warning in rendered.warnings
     ), rendered.warnings
+
+
+def _texts_from_scenegraph(sg: dict) -> list[str]:
+    out: list[str] = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("role") == "mark" and node.get("marktype") != "group":
+                out.extend(str(it["text"]) for it in node.get("items") or [] if "text" in it)
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(sg)
+    return out
+
+
+def test_text_layer_blanks_null_labels_in_payload_and_png_sources(tmp_path):
+    import vl_convert as vlc
+
+    from analyst.charts.compiled import check_compiled
+    from analyst.charts.payload import _custom_data
+
+    store = ResultStore(tmp_path)
+    h = _save(
+        store,
+        pa.table(
+            {
+                "x": [1.0, 2.0, 3.0],
+                "label": pa.array(["A", None, "null"], type=pa.string()),
+                "v": pa.array([1.234, None, 3.456], type=pa.float64()),
+            }
+        ),
+        tag="text_nulls",
+    )
+    for name, field, fmt in (
+        ("string", "label", None),
+        ("number", "v", ".1f"),
+    ):
+        text = {"field": field, "type": "nominal" if fmt is None else "quantitative"}
+        if fmt is not None:
+            text["format"] = fmt
+        spec = CustomChart(
+            title=f"Labels {name}",
+            data={"main": h},
+            vega={
+                "data": {"name": "main"},
+                "mark": {"type": "text", "color": "measured"},
+                "encoding": {
+                    "x": {"field": "x", "type": "quantitative"},
+                    "y": {"field": "x", "type": "quantitative"},
+                    "text": text,
+                },
+            },
+        )
+        payload = _custom_data(spec, store)
+        light = payload["views"]["light"]
+        light["datasets"] = payload["datasets"]
+        vg = vlc.vegalite_to_vega(light, vl_version="6.4")
+        check_compiled(vg)
+        sg = vlc.vega_to_scenegraph(vg, allowed_base_urls=[])
+        texts = _texts_from_scenegraph(sg)
+        if name == "string":
+            assert [t for t in texts if t] == ["A", "null"], texts
+            assert texts.count("null") == 1, texts
+        else:
+            assert [t for t in texts if t] == ["1.2", "3.5"], texts
+
+
+def test_copied_date_without_type_draws(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(
+        store,
+        pa.table(
+            {
+                "d": [date(2025, 1, 1), date(2025, 1, 2), date(2025, 1, 3)],
+                "y": [1.0, 2.0, 3.0],
+            }
+        ),
+        tag="copied_date",
+    )
+    spec = CustomChart(
+        title="Copied Date",
+        data={"main": h},
+        vega={
+            "data": {"name": "main"},
+            "transform": [{"calculate": "datum.d", "as": "dd"}],
+            "layer": [
+                {
+                    "mark": "bar",
+                    "encoding": {
+                        "x": {"field": "dd", "title": "Day"},
+                        "y": {"field": "y", "type": "quantitative", "title": "Units"},
+                    },
+                }
+            ],
+        },
+    )
+    rendered = render_custom(spec, store)
+    assert rendered.png.startswith(PNG_SIGNATURE)
+    assert not any("draws no data" in w for w in rendered.warnings), rendered.warnings
+
+
+def test_tick_count_time_interval_and_count_sort_compile_cleanly(tmp_path):
+    import vl_convert as vlc
+
+    from analyst.charts.compiled import check_compiled
+    from analyst.charts.custom import validate_custom
+    from analyst.charts.payload import _custom_data
+
+    store = ResultStore(tmp_path)
+    h = _save(
+        store,
+        pa.table(
+            {
+                "d": [date(2025, 1, 1), date(2025, 2, 1), date(2025, 3, 1)],
+                "g": ["a", "b", "a"],
+                "y": [1.0, 2.0, 3.0],
+            }
+        ),
+        tag="tick_count",
+    )
+    spec = CustomChart(
+        title="Tick interval",
+        data={"main": h},
+        vega={
+            "data": {"name": "main"},
+            "mark": "bar",
+            "encoding": {
+                "x": {
+                    "field": "g",
+                    "type": "nominal",
+                    "sort": {"op": "count"},
+                },
+                "y": {"field": "y", "type": "quantitative", "title": "Units"},
+            },
+        },
+    )
+    validate_custom(spec, store)
+    payload = _custom_data(spec, store)
+    light = payload["views"]["light"]
+    light["datasets"] = payload["datasets"]
+    check_compiled(vlc.vegalite_to_vega(light, vl_version="6.4"))
+
+    temporal = CustomChart(
+        title="Tick month",
+        data={"main": h},
+        vega={
+            "data": {"name": "main"},
+            "mark": "line",
+            "encoding": {
+                "x": {
+                    "field": "d",
+                    "type": "temporal",
+                    "axis": {"tickCount": "month"},
+                },
+                "y": {"field": "y", "type": "quantitative", "title": "Units"},
+            },
+        },
+    )
+    validate_custom(temporal, store)
+    payload2 = _custom_data(temporal, store)
+    light2 = payload2["views"]["light"]
+    light2["datasets"] = payload2["datasets"]
+    check_compiled(vlc.vegalite_to_vega(light2, vl_version="6.4"))
+
+
+
+def _compiled_payload_chart(chart, store, monkeypatch=None, *, rule=True):
+    import vl_convert as vlc
+
+    from analyst.charts import payload as payload_mod
+    from analyst.charts.theme import resolve_theme
+
+    if not rule:
+        assert monkeypatch is not None
+        monkeypatch.setattr(
+            payload_mod,
+            "_blank_null_text_labels",
+            lambda node, inherited=None: None,
+        )
+    prepared, datasets = payload_mod.custom_prepared(chart, store)
+    light = resolve_theme(
+        prepared,
+        "light",
+        datasets=datasets,
+        colour_counts=payload_mod.custom_colour_counts(chart, store),
+    )
+    light["datasets"] = datasets
+    vg = vlc.vegalite_to_vega(light, vl_version="6.4")
+    sg = vlc.vega_to_scenegraph(vg, allowed_base_urls=[])
+    return light, vg, sg, vlc
+
+
+def _category_axis_order(sg: dict, allowed: set[str]) -> list[str]:
+    found: list[list[str]] = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("role") == "axis-label":
+                items = [
+                    item
+                    for item in node.get("items") or []
+                    if "text" in item and str(item["text"]) in allowed
+                ]
+                texts = [str(item["text"]) for item in items]
+                if texts:
+                    xs = [item.get("x", 0) for item in items]
+                    ys = [item.get("y", 0) for item in items]
+                    if max(xs) - min(xs) >= max(ys) - min(ys):
+                        items.sort(key=lambda item: item.get("x", 0))
+                    else:
+                        items.sort(key=lambda item: item.get("y", 0))
+                    found.append([str(item["text"]) for item in items])
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(sg)
+    return found[0] if found else []
+
+
+@pytest.mark.parametrize("where", ["parent", "layers"])
+@pytest.mark.parametrize(
+    "sort",
+    ["-x", {"field": "v", "op": "sum"}, ["b", "d", "c", "a"]],
+    ids=["minus_x", "sum_field", "list"],
+)
+def test_conditional_text_keeps_sorted_bar_and_label_order(
+    tmp_path, monkeypatch, where, sort
+):
+    store = ResultStore(tmp_path)
+    h = _save(
+        store,
+        pa.table(
+            {
+                "c": ["a", "b", "c", "d"],
+                "v": [1.0, 40.0, 20.0, 30.0],
+            }
+        ),
+        tag=f"sort_text_{where}_{sort}",
+    )
+    X = {"field": "v", "type": "quantitative", "title": "Value"}
+    Y = {"field": "c", "type": "nominal", "title": "Category", "sort": sort}
+    label = {"field": "v", "type": "quantitative", "format": ".0f"}
+    if where == "parent":
+        vega = {
+            "data": {"name": "main"},
+            "encoding": {"x": X, "y": Y},
+            "layer": [
+                {"mark": {"type": "bar", "color": "measured"}},
+                {
+                    "mark": {"type": "text", "color": "measured"},
+                    "encoding": {"text": label},
+                },
+            ],
+        }
+    else:
+        vega = {
+            "data": {"name": "main"},
+            "layer": [
+                {
+                    "mark": {"type": "bar", "color": "measured"},
+                    "encoding": {"x": X, "y": Y},
+                },
+                {
+                    "mark": {"type": "text", "color": "measured"},
+                    "encoding": {"x": X, "y": Y, "text": label},
+                },
+            ],
+        }
+    chart = CustomChart(title="Sorted bars", data={"main": h}, vega=vega)
+    _, _, sg_rule, _ = _compiled_payload_chart(chart, store)
+    _, _, sg_plain, _ = _compiled_payload_chart(chart, store, monkeypatch, rule=False)
+    allowed = {"a", "b", "c", "d"}
+    with_rule = _category_axis_order(sg_rule, allowed)
+    without_rule = _category_axis_order(sg_plain, allowed)
+    assert without_rule, "sort fixture axis labels not found"
+    assert with_rule == without_rule, (where, sort, with_rule, without_rule)
+    assert with_rule in (["b", "d", "c", "a"], ["a", "c", "d", "b"]), with_rule
+
+
+def test_conditional_text_aggregate_count_label_stays_three(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(
+        store,
+        pa.table(
+            {
+                "c": ["a", "a", "a"],
+                "v": [1.0, 2.0, 3.0],
+                "label": ["L", None, None],
+            }
+        ),
+        tag="aggregate_count_label",
+    )
+    Y = {"field": "v", "type": "quantitative", "title": "Units", "aggregate": "sum"}
+    vega = {
+        "data": {"name": "main"},
+        "layer": [
+            {
+                "mark": {"type": "bar", "color": "measured"},
+                "encoding": {
+                    "x": {"field": "c", "type": "nominal", "title": "Group"},
+                    "y": Y,
+                },
+            },
+            {
+                "mark": {"type": "text", "color": "measured"},
+                "encoding": {
+                    "x": {"field": "c", "type": "nominal", "title": "Group"},
+                    "y": Y,
+                    "text": {
+                        "field": "label",
+                        "type": "quantitative",
+                        "aggregate": "count",
+                    },
+                },
+            },
+        ],
+    }
+    chart = CustomChart(title="Count label", data={"main": h}, vega=vega)
+    _, _, sg, _ = _compiled_payload_chart(chart, store)
+    assert "3" in _texts_from_scenegraph(sg), _texts_from_scenegraph(sg)
+
+
+def test_conditional_text_in_faceted_spec(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(
+        store,
+        pa.table(
+            {
+                "g": ["one", "one", "two", "two"],
+                "x": [1.0, 2.0, 3.0, 4.0],
+                "y": [1.0, 2.0, 3.0, 4.0],
+                "label": ["A", None, "null", None],
+            }
+        ),
+        tag="facet_text_labels",
+    )
+    vega = {
+        "data": {"name": "main"},
+        "facet": {"field": "g", "type": "nominal"},
+        "spec": {
+            "mark": {"type": "text", "color": "measured"},
+            "encoding": {
+                "x": {"field": "x", "type": "quantitative", "title": "X"},
+                "y": {"field": "y", "type": "quantitative", "title": "Y"},
+                "text": {"field": "label", "type": "nominal"},
+            },
+        },
+    }
+    chart = CustomChart(title="Facet labels", data={"main": h}, vega=vega)
+    light, _, sg, _ = _compiled_payload_chart(chart, store)
+    assert light["spec"]["encoding"]["text"]["condition"]["test"] == "isValid(datum['label'])"
+    texts = [t for t in _texts_from_scenegraph(sg) if t]
+    assert texts.count("null") == 1, texts
+    assert "A" in texts, texts
+
+
+def test_conditional_text_inherited_from_parent_encoding(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(
+        store,
+        pa.table(
+            {
+                "x": [1.0, 2.0, 3.0],
+                "y": [1.0, 2.0, 3.0],
+                "label": ["A", None, "null"],
+            }
+        ),
+        tag="parent_text_labels",
+    )
+    vega = {
+        "data": {"name": "main"},
+        "encoding": {
+            "x": {"field": "x", "type": "quantitative", "title": "X"},
+            "y": {"field": "y", "type": "quantitative", "title": "Y"},
+            "text": {"field": "label", "type": "nominal"},
+        },
+        "layer": [{"mark": {"type": "text", "color": "measured"}}],
+    }
+    chart = CustomChart(title="Parent labels", data={"main": h}, vega=vega)
+    light, _, sg, _ = _compiled_payload_chart(chart, store)
+    assert light["encoding"]["text"]["condition"]["test"] == "isValid(datum['label'])"
+    texts = _texts_from_scenegraph(sg)
+    assert texts.count("null") == 1, texts
+    assert [t for t in texts if t] == ["A", "null"], texts
+
+
+def test_conditional_text_preserves_existing_condition(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(
+        store,
+        pa.table(
+            {
+                "x": [1.0, 2.0, 3.0, 4.0],
+                "y": [1.0, 2.0, 3.0, 4.0],
+                "label": ["A", None, "null", None],
+                "flag": ["no", "no", "no", "yes"],
+            }
+        ),
+        tag="existing_text_condition",
+    )
+    user_condition = {"test": {"field": "flag", "equal": "yes"}, "value": "yes"}
+    vega = {
+        "data": {"name": "main"},
+        "mark": {"type": "text", "color": "measured"},
+        "encoding": {
+            "x": {"field": "x", "type": "quantitative", "title": "X"},
+            "y": {"field": "y", "type": "quantitative", "title": "Y"},
+            "text": {
+                "field": "label",
+                "type": "nominal",
+                "condition": user_condition,
+            },
+        },
+    }
+    chart = CustomChart(title="User text condition", data={"main": h}, vega=vega)
+    light, _, sg, _ = _compiled_payload_chart(chart, store)
+    conditions = light["encoding"]["text"]["condition"]
+    assert conditions[0] == user_condition
+    assert conditions[1]["test"] == "isValid(datum['label'])"
+    texts = [t for t in _texts_from_scenegraph(sg) if t]
+    assert texts == ["A", "null", "yes"], texts
+
+
+@pytest.mark.parametrize(
+    ("k1", "s1", "k2", "s2", "d2", "f2"),
+    _SORT_COMBOS,
+    ids=[f"{k1}+{k2}-{d2}-{f2}" for k1, _, k2, _, d2, f2 in _SORT_COMBOS],
+)
+def test_conditional_text_keeps_axis_order_for_all_sort_combos(
+    sort_env, monkeypatch, k1, s1, k2, s2, d2, f2
+):
+    from analyst.charts import payload as payload_mod
+
+    store, data = sort_env
+    chart = CustomChart(title="Sort", data=data, vega=_sort_spec(s1, s2, d2, f2))
+    _, _, vg_with, vlc = _compiled_payload_chart(chart, store)
+    original = payload_mod._blank_null_text_labels
+    monkeypatch.setattr(
+        payload_mod, "_blank_null_text_labels", lambda node, inherited=None: None
+    )
+    try:
+        _, _, vg_without, _ = _compiled_payload_chart(chart, store)
+    finally:
+        monkeypatch.setattr(payload_mod, "_blank_null_text_labels", original)
+    assert _label_order(vg_with, vlc) == _label_order(vg_without, vlc), (
+        k1,
+        k2,
+        d2,
+        f2,
+    )
+
+
+def test_render_custom_passes_colour_counts_to_theme(tmp_path, monkeypatch):
+    from analyst.charts import render as render_mod
+
+    store = ResultStore(tmp_path)
+    h = _save(
+        store,
+        pa.table(
+            {
+                "d": [date(2025, 1, 1 + i) for i in range(8)],
+                "g": [f"g{i}" for i in range(8)],
+                "y": [float(i + 1) for i in range(8)],
+            }
+        ),
+        tag="render_colour_counts",
+    )
+    vega = {
+        "data": {"name": "main"},
+        "transform": [
+            {"filter": {"field": "d", "range": ["2025-01-01", "2025-01-03"]}}
+        ],
+        "mark": "bar",
+        "encoding": {
+            "x": {"field": "g", "type": "nominal", "title": "Group"},
+            "y": {"field": "y", "type": "quantitative", "title": "Units"},
+            "color": {"field": "g", "type": "ordinal"},
+        },
+    }
+    chart = CustomChart(title="Date filtered colours", data={"main": h}, vega=vega)
+    captured: dict = {}
+
+    def fake_worker(vl_spec, **kwargs):
+        captured["spec"] = vl_spec
+        return PNG_SIGNATURE, []
+
+    monkeypatch.setattr(render_mod, "_run_worker_full", fake_worker)
+    render_custom(chart, store)
+    rng = captured["spec"]["encoding"]["color"]["scale"]["range"]
+    assert len(rng) == 3, rng

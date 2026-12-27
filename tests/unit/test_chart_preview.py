@@ -608,3 +608,216 @@ def test_corrupt_png_not_attached(monkeypatch):
     sent = _tool_message(out.messages, "d1")
     assert isinstance(sent.content, str)
     assert sent.content.count(NO_PICTURE_LINE) == 1
+
+
+def test_picture_shown_after_selecting_custom_version(monkeypatch):
+    service = registry.get_service("events", None)
+    handle = _handle(service)
+    _vision(monkeypatch, True)
+    _stub_renderer(monkeypatch)
+
+    def select_step(messages):
+        chart_id = next(
+            m.artifact["chart_id"]
+            for m in reversed(messages)
+            if isinstance(m, ToolMessage)
+            and m.name == "draw_chart"
+            and isinstance(m.artifact, dict)
+        )
+        return tool_turn(
+            call(
+                "select_chart_version",
+                {"chart_id": chart_id, "version": 1},
+                "s1",
+            )
+        )
+
+    model = _vision_model(
+        [
+            tool_turn(_draw_call("d1", handle)),
+            select_step,
+            answer_turn("Done.", []),
+        ]
+    )
+    store = InMemoryStore()
+    graph = build_graph(model=model, store=store, checkpointer=InMemorySaver())
+    config = {"configurable": {"thread_id": "t-select-preview", "dataset": "events"}}
+    out = asyncio.run(
+        graph.ainvoke(
+            {"messages": [HumanMessage("draw and go back", id="q-select-preview")]},
+            config=config,
+            context=CTX,
+        )
+    )
+    assert out["answer"] is not None
+    assert [len(_image_blocks(seen)) for seen in model.seen] == [0, 1, 1]
+    assert _image_blocks(model.seen[1])[0][0].tool_call_id == "d1"
+    selected = _tool_message(model.seen[2], "s1")
+    assert selected.name == "select_chart_version"
+    images = _image_blocks(model.seen[2])
+    assert len(images) == 1
+    assert images[0][0].tool_call_id == "s1"
+    content = selected.content
+    assert content[0]["type"] == "text"
+    assert content[-2]["type"] == "image_url"
+    assert content[-1] == {
+        "type": "text",
+        "text": "This is the selected version; describe this one.",
+    }
+    assert _image_blocks(out["messages"]) == []
+    assert "data:image" not in json.dumps(
+        [m.model_dump(mode="json") for m in out["messages"]], default=str
+    )
+
+
+def test_two_selections_or_draw_and_select_only_last_gets_picture(monkeypatch):
+    service = registry.get_service("events", None)
+    handle = _handle(service)
+    tool_msg = _stored_chart_message(service, handle, monkeypatch)
+    chart_id = tool_msg.artifact["chart_id"]
+    first = ToolMessage(
+        "selected one",
+        name="select_chart_version",
+        tool_call_id="s1",
+        artifact={"chart_id": chart_id, "kind": "custom", "handles": [handle]},
+    )
+    second = ToolMessage(
+        "selected two",
+        name="select_chart_version",
+        tool_call_id="s2",
+        artifact={"chart_id": chart_id, "kind": "custom", "handles": [handle]},
+    )
+    model = _vision_model([])
+    request = _model_request(
+        [
+            HumanMessage("select"),
+            AIMessage("", tool_calls=[call("select_chart_version", {}, "s1"), call("select_chart_version", {}, "s2")]),
+            tool_msg,
+            first,
+            second,
+        ],
+        model,
+    )
+    out = _capture_request(ChartPreview(), request)
+    images = _image_blocks(out.messages)
+    assert len(images) == 1
+    assert images[0][0].tool_call_id == "s2"
+    assert isinstance(_tool_message(out.messages, "s1").content, str)
+
+
+def test_selecting_builtin_or_table_attaches_nothing(monkeypatch):
+    _vision(monkeypatch, True)
+    for kind in ("line", "bar", "table"):
+        selected = ToolMessage(
+            f"selected {kind}",
+            name="select_chart_version",
+            tool_call_id="s1",
+            artifact={"chart_id": "c_0000000001", "kind": kind, "handles": []},
+        )
+        model = _vision_model([])
+        request = _model_request(
+            [
+                HumanMessage("select"),
+                AIMessage("", tool_calls=[call("select_chart_version", {}, "s1")]),
+                selected,
+            ],
+            model,
+        )
+        out = _capture_request(ChartPreview(), request)
+        assert _image_blocks(out.messages) == []
+        sent = _tool_message(out.messages, "s1")
+        assert isinstance(sent.content, str)
+        assert sent.content == f"selected {kind}"
+
+
+def test_builtin_select_after_custom_draw_shows_nothing(monkeypatch):
+    service = registry.get_service("events", None)
+    handle = _handle(service)
+    draw_msg = _stored_chart_message(service, handle, monkeypatch)
+    selected = ToolMessage(
+        "selected line",
+        name="select_chart_version",
+        tool_call_id="s1",
+        artifact={"chart_id": "c_0000000001", "kind": "line", "handles": []},
+    )
+    model = _vision_model([])
+    request = _model_request(
+        [
+            HumanMessage("draw and select"),
+            AIMessage(
+                "",
+                tool_calls=[
+                    call("draw_chart", {}, "d1"),
+                    call("select_chart_version", {}, "s1"),
+                ],
+            ),
+            draw_msg,
+            selected,
+        ],
+        model,
+    )
+    out = _capture_request(ChartPreview(), request)
+    assert _image_blocks(out.messages) == []
+    assert isinstance(_tool_message(out.messages, "d1").content, str)
+    assert isinstance(_tool_message(out.messages, "s1").content, str)
+
+
+@pytest.mark.parametrize("vision", [False, None, "unknown"])
+def test_select_custom_version_no_vision_no_picture(monkeypatch, vision):
+    service = registry.get_service("events", None)
+    handle = _handle(service)
+    tool_msg = _stored_chart_message(service, handle, monkeypatch)
+    if vision == "unknown":
+        _unknown_model(monkeypatch)
+    else:
+        _vision(monkeypatch, vision)
+    selected = ToolMessage(
+        "selected custom",
+        name="select_chart_version",
+        tool_call_id="s1",
+        artifact={"chart_id": tool_msg.artifact["chart_id"], "kind": "custom", "handles": [handle]},
+    )
+    model = _vision_model([])
+    request = _model_request(
+        [
+            HumanMessage("select"),
+            AIMessage("", tool_calls=[call("select_chart_version", {}, "s1")]),
+            selected,
+        ],
+        model,
+    )
+    out = _capture_request(ChartPreview(), request)
+    assert _image_blocks(out.messages) == []
+    sent = _tool_message(out.messages, "s1")
+    assert isinstance(sent.content, str)
+    assert sent.content == "selected custom"
+    assert "look" not in sent.content.lower()
+
+
+def test_select_custom_version_not_resent_on_verify_retry(monkeypatch):
+    service = registry.get_service("events", None)
+    handle = _handle(service)
+    tool_msg = _stored_chart_message(service, handle, monkeypatch)
+    selected = ToolMessage(
+        "selected custom",
+        name="select_chart_version",
+        tool_call_id="s1",
+        artifact={"chart_id": tool_msg.artifact["chart_id"], "kind": "custom", "handles": [handle]},
+    )
+    model = _vision_model([])
+    request = _model_request(
+        [
+            HumanMessage("select"),
+            AIMessage("", tool_calls=[call("select_chart_version", {}, "s1")]),
+            selected,
+            HumanMessage(
+                "Verification failed: fix it.",
+                additional_kwargs={"source": "verify"},
+            ),
+        ],
+        model,
+    )
+    out = _capture_request(ChartPreview(), request)
+    assert _image_blocks(out.messages) == []
+    sent = _tool_message(out.messages, "s1")
+    assert isinstance(sent.content, str)

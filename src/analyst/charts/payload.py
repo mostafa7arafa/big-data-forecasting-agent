@@ -14,7 +14,11 @@ import numpy as np
 import pandas as pd
 
 from analyst.charts._inner import InnerArea, InnerBar, InnerFan, InnerLine
-from analyst.charts.custom import CustomChart, iter_resolved_leaves
+from analyst.charts.custom import (
+    CustomChart,
+    count_field_values,
+    iter_resolved_leaves,
+)
 from analyst.charts.downsample import m4
 from analyst.charts.expressions import (
     extract_datum_columns,
@@ -486,21 +490,134 @@ def build_custom_datasets(
     return datasets
 
 
+def _conditional_text_item(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Conditional form of one text encoding item, or None when it must be left alone."""
+    field = item.get("field")
+    if not isinstance(field, str):
+        return None
+    if any(key in item for key in ("aggregate", "bin", "timeUnit")):
+        return None
+    field_def = {
+        key: value
+        for key, value in item.items()
+        if key not in ("condition", "value", "datum")
+    }
+    if not field_def.get("field"):
+        return None
+    our_condition = {"test": f"isValid(datum['{field}'])", **field_def}
+    if "condition" not in item:
+        return {"condition": our_condition, "value": ""}
+    existing = item["condition"]
+    conditions = existing if isinstance(existing, list) else [existing]
+    return {"condition": [*conditions, our_condition], "value": ""}
+
+
+def _process_text_encoding(owner: dict[str, Any]) -> None:
+    enc = owner.get("encoding")
+    if not isinstance(enc, dict) or "text" not in enc:
+        return
+    defn = enc["text"]
+    if isinstance(defn, dict):
+        updated = _conditional_text_item(defn)
+        if updated is not None:
+            enc["text"] = updated
+    elif isinstance(defn, list):
+        new_items: list[Any] = []
+        for item in defn:
+            updated = _conditional_text_item(item) if isinstance(item, dict) else None
+            new_items.append(updated if updated is not None else item)
+        enc["text"] = new_items
+
+
+def _blank_null_text_labels(
+    node: dict[str, Any],
+    inherited: dict[str, Any] | None = None,
+    inherited_owner: dict[str, Any] | None = None,
+    processed: set[int] | None = None,
+) -> None:
+    """Make a text layer draw nothing where its field is null (R1: empty label)."""
+    if processed is None:
+        processed = set()
+    own_encoding = node.get("encoding") if isinstance(node.get("encoding"), dict) else None
+    enc = dict(inherited or {})
+    if own_encoding is not None:
+        enc.update(own_encoding)
+    owner = (
+        node if own_encoding is not None and "text" in own_encoding else inherited_owner
+    )
+    mark = node.get("mark")
+    mark_type = (
+        mark
+        if isinstance(mark, str)
+        else mark.get("type")
+        if isinstance(mark, dict)
+        else None
+    )
+    if mark_type == "text" and owner is not None and id(owner) not in processed:
+        _process_text_encoding(owner)
+        processed.add(id(owner))
+    for key in ("layer", "hconcat", "vconcat", "concat"):
+        children = node.get(key)
+        if isinstance(children, list):
+            for child in children:
+                if isinstance(child, dict):
+                    _blank_null_text_labels(child, enc, owner, processed)
+    spec_node = node.get("spec")
+    if isinstance(spec_node, dict):
+        _blank_null_text_labels(spec_node, enc, owner, processed)
+
+
 def custom_prepared(spec: CustomChart, store: ResultStore) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
     """Return the resolved Vega-Lite spec and the dataset rows shared by the browser payload and the renderer."""
     date_cols = custom_date_columns(spec, store)
     join_plan = date_join_columns(spec, store, date_cols)
     prepared = prepare_dates(spec.vega, date_cols, lookup_joins=join_plan.lookups)
+    _blank_null_text_labels(prepared)
     datasets = build_custom_datasets(spec, store, date_cols=date_cols, join_cols=join_plan.columns, join_null_cols=join_plan.null_keys)
     return prepared, datasets
 
 
+def custom_colour_counts(
+    spec: CustomChart, store: ResultStore
+) -> dict[tuple[int, str, int], int]:
+    """Distinct colour groups per leaf/channel/item after evaluable filters and binning."""
+    tables = {name: store.load(hid) for name, hid in spec.data.items()}
+    counts: dict[tuple[int, str, int], int] = {}
+    for leaf_idx, leaf in enumerate(iter_resolved_leaves(spec.vega)):
+        if leaf.data_name is None or leaf.data_name not in tables:
+            continue
+        table = tables[leaf.data_name]
+        for ch in ("color", "fill", "stroke"):
+            defn = leaf.encoding.get(ch)
+            items = defn if isinstance(defn, list) else ([defn] if isinstance(defn, dict) else [])
+            for item_idx, item in enumerate(items):
+                if not isinstance(item, dict):
+                    continue
+                fld = item.get("field")
+                if not isinstance(fld, str) or fld not in table.column_names:
+                    continue
+                tu = item.get("timeUnit") if isinstance(item.get("timeUnit"), str) else None
+                counts[(leaf_idx, ch, item_idx)] = count_field_values(
+                    table,
+                    fld,
+                    leaf.transforms,
+                    time_unit=tu,
+                    bin_spec=item.get("bin"),
+                )
+    return counts
+
+
 def _custom_data(spec: CustomChart, store: ResultStore) -> dict[str, Any]:
     prepared, datasets = custom_prepared(spec, store)
+    colour_counts = custom_colour_counts(spec, store)
     return {
         "views": {
-            "light": resolve_theme(prepared, "light", datasets=datasets),
-            "night": resolve_theme(prepared, "night", datasets=datasets),
+            "light": resolve_theme(
+                prepared, "light", datasets=datasets, colour_counts=colour_counts
+            ),
+            "night": resolve_theme(
+                prepared, "night", datasets=datasets, colour_counts=colour_counts
+            ),
         },
         "datasets": datasets,
     }

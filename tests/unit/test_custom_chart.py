@@ -1662,3 +1662,170 @@ def test_duplicate_resolved_colour_roles_warn(tmp_path):
         _backstop=False,
     )
     assert not any("same theme colour" in w.lower() for w in good), good
+
+
+def test_filtered_and_binned_colour_group_warnings(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(
+        store,
+        pa.table(
+            {
+                "g": [f"g{i}" for i in range(8)],
+                "q": [float(i) for i in range(8)],
+                "y": [float(i) for i in range(8)],
+            }
+        ),
+        tag="colour_warn",
+    )
+    Y = {"field": "y", "type": "quantitative", "title": "Y"}
+
+    def chart(field="g", filter_pred=None, **color_extra):
+        vega = {
+            "data": {"name": "m"},
+            "mark": "bar",
+            "encoding": {
+                "x": {"field": field, "type": "nominal"},
+                "y": Y,
+                "color": {"field": field, "type": "ordinal", **color_extra},
+            },
+        }
+        if filter_pred is not None:
+            vega["transform"] = [{"filter": filter_pred}]
+        return _make({"m": h}, vega)
+
+    assert "8 groups share 6 colours; group the small ones" in validate_custom(
+        chart(), store, _backstop=False
+    )
+    for pred in (
+        {"field": "g", "equal": "g1"},
+        {"field": "g", "oneOf": ["g1", "g2"]},
+        {"field": "g", "range": ["g1", "g2"]},
+    ):
+        warnings = validate_custom(chart(filter_pred=pred), store, _backstop=False)
+        assert not any("share 6 colours" in w for w in warnings), (pred, warnings)
+    # Filters the validator cannot evaluate on the handle keep the old raw count.
+    warnings = validate_custom(
+        chart(filter_pred={"field": "g", "lt": "g2"}), store, _backstop=False
+    )
+    assert "8 groups share 6 colours; group the small ones" in warnings, warnings
+    # A binned colour counts its bins (maxbins), not the raw values.
+    warnings = validate_custom(
+        chart(field="q", bin={"maxbins": 3}), store, _backstop=False
+    )
+    assert not any("share 6 colours" in w for w in warnings), warnings
+    warnings = validate_custom(
+        chart(field="q", bin={"maxbins": 8}), store, _backstop=False
+    )
+    assert "8 groups share 6 colours; group the small ones" in warnings, warnings
+
+
+def test_tick_count_time_interval_names_on_temporal_axis_only(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(store, _base_table())
+    for name in ("year", "quarter", "month", "week", "day", "hour"):
+        vega = _enc(
+            "x",
+            field="d",
+            type="temporal",
+            axis={"tickCount": name},
+        )
+        assert validate_custom(_make({"main": h}, vega), store, _backstop=False) == []
+    # Integers still work on any axis.
+    assert validate_custom(
+        _make({"main": h}, _enc("y", axis={"tickCount": 5})), store, _backstop=False
+    ) == []
+    # Not on a quantitative axis.
+    bad = _enc("y", axis={"tickCount": "month"})
+    with pytest.raises(InvalidRequestError) as exc:
+        validate_custom(_make({"main": h}, bad), store, _backstop=False)
+    assert "temporal" in (exc.value.message + exc.value.hint).lower()
+    # Only the six names.
+    for bad_name in ("second", "minute", "millisecond", "yearmonth"):
+        vega = _enc("x", field="d", type="temporal", axis={"tickCount": bad_name})
+        with pytest.raises(InvalidRequestError) as exc:
+            validate_custom(_make({"main": h}, vega), store, _backstop=False)
+        assert exc.value.hint
+    # Legend tickCount stays an integer.
+    bad_legend = _enc("x", field="c", type="nominal", legend={"tickCount": "month"})
+    with pytest.raises(InvalidRequestError):
+        validate_custom(_make({"main": h}, bad_legend), store, _backstop=False)
+
+
+def test_sort_by_count_needs_no_field_others_still_do(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(store, _base_table())
+    for sort in ({"op": "count"}, {"op": "count", "order": "descending"}):
+        vega = _enc("x", field="c", type="nominal", sort=sort)
+        assert validate_custom(_make({"main": h}, vega), store, _backstop=False) == []
+    for sort in ({"op": "sum"}, {"order": "descending"}):
+        vega = _enc("x", field="c", type="nominal", sort=sort)
+        with pytest.raises(InvalidRequestError) as exc:
+            validate_custom(_make({"main": h}, vega), store, _backstop=False)
+        assert "field" in exc.value.message and exc.value.hint
+
+
+
+def test_colour_warning_for_step_bins_and_child_with_own_data(tmp_path):
+    store = ResultStore(tmp_path)
+    n = 9
+    h = _save(
+        store,
+        pa.table(
+            {
+                "g": [f"g{i}" for i in range(n)],
+                "q": [float(i) for i in range(n)],
+                "y": [float(i) for i in range(n)],
+            }
+        ),
+        tag="step_child_warn",
+    )
+    e = _save(
+        store,
+        pa.table(
+            {
+                "g": [f"h{i}" for i in range(n)],
+                "y": [float(i) for i in range(n)],
+            }
+        ),
+        tag="step_child_warn_e",
+    )
+    Y = {"field": "y", "type": "quantitative", "title": "Y"}
+
+    # bin step: data 0..8 with step 3 gives three bins (not the old default 10).
+    step_bins = _make(
+        {"m": h},
+        {
+            "data": {"name": "m"},
+            "mark": "bar",
+            "encoding": {
+                "x": {"field": "q", "type": "nominal"},
+                "y": Y,
+                "color": {"field": "q", "type": "ordinal", "bin": {"step": 3.0}},
+            },
+        },
+    )
+    warnings = validate_custom(step_bins, store, _backstop=False)
+    assert not any("share 6 colours" in w for w in warnings), warnings
+
+    # The parent transform does not apply to a child that names its own data:
+    # Vega draws all nine child groups, so the warning must count nine.
+    child_own = _make(
+        {"m": h, "e": e},
+        {
+            "data": {"name": "m"},
+            "transform": [{"filter": {"field": "g", "equal": "g0"}}],
+            "layer": [
+                {
+                    "data": {"name": "e"},
+                    "mark": "bar",
+                    "encoding": {
+                        "x": {"field": "g", "type": "nominal"},
+                        "y": Y,
+                        "color": {"field": "g", "type": "ordinal"},
+                    },
+                }
+            ],
+        },
+    )
+    warnings = validate_custom(child_own, store, _backstop=False)
+    assert "9 groups share 6 colours; group the small ones" in warnings, warnings

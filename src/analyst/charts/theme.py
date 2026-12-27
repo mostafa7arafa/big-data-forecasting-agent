@@ -366,6 +366,18 @@ def _rewrite_expr_dates(expr: str, active: dict[str, bool]) -> str:
     return _EXPR_DATE_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}T00:00:00{m.group(1)}", expr)
 
 
+def _rewrite_date_copy(expr: str, active: dict[str, bool]) -> str:
+    """Keep a plain copy of a date column a real Date (``toDate``) so a temporal axis can draw it."""
+    if not active:
+        return expr
+    stripped = expr.strip()
+    norm = stripped.replace(" ", "")
+    for col in active:
+        if norm in (f"datum.{col}", f"datum['{col}']", f'datum["{col}"]'):
+            return stripped if stripped.startswith("toDate(") else f"toDate({stripped})"
+    return expr
+
+
 def _active_date_cols(
     data_name: str | None,
     date_cols: Mapping[str, Mapping[str, bool]] | None,
@@ -577,6 +589,7 @@ def _walk_prepare_dates(
                 tx["filter"] = _prepare_filter(tx["filter"], active)
             if isinstance(tx.get("calculate"), str):
                 tx["calculate"] = _rewrite_expr_dates(tx["calculate"], active)
+                tx["calculate"] = _rewrite_date_copy(tx["calculate"], active)
             if "lookup" in tx and lookup_joins:
                 _rewrite_lookup_join(tx, data_name, active, lookup_joins)
 
@@ -804,24 +817,36 @@ def _derived_output_columns(transforms: tuple[dict[str, Any], ...]) -> set[str]:
     return out
 
 
-def _apply_ordinal_ranges(out: dict[str, Any], theme: ThemeName, datasets: Mapping[str, list[dict[str, Any]]] | None) -> None:
+def _apply_ordinal_ranges(
+    out: dict[str, Any],
+    theme: ThemeName,
+    datasets: Mapping[str, list[dict[str, Any]]] | None,
+    colour_counts: Mapping[tuple[int, str, int], int] | None = None,
+) -> None:
     """R31: pick ordinal colour ranges from the distinct row values, or category colours when unknown."""
     if not datasets:
         return
-    from analyst.charts.custom import iter_resolved_leaves
+    from analyst.charts.custom import (
+        bin_maxbins,
+        iter_resolved_leaves,
+        plain_view_filters,
+        row_matches_filters,
+    )
 
     t = _THEME_DATA[theme]
     ordinal = _ordinal_range_for(theme)
     category = list(t["category"])
-    for leaf in iter_resolved_leaves(out):
+    for leaf_idx, leaf in enumerate(iter_resolved_leaves(out)):
         if leaf.data_name is None or leaf.data_name not in datasets:
             continue
         rows = datasets[leaf.data_name]
         derived = _derived_output_columns(leaf.transforms)
+        row_columns = frozenset(rows[0].keys()) if rows else frozenset()
+        filters = plain_view_filters(leaf.transforms, row_columns)
         for ch in _COLOR_CHANNELS:
             defn = leaf.encoding.get(ch)
             items = defn if isinstance(defn, list) else ([defn] if isinstance(defn, dict) else [])
-            for item in items:
+            for item_idx, item in enumerate(items):
                 if not isinstance(item, dict):
                     continue
                 fld = item.get("field")
@@ -836,21 +861,36 @@ def _apply_ordinal_ranges(out: dict[str, Any], theme: ThemeName, datasets: Mappi
                 if not isinstance(sc, dict):
                     sc = {}
                     item["scale"] = sc
-                if isinstance(item.get("timeUnit"), str) or fld in derived:
+                bins = bin_maxbins(
+                    item.get("bin"), [row.get(fld) for row in rows]
+                )
+                key = (leaf_idx, ch, item_idx)
+                if bins is not None:
+                    count = (
+                        colour_counts[key]
+                        if colour_counts is not None and key in colour_counts
+                        else bins
+                    )
+                elif isinstance(item.get("timeUnit"), str) or fld in derived:
                     sc["range"] = list(category)
                     continue
-                seen: set[Any] = set()
-                for row in rows:
-                    val = row.get(fld)
-                    if val is None:
-                        continue
-                    if isinstance(val, float) and math.isnan(val):
-                        continue
-                    try:
-                        seen.add(val)
-                    except TypeError:
-                        seen.add(json.dumps(val, sort_keys=True))
-                count = len(seen)
+                elif colour_counts is not None and key in colour_counts:
+                    count = colour_counts[key]
+                else:
+                    seen: set[Any] = set()
+                    for row in rows:
+                        if filters is not None and not row_matches_filters(row, filters):
+                            continue
+                        val = row.get(fld)
+                        if val is None:
+                            continue
+                        if isinstance(val, float) and math.isnan(val):
+                            continue
+                        try:
+                            seen.add(val)
+                        except TypeError:
+                            seen.add(json.dumps(val, sort_keys=True))
+                    count = len(seen)
                 if 1 <= count <= len(ordinal):
                     sc["range"] = _spread_ordinal_colors(ordinal, count)
 
@@ -860,6 +900,7 @@ def resolve_theme(
     theme: ThemeName,
     *,
     datasets: Mapping[str, list[dict[str, Any]]] | None = None,
+    colour_counts: Mapping[tuple[int, str, int], int] | None = None,
 ) -> dict[str, Any]:
     """Deep-copy ``vega``, resolve role names in colour positions, and attach theme config."""
     if theme not in ("light", "night"):
@@ -867,7 +908,7 @@ def resolve_theme(
     out = copy.deepcopy(vega)
     t = _THEME_DATA[theme]
     _walk_resolve(out, t["roles"], t["sequential"])
-    _apply_ordinal_ranges(out, theme, datasets)
+    _apply_ordinal_ranges(out, theme, datasets, colour_counts)
     out.setdefault("$schema", _VL_SCHEMA)
     out["config"] = theme_config(theme)
     return out

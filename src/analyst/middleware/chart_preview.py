@@ -32,6 +32,7 @@ __all__ = [
     "LOOK_LINE",
     "MAX_PREVIEW_BYTES",
     "NO_PICTURE_LINE",
+    "SELECTED_LINE",
     "ChartPreview",
 ]
 
@@ -43,6 +44,7 @@ LOOK_LINE = (
     "go back with select_chart_version."
 )
 NO_PICTURE_LINE = "No chart picture is available for this chart."
+SELECTED_LINE = "This is the selected version; describe this one."
 
 
 def _vision_enabled(model: Any) -> bool:
@@ -60,12 +62,15 @@ def _last_draw_index(messages: Sequence[Any]) -> int | None:
             last_ai = index
     for index in range(len(messages) - 1, last_ai, -1):
         message = messages[index]
-        if (
-            isinstance(message, ToolMessage)
-            and message.name == "draw_chart"
-            and message.status != "error"
-        ):
+        if not isinstance(message, ToolMessage) or message.status == "error":
+            continue
+        if message.name == "draw_chart":
             return index
+        if message.name == "select_chart_version":
+            artifact = message.artifact if isinstance(message.artifact, Mapping) else {}
+            if artifact.get("kind") == "custom":
+                return index
+            return None
     return None
 
 
@@ -91,7 +96,7 @@ def _context_parts(context: Any) -> tuple[str | None, Any]:
     return getattr(context, "dataset", None), getattr(context, "cutoff", None)
 
 
-def _with_picture(content: Any, data: bytes) -> list[Any]:
+def _with_picture(content: Any, data: bytes, line: str = LOOK_LINE) -> list[Any]:
     if isinstance(content, str):
         parts: list[Any] = [{"type": "text", "text": content}]
     elif isinstance(content, list):
@@ -105,7 +110,7 @@ def _with_picture(content: Any, data: bytes) -> list[Any]:
             "image_url": {"url": f"data:image/png;base64,{encoded}"},
         }
     )
-    parts.append({"type": "text", "text": LOOK_LINE})
+    parts.append({"type": "text", "text": line})
     return parts
 
 
@@ -166,13 +171,14 @@ class ChartPreview(AgentMiddleware):
                         "could not read the chart picture for %s", chart_id
                     )
                     data = None
+        line = SELECTED_LINE if message.name == "select_chart_version" else LOOK_LINE
         if data is None:
             updated = message.model_copy(
                 update={"content": _with_line(message.content, NO_PICTURE_LINE)}
             )
         else:
             updated = message.model_copy(
-                update={"content": _with_picture(message.content, data)}
+                update={"content": _with_picture(message.content, data, line)}
             )
         outgoing = [
             *messages[:index],

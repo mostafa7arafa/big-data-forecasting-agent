@@ -932,3 +932,436 @@ def test_bar_date_categories_keep_the_order_of_the_rows(store):
     top = BarChart(title="Top", handle=h, category="period", value="v", top_n=2)
     top_data = build_payload(_stored(top), store)["data"]
     assert top_data["categories"] == ["2024-03-01", "2024-02-01", "other"]
+
+
+def test_custom_prepared_blanks_null_text_labels(store):
+    from analyst.charts.custom import CustomChart
+    from analyst.charts.payload import custom_prepared
+
+    h = _save(
+        store,
+        pa.table(
+            {
+                "x": [1.0, 2.0, 3.0],
+                "label": pa.array(["A", None, "null"], type=pa.string()),
+                "v": pa.array([1.234, None, 3.456], type=pa.float64()),
+            }
+        ),
+        tag="blank_label",
+    )
+    spec = CustomChart(
+        title="Labels",
+        data={"main": h},
+        vega={
+            "data": {"name": "main"},
+            "mark": {"type": "text", "color": "measured"},
+            "encoding": {
+                "x": {"field": "x", "type": "quantitative"},
+                "y": {"field": "v", "type": "quantitative"},
+                "text": {"field": "label", "type": "nominal"},
+            },
+        },
+    )
+    prepared, _ = custom_prepared(spec, store)
+    assert prepared["encoding"]["text"] == {
+        "condition": {
+            "test": "isValid(datum['label'])",
+            "field": "label",
+            "type": "nominal",
+        },
+        "value": "",
+    }
+    assert "transform" not in prepared
+
+    number = CustomChart(
+        title="Numbers",
+        data={"main": h},
+        vega={
+            "data": {"name": "main"},
+            "mark": {"type": "text", "color": "measured"},
+            "encoding": {
+                "x": {"field": "x", "type": "quantitative"},
+                "y": {"field": "x", "type": "quantitative"},
+                "text": {"field": "v", "type": "quantitative", "format": ".1f"},
+            },
+        },
+    )
+    prepared_num, _ = custom_prepared(number, store)
+    assert prepared_num["encoding"]["text"] == {
+        "condition": {
+            "test": "isValid(datum['v'])",
+            "field": "v",
+            "type": "quantitative",
+            "format": ".1f",
+        },
+        "value": "",
+    }
+    assert "transform" not in prepared_num
+
+
+def test_custom_ordinal_colour_range_counts_filtered_and_binned_values(store):
+    from analyst.charts.custom import CustomChart, validate_custom
+    from analyst.charts.payload import _custom_data
+    from analyst.charts.theme import theme_config
+
+    h = _save(
+        store,
+        pa.table(
+            {
+                "g": [f"g{i}" for i in range(8)],
+                "q": [float(i) for i in range(8)],
+                "y": [float(i) for i in range(8)],
+            }
+        ),
+        tag="colour_spread",
+    )
+    Y = {"field": "y", "type": "quantitative", "title": "Y"}
+
+    def chart(**extra):
+        color = {"field": "g", "type": "ordinal", **extra.pop("color", {})}
+        vega = {
+            "data": {"name": "m"},
+            "mark": "bar",
+            "encoding": {
+                "x": {"field": "g", "type": "nominal"},
+                "y": Y,
+                "color": color,
+            },
+            **extra,
+        }
+        return CustomChart(title="Ordinal filter", data={"m": h}, vega=vega)
+
+    for predicate in (
+        {"field": "g", "equal": "g1"},
+        {"field": "g", "oneOf": ["g1", "g2"]},
+        {"field": "g", "range": ["g1", "g2"]},
+    ):
+        filtered = chart(transform=[{"filter": predicate}])
+        validate_custom(filtered, store)
+        views = _custom_data(filtered, store)["views"]
+        for theme_name in ("light", "night"):
+            rng = views[theme_name]["encoding"]["color"]["scale"]["range"]
+            expected = 1 if "equal" in predicate else 2
+            assert len(rng) == expected, (predicate, theme_name, rng)
+            from analyst.charts.theme import _spread_ordinal_colors
+
+            ordinal = theme_config(theme_name)["range"]["ordinal"]
+            assert rng == _spread_ordinal_colors(ordinal, expected)
+
+    # A filter the validator cannot evaluate on the handle keeps the old raw count.
+    raw_filter = chart(transform=[{"filter": {"field": "g", "lt": "g2"}}])
+    validate_custom(raw_filter, store)
+    views = _custom_data(raw_filter, store)["views"]
+    assert "range" not in views["light"]["encoding"]["color"].get("scale", {})
+
+    # Binned colours count their bins (maxbins), never the raw values.
+    binned = CustomChart(
+        title="Binned ordinal",
+        data={"m": h},
+        vega={
+            "data": {"name": "m"},
+            "mark": "bar",
+            "encoding": {
+                "x": {"field": "q", "type": "nominal"},
+                "y": Y,
+                "color": {"field": "q", "type": "ordinal", "bin": {"maxbins": 3}},
+            },
+        },
+    )
+    validate_custom(binned, store)
+    views = _custom_data(binned, store)["views"]
+    for theme_name in ("light", "night"):
+        rng = views[theme_name]["encoding"]["color"]["scale"]["range"]
+        from analyst.charts.theme import _spread_ordinal_colors
+
+        ordinal = theme_config(theme_name)["range"]["ordinal"]
+        assert rng == _spread_ordinal_colors(ordinal, 3), (theme_name, rng)
+
+
+
+def _compiled_payload(scene_spec, store):
+    import vl_convert as vlc
+
+    from analyst.charts.custom import validate_custom
+    from analyst.charts.payload import _custom_data
+
+    validate_custom(scene_spec, store)
+    payload = _custom_data(scene_spec, store)
+    light = payload["views"]["light"]
+    light["datasets"] = payload["datasets"]
+    sg = vlc.vega_to_scenegraph(
+        vlc.vegalite_to_vega(light, vl_version="6.4"),
+        allowed_base_urls=[],
+    )
+    return light, sg
+
+
+def _drawn_legend_groups(sg: dict) -> int:
+    labels: list[str] = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("role") == "legend-label":
+                labels.extend(
+                    str(item["text"])
+                    for item in node.get("items") or []
+                    if "text" in item
+                )
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(sg)
+    return len(labels)
+
+
+def test_conditional_text_skips_aggregate_bin_timeunit_and_keeps_user_condition(store):
+    from analyst.charts.custom import CustomChart
+    from analyst.charts.payload import custom_prepared
+
+    h = _save(
+        store,
+        pa.table(
+            {
+                "d": [date(2025, 1, 1), date(2025, 1, 2)],
+                "label": ["A", None],
+                "flag": ["yes", "no"],
+                "y": [1.0, 2.0],
+            }
+        ),
+        tag="conditional_text_rules",
+    )
+    Y = {"field": "y", "type": "quantitative", "title": "Y"}
+
+    def text_chart(text: dict) -> CustomChart:
+        return CustomChart(
+            title="Text rules",
+            data={"m": h},
+            vega={
+                "data": {"name": "m"},
+                "mark": "text",
+                "encoding": {
+                    "x": {"field": "y", "type": "quantitative", "title": "Y"},
+                    "y": Y,
+                    "text": text,
+                },
+            },
+        )
+
+    for text in (
+        {"field": "label", "aggregate": "count", "type": "quantitative"},
+        {"field": "y", "bin": True, "type": "nominal"},
+        {"field": "d", "timeUnit": "month", "type": "ordinal"},
+    ):
+        before = custom_prepared(text_chart(text), store)[0]["encoding"]["text"]
+        assert "condition" not in before
+        assert before["field"] == text["field"]
+
+    # An existing value condition stays exactly as it is; the field becomes the fallback condition.
+    user_condition = {
+        "test": {"field": "flag", "equal": "yes"},
+        "value": "A",
+    }
+    with_condition = text_chart(
+        {
+            "field": "label",
+            "type": "nominal",
+            "condition": user_condition,
+        }
+    )
+    prepared = custom_prepared(with_condition, store)[0]["encoding"]["text"]
+    assert prepared["condition"] == [
+        user_condition,
+        {"test": "isValid(datum['label'])", "field": "label", "type": "nominal"},
+    ]
+    assert prepared["value"] == ""
+
+    # A field condition with no own field part cannot be rewritten; the item is left alone.
+    condition_only = text_chart(
+        {
+            "condition": {
+                "test": {"field": "flag", "equal": "yes"},
+                "field": "label",
+                "type": "nominal",
+            },
+            "value": "A",
+        }
+    )
+    before = custom_prepared(condition_only, store)[0]["encoding"]["text"]
+    assert before == condition_only.vega["encoding"]["text"]
+
+
+def _colour_count_for(spec, store) -> int:
+    from analyst.charts.custom import validate_custom
+    from analyst.charts.payload import custom_colour_counts
+
+    validate_custom(spec, store)
+    counts = custom_colour_counts(spec, store)
+    assert len(counts) == 1, counts
+    return next(iter(counts.values()))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "equal",
+        "oneOf",
+        "range_forward",
+        "range_reversed",
+        "range_open_low",
+        "range_open_high",
+        "nulls_range",
+        "nulls_range_open_low",
+        "dates_range",
+        "dates_equal",
+        "string_equal_number",
+        "number_equal_string",
+        "string_oneOf_numbers",
+        "number_oneOf_strings",
+        "child_own_data",
+        "nested_layers",
+        "bin_maxbins",
+        "bin_step",
+    ],
+)
+def test_colour_count_is_never_below_groups_vega_draws(store, case):
+    from datetime import timedelta
+
+    from analyst.charts.custom import CustomChart
+
+    n = 9
+    table = pa.table(
+        {
+            "g": [f"g{i}" for i in range(n)],
+            "n": [float(i) for i in range(n)],
+            "s": [str(i) for i in range(n)],
+            "nn": pa.array([None] * 6 + [0.0, 1.0, 2.0], type=pa.float64()),
+            "d": [date(2025, 1, 1) + timedelta(days=i) for i in range(n)],
+            "y": [float(i + 1) for i in range(n)],
+        }
+    )
+    h = _save(store, table, tag=f"vega_count_{case}")
+    Y = {"field": "y", "type": "quantitative", "title": "Y"}
+    Z = {"field": "y", "type": "quantitative", "title": "Z"}
+    color = {"field": "g", "type": "ordinal"}
+    point = {"x": Y, "y": Z, "color": color}
+
+    filters = {
+        "equal": {"field": "g", "equal": "g3"},
+        "oneOf": {"field": "g", "oneOf": ["g1", "g3"]},
+        "range_forward": {"field": "n", "range": [2.0, 5.0]},
+        "range_reversed": {"field": "n", "range": [8.0, 1.0]},
+        "range_open_low": {"field": "n", "range": [None, 3.0]},
+        "range_open_high": {"field": "n", "range": [3.0, None]},
+        "nulls_range": {"field": "nn", "range": [0.0, 3.0]},
+        "nulls_range_open_low": {"field": "nn", "range": [None, 3.0]},
+        "dates_range": {"field": "d", "range": ["2025-01-03", "2025-01-05"]},
+        "dates_equal": {"field": "d", "equal": "2025-01-03"},
+        "string_equal_number": {"field": "s", "equal": 3.0},
+        "number_equal_string": {"field": "n", "equal": "3"},
+        "string_oneOf_numbers": {"field": "s", "oneOf": [2.0, 3.0]},
+        "number_oneOf_strings": {"field": "n", "oneOf": ["2", "3"]},
+    }
+    if case in filters:
+        vega = {
+            "data": {"name": "m"},
+            "transform": [{"filter": filters[case]}],
+            "mark": "point",
+            "encoding": point,
+        }
+        spec = CustomChart(title="Vega groups", data={"m": h}, vega=vega)
+    elif case == "child_own_data":
+        e = _save(store, table, tag="vega_count_child")
+        vega = {
+            "data": {"name": "m"},
+            "transform": [{"filter": {"field": "g", "equal": "g0"}}],
+            "layer": [
+                {
+                    "data": {"name": "e"},
+                    "mark": "point",
+                    "encoding": point,
+                }
+            ],
+        }
+        spec = CustomChart(title="Vega groups", data={"m": h, "e": e}, vega=vega)
+    elif case == "nested_layers":
+        vega = {
+            "data": {"name": "m"},
+            "transform": [{"filter": {"field": "g", "oneOf": ["g1", "g2"]}}],
+            "layer": [
+                {
+                    "layer": [
+                        {"mark": "point", "encoding": point},
+                    ]
+                }
+            ],
+        }
+        spec = CustomChart(title="Vega groups", data={"m": h}, vega=vega)
+    elif case == "bin_maxbins":
+        vega = {
+            "data": {"name": "m"},
+            "mark": "point",
+            "encoding": {
+                "x": Y,
+                "y": Z,
+                "color": {"field": "n", "type": "ordinal", "bin": {"maxbins": 3}},
+            },
+        }
+        spec = CustomChart(title="Vega groups", data={"m": h}, vega=vega)
+    else:
+        assert case == "bin_step"
+        vega = {
+            "data": {"name": "m"},
+            "mark": "point",
+            "encoding": {
+                "x": Y,
+                "y": Z,
+                "color": {"field": "n", "type": "ordinal", "bin": {"step": 3.0}},
+            },
+        }
+        spec = CustomChart(title="Vega groups", data={"m": h}, vega=vega)
+
+    _, sg = _compiled_payload(spec, store)
+    drawn = _drawn_legend_groups(sg)
+    assert drawn >= 1
+    assert _colour_count_for(spec, store) >= drawn, (case, drawn)
+
+
+def test_bin_step_colour_count_and_range_use_data_extent(store):
+    from analyst.charts.custom import CustomChart, validate_custom
+    from analyst.charts.payload import _custom_data
+    from analyst.charts.theme import _spread_ordinal_colors, theme_config
+
+    h = _save(
+        store,
+        pa.table(
+            {
+                "q": [float(i) for i in range(8)],
+                "y": [float(i + 1) for i in range(8)],
+            }
+        ),
+        tag="bin_step_range",
+    )
+    Y = {"field": "y", "type": "quantitative", "title": "Y"}
+    spec = CustomChart(
+        title="Step bins",
+        data={"m": h},
+        vega={
+            "data": {"name": "m"},
+            "mark": "bar",
+            "encoding": {
+                "x": {"field": "q", "type": "nominal"},
+                "y": Y,
+                "color": {"field": "q", "type": "ordinal", "bin": {"step": 3.0}},
+            },
+        },
+    )
+    warnings = validate_custom(spec, store, _backstop=False)
+    assert not any("share 6 colours" in w for w in warnings), warnings
+    views = _custom_data(spec, store)["views"]
+    for theme_name in ("light", "night"):
+        range_ = views[theme_name]["encoding"]["color"]["scale"]["range"]
+        ordinal = theme_config(theme_name)["range"]["ordinal"]
+        assert range_ == _spread_ordinal_colors(ordinal, 3), (theme_name, range_)

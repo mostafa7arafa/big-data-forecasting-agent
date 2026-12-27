@@ -20,6 +20,7 @@ from analyst.verify.numbers import (
     int_occurrences,
     level_count_matches,
     matches,
+    question_count_values,
     window_count_matches,
 )
 from analyst.verify.rows import check_table_rows
@@ -578,6 +579,23 @@ def _check_causes(check: _Check, answer: Answer, fact_ids: set[str]) -> None:
         check.problems.append("unsupported causal claim")
 
 
+def _question_count_problem(value: float, question: str) -> str | None:
+    """A clear problem when an untraced claim value is a count the question names."""
+    if (
+        not question
+        or not math.isfinite(value)
+        or value <= 0
+        or not float(value).is_integer()
+    ):
+        return None
+    if float(value) in question_count_values(question):
+        return (
+            f"{value:g} is a count from the question, not a result: "
+            "remove it from the claim's values"
+        )
+    return None
+
+
 def _check_claim_values(check: _Check, claim: Claim, evidence: ClaimEvidence) -> None:
     """Every number in ``claim.values`` traces to the claim's own evidence."""
     text = claim.text
@@ -613,7 +631,8 @@ def _check_claim_values(check: _Check, claim: Claim, evidence: ClaimEvidence) ->
             or _matches_fact_float(value, evidence.fact_numbers)
         ):
             continue
-        check.problems.append(f"untraced number {value:g}")
+        count_problem = _question_count_problem(value, check.question)
+        check.problems.append(count_problem or f"untraced number {value:g}")
 
 
 def _check_prose_number(
