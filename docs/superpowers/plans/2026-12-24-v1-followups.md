@@ -187,6 +187,31 @@ Asked for a separate second chart, it made one in 4 of 4 with the final wording.
 - Zoomed in, a forecast can leave the plot at the top: the height seems to follow the points in view (from reading the code; sparse data shows it most). Older than V1.
 - A heatmap with 24 columns has overlapping labels along the bottom. Older than V1.
 
+## Rulings from Task 10: the chart eval
+
+- **V1-R52: a table made from a chart of the same turn stands beside it.** With `revises` it replaced a chart the user never saw; the eval's a041 lost its forecast that way. A chart from an earlier turn can still become a table.
+- **V1-R53: a figure in a shown table counts in the eval**, but only for a key value that names its row, and only on that row. A single figure must be in the text. The strict score doesn't read tables.
+- **V1-R54: the eight chart rows check structure, not looks**: marks, encoded columns, panels, number of charts and versions. What they can't see is in `evals/datasets/agent_charts_review.md`; the pictures were looked at by hand.
+
+### Eval (2026-12-28, GPT-6 Luna, dry runs)
+
+| 55 original questions | Correct | Correct by the text alone | Cost per question | Change |
+|---|---:|---:|---:|---:|
+| before V1 (`3d385d3`), same day | 51 | 51 | $0.00152 | |
+| V1, round 1 | 50 | 50 | $0.00159 | +4.6% |
+| V1, round 2 (with R52 and R53) | 53 | 51 | $0.00153 | +0.7% |
+
+Rounds 1 and 2 are single rounds, so a difference of one or two rows is noise. No answer of round 2 has a custom chart. Rows that changed against the version before V1:
+
+- a006: the 96 figures now stand in a table (`make_table`), not in the text; R53 counts them there.
+- a014 (round 2): the same, passes by R53.
+- a041 (round 1): the bug behind R52; 3 of 3 since.
+- a019 (round 1): leaves out the labels that are no boroughs; it also failed on 2026-12-25 and 2026-12-26. 2 of 3 on a repeat.
+- a044 (round 2): doesn't cite the known gap; 2 of 4 on both versions.
+- a047: often leaves out the percentage; 2 of 8 on both versions. a048: says "0" while declining; 3 of 3 on a repeat. a053 passed in both V1 rounds, a008 in the first.
+
+**Chart questions: 7 of 8.** v003 fails because the agent drew the two indexed measures and the baseline as a built-in line chart. The picture is right; the row demands a custom chart. The score stays as it is, because the row was fixed before the run. The five custom pictures show what was asked. In v001 the rolling average has no legend: only the title names it.
+
 ## Open items
 
 - For the owner's review: averages in a table show up to six decimals, a different number in each row (30.58519 above 30.914222).

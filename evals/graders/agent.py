@@ -31,6 +31,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from fnmatch import fnmatchcase
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,7 @@ import pyarrow.types as pa_types
 import yaml
 from openevals.trajectory.match import create_trajectory_match_evaluator
 
+from analyst.charts.custom_rules import ALLOWED_MARKS
 from analyst.data.dataset import DatasetConfig
 from analyst.memory.files import load_memory
 from analyst.semantic.model import Memory
@@ -107,13 +109,125 @@ def _validate_ids(name: str, minimum: int) -> Callable[[tuple], None]:
     return validate
 
 
+CHART_KINDS = frozenset({
+    "line",
+    "area",
+    "forecast_fan",
+    "bar",
+    "heatmap",
+    "map",
+    "histogram",
+    "box",
+    "scatter",
+    "kpi",
+    "small_multiples",
+    "table",
+    "custom",
+})
+
+
 def _validate_chart_kind(args: tuple) -> None:
-    if len(args) != 1 or not isinstance(args[0], str) or not args[0]:
-        raise ValueError("chart_kind takes one chart kind string")
+    if not args or not all(isinstance(a, str) and a in CHART_KINDS for a in args):
+        raise ValueError(
+            f"chart_kind takes 1+ chart kind strings in {sorted(CHART_KINDS)}"
+        )
+
+
+def _validate_custom_layers(args: tuple) -> None:
+    if not args:
+        raise ValueError("custom_layers takes 1+ mark names (use 'a|b' for alternatives)")
+    for arg in args:
+        if not isinstance(arg, str) or not arg:
+            raise ValueError("custom_layers arguments must be non-empty mark strings")
+        parts = arg.split("|")
+        if any(not p or p not in ALLOWED_MARKS for p in parts):
+            raise ValueError(
+                f"custom_layers: unknown mark in {arg!r}; allowed: {', '.join(sorted(ALLOWED_MARKS))}"
+            )
+
+
+def _validate_pattern(text: Any, name: str) -> None:
+    if not isinstance(text, str) or not text:
+        raise ValueError(f"{name}: pattern must be a non-empty string")
+    if any(not part for part in text.split("|")):
+        raise ValueError(f"{name}: empty alternative in pattern {text!r}")
+
+
+def _validate_chart_uses_column(args: tuple) -> None:
+    if not args:
+        raise ValueError("chart_uses_column takes 1+ non-empty column name or glob patterns")
+    for arg in args:
+        _validate_pattern(arg, "chart_uses_column")
+
+
+def _validate_custom_panels(args: tuple) -> None:
+    if len(args) not in (1, 2) or type(args[0]) is not int or args[0] < 2:
+        raise ValueError("custom_panels takes (count >= 2[, facet_pattern])")
+    if len(args) == 2:
+        _validate_pattern(args[1], "custom_panels")
+
+
+def _validate_panel_layers(args: tuple) -> None:
+    if not args:
+        raise ValueError("panel_layers takes 1+ mark names (use 'a|b' for alternatives)")
+    for arg in args:
+        if not isinstance(arg, str) or not arg:
+            raise ValueError("panel_layers arguments must be non-empty mark strings")
+        parts = arg.split("|")
+        if any(not p or p not in ALLOWED_MARKS for p in parts):
+            raise ValueError(
+                f"panel_layers: unknown mark in {arg!r}; allowed: {', '.join(sorted(ALLOWED_MARKS))}"
+            )
+
+
+def _validate_charts_shown(args: tuple) -> None:
+    if len(args) != 1 or type(args[0]) is not int or args[0] < 1:
+        raise ValueError("charts_shown takes one positive integer")
+
+
+def _validate_indexed_y(args: tuple) -> None:
+    if (
+        len(args) != 1
+        or isinstance(args[0], bool)
+        or not isinstance(args[0], (int, float))
+        or not math.isfinite(args[0])
+        or args[0] <= 0
+    ):
+        raise ValueError("indexed_y takes one positive number")
+
+
+def _validate_chart_rows(args: tuple) -> None:
+    if (
+        len(args) != 2
+        or type(args[0]) is not int
+        or type(args[1]) is not int
+        or args[0] < 1
+        or args[1] < args[0]
+    ):
+        raise ValueError("chart_rows takes (min_rows, max_rows) with 1 <= min_rows <= max_rows")
+
+
+def _validate_no_args(name: str) -> Callable[[tuple], None]:
+    def validate(args: tuple) -> None:
+        if args:
+            raise ValueError(f"{name} takes no arguments")
+
+    return validate
 
 
 _VALIDATORS: dict[str, Callable[[tuple], None]] = {
     "chart_kind": _validate_chart_kind,
+    "charts_shown": _validate_charts_shown,
+    "custom_layers": _validate_custom_layers,
+    "custom_panels": _validate_custom_panels,
+    "panel_layers": _validate_panel_layers,
+    "marks_one": _validate_no_args("marks_one"),
+    "indexed_y": _validate_indexed_y,
+    "multi_series": _validate_no_args("multi_series"),
+    "chart_rows": _validate_chart_rows,
+    "chart_uses_column": _validate_chart_uses_column,
+    "one_version_shown": _validate_no_args("one_version_shown"),
+    "no_table_in_narrative": _validate_no_args("no_table_in_narrative"),
     "forecast_shape": _validate_forecast_shape,
     "declined": _validate_declined,
     "quirk_flagged": _validate_ids("quirk_flagged", 1),
@@ -561,6 +675,41 @@ def _merge_candidates(
     return candidates
 
 
+_KEY_DIMENSION = re.compile(r"(\w+)=(.+?)(?= \w+=| \w+$)")
+
+
+def _same_dimension(cell: Any, wanted: str) -> bool:
+    if isinstance(cell, bool) or cell is None:
+        return False
+    if _number(cell):
+        return f"{float(cell):g}" == wanted
+    text = str(cell)
+    return text.casefold() == wanted.casefold() or text == f"{wanted}T00:00:00"
+
+
+def _in_shown_table(item: dict, outputs: dict) -> bool:
+    """The figure stands in a table the answer shows, on the row the key names.
+
+    Only for a key with dimensions ("period=2024-01-01 pickup_borough=Manhattan trips"):
+    the row must hold every one of them. A single figure must be in the text.
+    """
+    wanted = [value for _, value in _KEY_DIMENSION.findall(str(item.get("label") or ""))]
+    if not wanted:
+        return False
+    for rows in (outputs.get("tables") or {}).values():
+        for row in rows:
+            cells = dict(row)
+            for value in wanted:
+                name = next((n for n, c in cells.items() if _same_dimension(c, value)), None)
+                if name is None:
+                    break
+                del cells[name]
+            else:
+                if any(_number(c) and _claim_matches(float(c), item, None) for c in cells.values()):
+                    return True
+    return False
+
+
 def _grade_answer_values(
     outputs: dict,
     reference: dict,
@@ -605,7 +754,7 @@ def _grade_answer_values(
     missing = [
         f"{item.get('label', '?')}={float(item['value']):g}"
         for i, item in enumerate(key_values)
-        if i not in matched
+        if i not in matched and not (merge and _in_shown_table(item, outputs))
     ]
     if missing:
         return _result(key, False, "missing: " + "; ".join(missing))
@@ -620,6 +769,8 @@ def grade_answer_values(outputs: dict, reference: dict) -> Result:
     significant-digits guard; whole numbers stay exact. Narrative numbers use
     the verify rounding rule with the same significant-digits guard.
     tolerance {"rel": r}: both match within relative error r.
+
+    A key value that names its row also counts when a shown table has it on that row.
 
     Matching is one-to-one: each answer number satisfies at most one key value,
     and a claim value and the same number in the narrative count as one candidate.
@@ -841,22 +992,739 @@ def _check_no_causal_without(outputs: dict, reference: dict, *ids: str) -> tuple
     return True, "causal claims cite allowed facts" if allowed else "no causal claims"
 
 
-def _check_chart_kind(outputs: dict, reference: dict, kind: str) -> tuple[bool, str]:
-    """Some answer chart is `kind`, or a small_multiples whose inner kind is."""
+def _check_chart_kind(outputs: dict, reference: dict, *kinds: str) -> tuple[bool, str]:
+    """Some answer chart is one of `kinds`, or a small_multiples whose inner kind is."""
     stored = outputs.get("charts") or {}
+    wanted = set(kinds)
     seen = []
     for chart_id in _answer(outputs).get("charts") or []:
         spec = (stored.get(chart_id) or {}).get("spec") or {}
         top = spec.get("kind")
         inner = (spec.get("inner") or {}).get("kind") if top == "small_multiples" else None
         seen.append(f"{top}/{inner}" if inner else str(top))
-        if top == kind or inner == kind:
-            return True, f"chart {chart_id} is {kind}" + (" (small_multiples)" if inner else "")
-    return False, f"no {kind} chart (answer charts: {seen or 'none'})"
+        if top in wanted:
+            return True, f"chart {chart_id} is {top}"
+        if inner in wanted:
+            return True, f"chart {chart_id} is {inner} (small_multiples)"
+    label = "/".join(kinds)
+    return False, f"no {label} chart (answer charts: {seen or 'none'})"
+
+
+def _collect_vega_marks(node: Any) -> list[str]:
+    """All mark type strings in a Vega-Lite spec, walking layer/concat/facet/repeat-like nesting."""
+    out: list[str] = []
+    if not isinstance(node, dict):
+        return out
+    mark = node.get("mark")
+    if isinstance(mark, str) and mark:
+        out.append(mark)
+    elif isinstance(mark, dict) and isinstance(mark.get("type"), str) and mark["type"]:
+        out.append(mark["type"])
+    for key in ("layer", "hconcat", "vconcat", "concat"):
+        children = node.get(key)
+        if isinstance(children, list):
+            for child in children:
+                out.extend(_collect_vega_marks(child))
+    if isinstance(node.get("spec"), dict):
+        out.extend(_collect_vega_marks(node["spec"]))
+    return out
+
+
+def _marks_match(requirements: list[frozenset[str]], found: list[str]) -> bool:
+    """One-to-one bipartite matching between mark requirements and mark occurrences."""
+    options = [
+        [j for j, mark in enumerate(found) if mark in req]
+        for req in requirements
+    ]
+    owner: dict[int, int] = {}
+
+    def assign(i: int, seen: set[int]) -> bool:
+        for j in options[i]:
+            if j in seen:
+                continue
+            seen.add(j)
+            if j not in owner or assign(owner[j], seen):
+                owner[j] = i
+                return True
+        return False
+
+    return all(assign(i, set()) for i in range(len(requirements)))
+
+
+def _check_custom_layers(outputs: dict, reference: dict, *marks: str) -> tuple[bool, str]:
+    """One answer chart is a custom chart whose Vega-Lite spec holds all named marks.
+
+    Each argument may list ``|``-separated alternative marks (e.g. ``'point|text'``);
+    matching is one-to-one across mark occurrences so ``('line', 'rule|line')``
+    requires two layers rather than one single line.
+    """
+    stored = outputs.get("charts") or {}
+    requirements = [frozenset(m.split("|")) for m in marks]
+    seen_kinds: list[str] = []
+    custom_found: list[str] = []
+    for chart_id in _answer(outputs).get("charts") or []:
+        spec = (stored.get(chart_id) or {}).get("spec") or {}
+        kind = spec.get("kind")
+        seen_kinds.append(str(kind))
+        if kind != "custom":
+            continue
+        found = _collect_vega_marks(spec.get("vega"))
+        if _marks_match(requirements, found):
+            return True, f"custom chart {chart_id} has marks {found}"
+        custom_found.append(f"{chart_id}: {found}")
+    if not custom_found:
+        return False, f"no custom chart (answer charts: {seen_kinds or 'none'})"
+    return False, f"no custom chart matched {list(marks)} (found: {', '.join(custom_found)})"
+
+
+def _pattern_matches(name: str, patterns: tuple[str, ...]) -> bool:
+    """Case-insensitive whole-name shell glob match; each pattern may use '|' alternatives."""
+    low = name.lower()
+    return any(
+        fnmatchcase(low, part.lower())
+        for pat in patterns
+        for part in pat.split("|")
+        if part
+    )
+
+
+def _check_charts_shown(outputs: dict, reference: dict, count: int) -> tuple[bool, str]:
+    """The answer lists exactly ``count`` charts."""
+    charts = list(_answer(outputs).get("charts") or [])
+    if len(charts) == count:
+        return True, f"{len(charts)} chart(s) shown ({charts})"
+    return False, f"expected {count} chart(s), got {len(charts)} ({charts or 'none'})"
+
+
+def _facet_fields(node: Any) -> list[str]:
+    """Facet field names declared via top-level ``facet`` or encoding ``facet``/``row``/``column``."""
+    out: list[str] = []
+    if not isinstance(node, dict):
+        return out
+    facet = node.get("facet")
+    if isinstance(facet, dict):
+        if isinstance(facet.get("field"), str) and facet["field"]:
+            out.append(facet["field"])
+        for sub in ("row", "column"):
+            part = facet.get(sub)
+            if isinstance(part, dict) and isinstance(part.get("field"), str) and part["field"]:
+                out.append(part["field"])
+    enc = node.get("encoding")
+    if isinstance(enc, dict):
+        for ch in ("facet", "row", "column"):
+            part = enc.get(ch)
+            if isinstance(part, dict) and isinstance(part.get("field"), str) and part["field"]:
+                out.append(part["field"])
+    for key in ("layer", "hconcat", "vconcat", "concat"):
+        children = node.get(key)
+        if isinstance(children, list):
+            for child in children:
+                out.extend(_facet_fields(child))
+    if isinstance(node.get("spec"), dict):
+        out.extend(_facet_fields(node["spec"]))
+    return out
+
+
+def _panel_count(node: Any) -> int | None:
+    """Panels a spec lays out: a number when it lists them, 0 for one plot, None for a
+    facet, whose number of panels comes from the data."""
+    if not isinstance(node, dict):
+        return 0
+    encoding = node.get("encoding") or {}
+    if "facet" in node or any(channel in encoding for channel in ("facet", "row", "column")):
+        return None
+    for key in ("concat", "hconcat", "vconcat"):
+        if isinstance(node.get(key), list):
+            inner = [_panel_count(child) for child in node[key]]
+            return None if None in inner else sum(max(1, n) for n in inner)
+    return 0
+
+
+def _check_custom_panels(
+    outputs: dict, reference: dict, count: int, facet_pattern: str | None = None
+) -> tuple[bool, str]:
+    """One custom answer chart is split into panels: a facet (optionally matching
+    ``facet_pattern``), or ``count`` listed views."""
+    stored = outputs.get("charts") or {}
+    seen = []
+    for chart_id in _answer(outputs).get("charts") or []:
+        spec = (stored.get(chart_id) or {}).get("spec") or {}
+        if spec.get("kind") != "custom":
+            continue
+        vega = spec.get("vega")
+        panels = _panel_count(vega)
+        if panels is None:
+            fields = _facet_fields(vega)
+            if facet_pattern is not None and not any(
+                _pattern_matches(f, (facet_pattern,)) for f in fields
+            ):
+                seen.append(f"{chart_id}: facet {fields} did not match {facet_pattern!r}")
+                continue
+            return True, f"custom chart {chart_id} has a facet ({fields or 'unnamed'})"
+        if panels == count:
+            return True, f"custom chart {chart_id} has {panels} panels"
+        seen.append(f"{chart_id}: {panels or 'one plot'}")
+    return False, f"no custom chart with {count} panels (found: {', '.join(seen) or 'none'})"
+
+
+def _panel_views(node: Any) -> list[dict]:
+    """Extract each individual panel view (splitting through concat/hconcat/vconcat and facet.spec)."""
+    if not isinstance(node, dict):
+        return []
+    for key in ("concat", "hconcat", "vconcat"):
+        children = node.get(key)
+        if isinstance(children, list):
+            out: list[dict] = []
+            for child in children:
+                out.extend(_panel_views(child))
+            return out
+    if "facet" in node and isinstance(node.get("spec"), dict):
+        return _panel_views(node["spec"])
+    return [node]
+
+
+def _check_panel_layers(outputs: dict, reference: dict, *marks: str) -> tuple[bool, str]:
+    """Every panel of a custom chart (each concat child, or the facet spec) holds all named marks."""
+    stored = outputs.get("charts") or {}
+    requirements = [frozenset(m.split("|")) for m in marks]
+    seen_kinds: list[str] = []
+    failures: list[str] = []
+    for chart_id in _answer(outputs).get("charts") or []:
+        spec = (stored.get(chart_id) or {}).get("spec") or {}
+        kind = spec.get("kind")
+        seen_kinds.append(str(kind))
+        if kind != "custom":
+            continue
+        views = _panel_views(spec.get("vega"))
+        if not views:
+            failures.append(f"{chart_id}: no panels")
+            continue
+        bad_panels: list[str] = []
+        for idx, view in enumerate(views, start=1):
+            found = _collect_vega_marks(view)
+            if not _marks_match(requirements, found):
+                bad_panels.append(f"panel {idx}: {found}")
+        if not bad_panels:
+            return True, f"custom chart {chart_id} matched {list(marks)} in all {len(views)} panel(s)"
+        failures.append(f"{chart_id} ({', '.join(bad_panels)})")
+    if not failures:
+        return False, f"no custom chart (answer charts: {seen_kinds or 'none'})"
+    return False, f"not every panel matched {list(marks)}: {'; '.join(failures)}"
+
+
+_HIGHLIGHT_CHANNELS = frozenset({
+    "color", "fill", "stroke", "size", "opacity", "fillOpacity", "strokeOpacity", "text",
+})
+_RANKING_OPS = frozenset({"rank", "dense_rank", "row_number", "percent_rank", "cume_dist", "ntile"})
+_EXTREMA_AGG_OPS = frozenset({"max", "min", "argmax", "argmin"})
+
+
+def _mark_type_of(node: dict) -> str | None:
+    mk = node.get("mark")
+    if isinstance(mk, str) and mk:
+        return mk
+    if isinstance(mk, dict) and isinstance(mk.get("type"), str) and mk["type"]:
+        return mk["type"]
+    return None
+
+
+def _iter_custom_leaves(
+    vega: Any, default_data: str | None
+) -> list[dict[str, Any]]:
+    """Resolved leaf views with inherited data name, merged/local encoding, and shared/local transforms."""
+    leaves: list[dict[str, Any]] = []
+
+    def walk(
+        node: Any,
+        dname: str | None,
+        enc: dict[str, Any],
+        all_tx: tuple[dict[str, Any], ...],
+        local_tx: tuple[dict[str, Any], ...],
+        in_branch: bool,
+    ) -> None:
+        if not isinstance(node, dict):
+            return
+        nd = node.get("data")
+        owns_data = isinstance(nd, dict) and isinstance(nd.get("name"), str)
+        cur_dn = nd["name"] if owns_data else dname
+        own_tx = tuple(t for t in (node.get("transform") or []) if isinstance(t, dict))
+        cur_all = own_tx if owns_data else (all_tx + own_tx)
+        cur_local = (local_tx + own_tx) if in_branch else ()
+        own_enc = node.get("encoding") if isinstance(node.get("encoding"), dict) else {}
+        cur_enc = {**enc, **own_enc}
+        if "mark" in node:
+            leaves.append({
+                "node": node,
+                "mark_type": _mark_type_of(node),
+                "data_name": cur_dn,
+                "encoding": cur_enc,
+                "local_encoding": own_enc,
+                "all_tx": cur_all,
+                "local_tx": cur_local,
+            })
+        for key in ("layer", "hconcat", "vconcat", "concat"):
+            children = node.get(key)
+            if isinstance(children, list):
+                branch = in_branch or len(children) > 1
+                for child in children:
+                    walk(child, cur_dn, cur_enc, cur_all, cur_local, branch)
+        if isinstance(node.get("spec"), dict):
+            walk(node["spec"], cur_dn, cur_enc, cur_all, cur_local, in_branch)
+
+    walk(vega, default_data, {}, (), (), False)
+    return leaves
+
+
+def _has_highlight_condition(node: Any) -> str | None:
+    """First channel name in ``_HIGHLIGHT_CHANNELS`` carrying an encoding ``condition``, else None."""
+    if not isinstance(node, dict):
+        return None
+    enc = node.get("encoding")
+    if isinstance(enc, dict):
+        for ch in _HIGHLIGHT_CHANNELS:
+            defn = enc.get(ch)
+            items = defn if isinstance(defn, list) else ([defn] if isinstance(defn, dict) else [])
+            for item in items:
+                if isinstance(item, dict) and item.get("condition"):
+                    return ch
+    for key in ("layer", "hconcat", "vconcat", "concat"):
+        children = node.get(key)
+        if isinstance(children, list):
+            for child in children:
+                hit = _has_highlight_condition(child)
+                if hit:
+                    return hit
+    if isinstance(node.get("spec"), dict):
+        return _has_highlight_condition(node["spec"])
+    return None
+
+
+def _is_extrema_agg(enc: dict[str, Any]) -> bool:
+    for defn in enc.values():
+        items = defn if isinstance(defn, list) else ([defn] if isinstance(defn, dict) else [])
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            agg = item.get("aggregate")
+            if isinstance(agg, str) and agg in _EXTREMA_AGG_OPS:
+                return True
+            if isinstance(agg, dict) and ({"argmax", "argmin"} & set(agg)):
+                return True
+    return False
+
+
+def _is_single_datum_marker(enc: dict[str, Any]) -> bool:
+    """Layer places a marker via a constant ``datum`` on x or y (not a field on both)."""
+    x_def = enc.get("x") if isinstance(enc.get("x"), dict) else {}
+    y_def = enc.get("y") if isinstance(enc.get("y"), dict) else {}
+    has_datum = "datum" in x_def or "datum" in y_def
+    both_fields = isinstance(x_def.get("field"), str) and isinstance(y_def.get("field"), str)
+    return has_datum and not both_fields
+
+
+def _check_marks_one(outputs: dict, reference: dict) -> tuple[bool, str]:
+    """A custom chart singles something out: an encoding condition on a highlight channel,
+    or a second layer whose data is one row or narrowed by a filter, aggregate, ranking
+    window, or single datum."""
+    stored = outputs.get("charts") or {}
+    handles = _handle_map(outputs)
+    seen: list[str] = []
+    for chart_id in _answer(outputs).get("charts") or []:
+        spec = (stored.get(chart_id) or {}).get("spec") or {}
+        if spec.get("kind") != "custom":
+            continue
+        vega = spec.get("vega")
+        cond_ch = _has_highlight_condition(vega)
+        if cond_ch is not None:
+            return True, f"custom chart {chart_id} singles out via encoding.{cond_ch}.condition"
+        data_map = spec.get("data") if isinstance(spec.get("data"), dict) else {}
+        default_data = next(iter(data_map)) if len(data_map) == 1 else None
+        leaves = _iter_custom_leaves(vega, default_data)
+        if len(leaves) >= 2:
+            for leaf in leaves:
+                dname = leaf["data_name"]
+                hid = data_map.get(dname) if isinstance(dname, str) else None
+                if isinstance(hid, str) and (handles.get(hid) or {}).get("rows") == 1:
+                    return True, f"custom chart {chart_id} has 1-row marker layer ({dname})"
+                for tx in leaf["local_tx"]:
+                    if "filter" in tx:
+                        return True, f"custom chart {chart_id} has filtered marker layer"
+                    if "aggregate" in tx:
+                        return True, f"custom chart {chart_id} has aggregated marker layer"
+                    if isinstance(tx.get("window"), list) and any(
+                        isinstance(op, dict) and op.get("op") in _RANKING_OPS
+                        for op in tx["window"]
+                    ):
+                        return True, f"custom chart {chart_id} has ranked marker layer"
+                if _is_extrema_agg(leaf["local_encoding"]):
+                    return True, f"custom chart {chart_id} has extrema-aggregated marker layer"
+                if _is_single_datum_marker(leaf["local_encoding"]):
+                    return True, f"custom chart {chart_id} has single-datum marker layer"
+        seen.append(f"{chart_id}: {len(leaves)} layer(s), no condition or narrowed marker layer")
+    return False, f"no custom chart singles out a value ({'; '.join(seen) or 'no custom chart'})"
+
+
+def _tx_outputs(transforms: tuple[dict[str, Any], ...]) -> tuple[set[str], dict[str, list[str]]]:
+    """Return ``(calculated_cols, fold_value_col -> folded_source_cols)`` for a transform list."""
+    calc: set[str] = set()
+    folds: dict[str, list[str]] = {}
+    for tx in transforms:
+        if ("calculate" in tx or "timeUnit" in tx) and isinstance(tx.get("as"), str):
+            calc.add(tx["as"])
+        elif "fold" in tx and isinstance(tx.get("fold"), list):
+            as_v = tx.get("as") or ["key", "value"]
+            val_col = as_v[1] if isinstance(as_v, list) and len(as_v) >= 2 else "value"
+            folds[str(val_col)] = [c for c in tx["fold"] if isinstance(c, str)]
+        elif "bin" in tx or "regression" in tx or "density" in tx:
+            raw = tx.get("as")
+            if isinstance(raw, str):
+                calc.add(raw)
+            elif isinstance(raw, list):
+                calc.update(c for c in raw if isinstance(c, str))
+            elif "regression" in tx:
+                calc.update(("a", "b"))
+            elif "density" in tx:
+                calc.update(("value", "density"))
+        for key in ("aggregate", "joinaggregate", "window"):
+            ops = tx.get(key)
+            if isinstance(ops, list):
+                for op in ops:
+                    if isinstance(op, dict) and isinstance(op.get("as"), str):
+                        calc.add(op["as"])
+    return calc, folds
+
+
+def _check_indexed_y(outputs: dict, reference: dict, limit: float) -> tuple[bool, str]:
+    """Fail when every data-series y column in the custom chart is a stored column whose
+    maximum exceeds ``limit``; a column calculated in the chart passes."""
+    stored = outputs.get("charts") or {}
+    handles = _handle_map(outputs)
+    notes: list[str] = []
+    for chart_id in _answer(outputs).get("charts") or []:
+        spec = (stored.get(chart_id) or {}).get("spec") or {}
+        if spec.get("kind") != "custom":
+            continue
+        data_map = spec.get("data") if isinstance(spec.get("data"), dict) else {}
+        default_data = next(iter(data_map)) if len(data_map) == 1 else None
+        leaves = _iter_custom_leaves(spec.get("vega"), default_data)
+        series_leaves = [lf for lf in leaves if lf["mark_type"] not in ("rule", "text")] or leaves
+        y_checked: list[str] = []
+        any_indexed = False
+        for leaf in series_leaves:
+            calc_cols, fold_map = _tx_outputs(leaf["all_tx"])
+            dname = leaf["data_name"]
+            hid = data_map.get(dname) if isinstance(dname, str) else None
+            col_max = (handles.get(hid) or {}).get("column_max") or {} if isinstance(hid, str) else {}
+            enc = leaf["encoding"]
+            for ch in ("y", "y2"):
+                defn = enc.get(ch)
+                if not isinstance(defn, dict) or not isinstance(defn.get("field"), str):
+                    continue
+                fld = defn["field"]
+                if fld in calc_cols:
+                    any_indexed = True
+                    y_checked.append(f"{fld}=calc")
+                elif fld in fold_map:
+                    srcs = fold_map[fld]
+                    if any(s in calc_cols for s in srcs):
+                        any_indexed = True
+                        y_checked.append(f"{fld}=fold(calc)")
+                    else:
+                        maxes = [col_max.get(s) for s in srcs]
+                        if maxes and all(_number(m) and float(m) > limit for m in maxes):
+                            y_checked.append(f"{fld}=fold({dict(zip(srcs, maxes, strict=True))})")
+                        else:
+                            any_indexed = True
+                            y_checked.append(f"{fld}=fold(ok)")
+                else:
+                    mx = col_max.get(fld)
+                    if _number(mx) and float(mx) > limit:
+                        y_checked.append(f"{fld}={float(mx):g}")
+                    else:
+                        any_indexed = True
+                        y_checked.append(f"{fld}={float(mx):g}" if _number(mx) else f"{fld}=ok")
+        if y_checked and any_indexed:
+            return True, f"custom chart {chart_id} y columns ok ({', '.join(y_checked)})"
+        notes.append(f"{chart_id}: {', '.join(y_checked) or 'no y field'}")
+    return False, f"no custom chart with indexed y <= {limit:g} ({'; '.join(notes) or 'no custom chart'})"
+
+
+def _check_multi_series(outputs: dict, reference: dict) -> tuple[bool, str]:
+    """A chart encodes two+ series: two distinct data y fields, or a colour/series field."""
+    stored = outputs.get("charts") or {}
+    notes: list[str] = []
+    for chart_id in _answer(outputs).get("charts") or []:
+        spec = (stored.get(chart_id) or {}).get("spec") or {}
+        kind = spec.get("kind")
+        if kind == "custom":
+            data_map = spec.get("data") if isinstance(spec.get("data"), dict) else {}
+            default_data = next(iter(data_map)) if len(data_map) == 1 else None
+            leaves = _iter_custom_leaves(spec.get("vega"), default_data)
+            series_leaves = [lf for lf in leaves if lf["mark_type"] not in ("rule", "text")] or leaves
+            y_fields: set[str] = set()
+            series_fields: set[str] = set()
+            for leaf in series_leaves:
+                enc = leaf["encoding"]
+                for ch in ("y", "y2"):
+                    defn = enc.get(ch)
+                    if isinstance(defn, dict) and isinstance(defn.get("field"), str) and defn["field"]:
+                        y_fields.add(defn["field"])
+                for ch in ("color", "stroke", "strokeDash", "detail", "facet", "row", "column"):
+                    defn = enc.get(ch)
+                    items = defn if isinstance(defn, list) else ([defn] if isinstance(defn, dict) else [])
+                    for item in items:
+                        if isinstance(item, dict) and isinstance(item.get("field"), str) and item["field"]:
+                            series_fields.add(item["field"])
+            series_fields.update(_facet_fields(spec.get("vega")))
+            if len(y_fields) >= 2:
+                return True, f"custom chart {chart_id} has y fields {sorted(y_fields)}"
+            if series_fields:
+                return True, f"custom chart {chart_id} has series field(s) {sorted(series_fields)}"
+            notes.append(f"{chart_id}: y={sorted(y_fields)}, series=[]")
+        elif kind in ("line", "area", "bar") and isinstance(spec.get("series"), str) and spec["series"]:
+            return True, f"chart {chart_id} has series {spec['series']!r}"
+        elif kind == "scatter" and isinstance(spec.get("color"), str) and spec["color"]:
+            return True, f"chart {chart_id} has color {spec['color']!r}"
+        elif kind == "small_multiples" and isinstance(spec.get("facet"), str) and spec["facet"]:
+            return True, f"chart {chart_id} has facet {spec['facet']!r}"
+        else:
+            notes.append(f"{chart_id}: {kind}")
+    return False, f"no chart encodes multiple series ({'; '.join(notes) or 'no charts'})"
+
+
+def _check_chart_rows(outputs: dict, reference: dict, min_rows: int, max_rows: int) -> tuple[bool, str]:
+    """Some answer chart's displayed row count (respecting ``bar.top_n``) lies in [min_rows, max_rows]."""
+    stored = outputs.get("charts") or {}
+    handles = _handle_map(outputs)
+    seen: list[str] = []
+    for chart_id in _answer(outputs).get("charts") or []:
+        spec = (stored.get(chart_id) or {}).get("spec") or {}
+        hid = spec.get("handle")
+        raw_rows = (handles.get(hid) or {}).get("rows") if isinstance(hid, str) else None
+        h_rows = raw_rows if type(raw_rows) is int else None
+        eff = h_rows
+        if spec.get("kind") == "bar":
+            top_n = spec.get("top_n")
+            if type(top_n) is int:
+                eff = min(h_rows, top_n) if h_rows is not None else top_n
+        if eff is not None and min_rows <= eff <= max_rows:
+            return True, f"chart {chart_id} has {eff} rows (expected {min_rows}..{max_rows})"
+        seen.append(f"{chart_id}: {eff}")
+    return False, f"no chart has {min_rows}..{max_rows} rows (found: {', '.join(seen) or 'none'})"
+
+
+def _vega_encoded_columns(node: Any) -> set[str]:
+    """Real field encodings in a Vega-Lite spec (encoding channels, conditions, and facet)."""
+    cols: set[str] = set()
+    if not isinstance(node, dict):
+        return cols
+    enc = node.get("encoding")
+    if isinstance(enc, dict):
+        for defn in enc.values():
+            items = defn if isinstance(defn, list) else ([defn] if isinstance(defn, dict) else [])
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if isinstance(item.get("field"), str) and item["field"]:
+                    cols.add(item["field"])
+                cond = item.get("condition")
+                conds = cond if isinstance(cond, list) else ([cond] if isinstance(cond, dict) else [])
+                for c in conds:
+                    if isinstance(c, dict) and isinstance(c.get("field"), str) and c["field"]:
+                        cols.add(c["field"])
+    facet = node.get("facet")
+    if isinstance(facet, dict):
+        if isinstance(facet.get("field"), str) and facet["field"]:
+            cols.add(facet["field"])
+        for sub in ("row", "column"):
+            part = facet.get(sub)
+            if isinstance(part, dict) and isinstance(part.get("field"), str) and part["field"]:
+                cols.add(part["field"])
+    for key in ("layer", "hconcat", "vconcat", "concat"):
+        children = node.get(key)
+        if isinstance(children, list):
+            for child in children:
+                cols.update(_vega_encoded_columns(child))
+    if isinstance(node.get("spec"), dict):
+        cols.update(_vega_encoded_columns(node["spec"]))
+    return cols
+
+
+_BUILTIN_COLUMN_FIELDS: dict[str, tuple[str, ...]] = {
+    "line": ("x", "y", "series"),
+    "area": ("x", "y", "series"),
+    "bar": ("category", "value", "series"),
+    "heatmap": ("x", "y", "value"),
+    "map": ("key", "value"),
+    "histogram": ("value", "bin", "count"),
+    "box": ("group", "value"),
+    "scatter": ("x", "y", "color"),
+    "kpi": ("value", "comparison", "trend_x", "trend_y"),
+}
+
+
+def _spec_encoded_columns(spec: dict, handles: dict[str, dict]) -> set[str]:
+    """Real columns encoded by one stored chart or table spec."""
+    kind = spec.get("kind")
+    if kind == "custom":
+        return _vega_encoded_columns(spec.get("vega"))
+    if kind == "small_multiples":
+        cols: set[str] = set()
+        if isinstance(spec.get("facet"), str) and spec["facet"]:
+            cols.add(spec["facet"])
+        if isinstance(spec.get("inner"), dict):
+            cols.update(_spec_encoded_columns(spec["inner"], handles))
+        return cols
+    if kind == "table":
+        explicit = spec.get("columns")
+        if isinstance(explicit, list):
+            return {c for c in explicit if isinstance(c, str) and c}
+        handle_id = spec.get("handle")
+        if isinstance(handle_id, str):
+            raw = (handles.get(handle_id) or {}).get("columns") or []
+            return {c for c in raw if isinstance(c, str) and c}
+        return set()
+    fields = _BUILTIN_COLUMN_FIELDS.get(str(kind), ())
+    return {
+        spec[f]
+        for f in fields
+        if isinstance(spec.get(f), str) and spec[f]
+    }
+
+
+def _check_chart_uses_column(outputs: dict, reference: dict, *patterns: str) -> tuple[bool, str]:
+    """Some answer chart encodes a column matching any of ``patterns`` (case-insensitive shell glob)."""
+    stored = outputs.get("charts") or {}
+    handles = _handle_map(outputs)
+    found_all: list[str] = []
+    for chart_id in _answer(outputs).get("charts") or []:
+        spec = (stored.get(chart_id) or {}).get("spec") or {}
+        cols = _spec_encoded_columns(spec, handles)
+        hits = sorted(c for c in cols if _pattern_matches(c, patterns))
+        if hits:
+            return True, f"chart {chart_id} encodes {hits[0]!r}"
+        found_all.append(f"{chart_id}: {sorted(cols)}")
+    label = "/".join(patterns)
+    return False, f"no chart encodes {label!r} (encoded: {', '.join(found_all) or 'none'})"
+
+
+def _check_one_version_shown(outputs: dict, reference: dict) -> tuple[bool, str]:
+    """The answer lists at most one version per chart lineage."""
+    chart_ids = list(_answer(outputs).get("charts") or [])
+    if not chart_ids:
+        return True, "no charts shown"
+    roots = outputs.get("chart_roots") or {}
+    by_root: dict[str, list[str]] = {}
+    for cid in chart_ids:
+        root = str(roots.get(cid, cid))
+        by_root.setdefault(root, []).append(str(cid))
+    dups = {root: ids for root, ids in by_root.items() if len(ids) > 1}
+    if dups:
+        detail = ", ".join(f"{root}: {ids}" for root, ids in dups.items())
+        return False, f"multiple versions shown for lineage(s): {detail}"
+    return True, f"{len(chart_ids)} chart(s), {len(by_root)} lineage(s)"
+
+
+_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_INLINE_CODE = re.compile(r"(`+)(?!`)(.*?)(?<!`)\1")
+_UNESCAPED_PIPE = re.compile(r"(?<!\\)\|")
+_TABLE_DELIM_CELL = re.compile(r"^\s*:?-{1,}:?\s*$")
+
+
+def _strip_inline_code(line: str) -> str:
+    return _INLINE_CODE.sub(" ", line)
+
+
+def _split_table_cells(line: str) -> list[str]:
+    stripped = line.strip().removeprefix("|")
+    if re.search(r"(?<!\\)\|$", stripped):
+        stripped = stripped[:-1]
+    return _UNESCAPED_PIPE.split(stripped)
+
+
+def _find_markdown_table(text: str) -> tuple[int, str] | None:
+    """Return ``(1-based line number, header preview)`` of the first GFM table outside code, else None."""
+    lines = text.splitlines()
+    fence_char: str | None = None
+    fence_len = 0
+    eligible: list[tuple[int, str, str]] = []  # (line_no, raw, clean)
+    prev_blank = True
+    in_indented = False
+
+    for idx, raw in enumerate(lines, start=1):
+        if fence_char is not None:
+            close_re = re.compile(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}\s*$")
+            if close_re.match(raw):
+                fence_char = None
+                fence_len = 0
+            prev_blank = False
+            in_indented = False
+            continue
+        m = _FENCE_OPEN.match(raw)
+        if m is not None:
+            marker = m.group(1)
+            # Backtick info strings cannot contain backticks in CommonMark.
+            if marker[0] != "`" or "`" not in raw[m.end():]:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                prev_blank = False
+                in_indented = False
+                continue
+        if not raw.strip():
+            prev_blank = True
+            in_indented = False
+            continue
+        if raw.startswith(("    ", "\t")):
+            if prev_blank or in_indented:
+                in_indented = True
+                prev_blank = False
+                continue
+            # Even without a blank line, 4-space indented lines are never GFM tables.
+            prev_blank = False
+            continue
+        in_indented = False
+        prev_blank = False
+        eligible.append((idx, raw, _strip_inline_code(raw)))
+
+    for pos in range(len(eligible) - 1):
+        line_no, raw_header, header = eligible[pos]
+        next_no, _, delim = eligible[pos + 1]
+        if next_no != line_no + 1:
+            continue
+        if not _UNESCAPED_PIPE.search(header) or not _UNESCAPED_PIPE.search(delim):
+            continue
+        header_cells = _split_table_cells(header)
+        delim_cells = _split_table_cells(delim)
+        if not header_cells or len(header_cells) != len(delim_cells):
+            continue
+        if all(_TABLE_DELIM_CELL.match(c) for c in delim_cells):
+            return line_no, raw_header.strip()[:80]
+    return None
+
+
+def _check_no_table_in_narrative(outputs: dict, reference: dict) -> tuple[bool, str]:
+    """No GFM markdown table in the narrative; pipes in prose or code are allowed."""
+    narrative = str(_answer(outputs).get("narrative") or "")
+    hit = _find_markdown_table(narrative)
+    if hit is not None:
+        line_no, header = hit
+        return False, f"markdown table in narrative at line {line_no}: {header!r}"
+    return True, "no markdown table in narrative"
 
 
 _CHECKS: dict[str, Callable[..., tuple[bool, str]]] = {
     "chart_kind": _check_chart_kind,
+    "charts_shown": _check_charts_shown,
+    "custom_layers": _check_custom_layers,
+    "custom_panels": _check_custom_panels,
+    "panel_layers": _check_panel_layers,
+    "marks_one": _check_marks_one,
+    "indexed_y": _check_indexed_y,
+    "multi_series": _check_multi_series,
+    "chart_rows": _check_chart_rows,
+    "chart_uses_column": _check_chart_uses_column,
+    "one_version_shown": _check_one_version_shown,
+    "no_table_in_narrative": _check_no_table_in_narrative,
     "forecast_shape": _check_forecast_shape,
     "declined": _check_declined,
     "quirk_flagged": _check_quirk_flagged,
