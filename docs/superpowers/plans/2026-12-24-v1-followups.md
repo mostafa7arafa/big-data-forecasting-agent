@@ -152,10 +152,12 @@ Two more runs, each with the 25-bar chart and "the 12 busiest zones as horizonta
 
 "Show me a table of daily trips and average total amount for every day since January 2023": 1,369 rows, sorted over both pages, no cut number, no sideways page scroll, CSV in the same order with the same rows, no console errors, $0.005. The answer was marked "not verified" for a true number: see V1-R45.
 
+- **V1-R45: the answer check always knows the lowest and highest value of every column.** It reads at most 2,000 cells of a result, the first and last rows; the card names min and max of all rows, so a true "36.48" from row 751 was called untraced. Those two cells are now among the 2,000. Other cells from the middle of a long result are still not found.
+
 ### Known limits from Task 8
 
 - Sixty columns by 50,000 rows: longest frame 27 ms while scrolling; a new page of 1,000 rows costs about 50 ms for the widths (2 to 5 columns: a few ms).
-- The fan's pan-and-zoom budget (50 fps) fails while the laptop runs on battery at about 1.4 GHz, equally with and without the tables (three runs each). On mains power it passed at 60 fps.
+- The fan's pan-and-zoom budget (50 fps) fails while the laptop runs on battery at about 1.4 GHz, equally with and without the tables (three runs each). On mains power all eight speed tests pass, the fan at 60 fps.
 
 ## Open items
 

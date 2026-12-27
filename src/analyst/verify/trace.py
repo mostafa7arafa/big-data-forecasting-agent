@@ -72,10 +72,24 @@ def _row_dates(table: pa.Table) -> list[date | None] | None:
     return None
 
 
+def _extreme_rows(col: pa.ChunkedArray) -> set[int]:
+    """Rows of the smallest and the largest finite value of a numeric column."""
+    cells = pc.cast(col, pa.float64(), safe=False).to_numpy()
+    finite = np.flatnonzero(np.isfinite(cells))
+    if finite.size == 0:
+        return set()
+    return {int(finite[cells[finite].argmin()]), int(finite[cells[finite].argmax()])}
+
+
 def _extract_columns(
     table: pa.Table,
 ) -> tuple[list[list[float]], list[str], list[list[date | None]]]:
-    """Numeric cells, names, and aligned row dates per column within MAX_CELLS."""
+    """Numeric cells, names, and aligned row dates per column within MAX_CELLS.
+
+    A column too long for its share keeps its first and last rows and the cells
+    holding its minimum and maximum: the card states those two for all rows, so
+    a true answer may name them.
+    """
     selected = [
         (field_.name, col)
         for col, field_ in zip(table.columns, table.schema, strict=True)
@@ -96,8 +110,9 @@ def _extract_columns(
     for name, col in selected:
         n = len(col)
         if n > per_col:
-            half = per_col // 2
-            idx = list(range(half)) + list(range(n - half, n))
+            extremes = _extreme_rows(col) if per_col >= 4 else set()
+            half = (per_col - len(extremes)) // 2
+            idx = sorted({*range(half), *range(n - half, n), *extremes})
         else:
             idx = list(range(n))
         cells: list[float] = []

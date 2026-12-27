@@ -1,4 +1,6 @@
+import math
 from datetime import date
+from decimal import Decimal
 
 import pyarrow as pa
 import pytest
@@ -3569,3 +3571,51 @@ def test_question_count_message_keeps_existing_case_verdicts(tmp_path, monkeypat
     assert new_count.problems == [
         "25 is a count from the question, not a result: remove it from the claim's values"
     ]
+
+
+# --- extremes of a long result -------------------------------------------------
+
+
+def _long_table(typ=None, n=1369):
+    import datetime as dt
+
+    days = [dt.date(2023, 1, 1) + dt.timedelta(days=i) for i in range(n)]
+    amounts = [28.0 + (i % 7) / 100 for i in range(n)]
+    amounts[750], amounts[700] = 36.480323772947045, 19.990961317976993
+    amounts[720], amounts[721] = None, float("nan")
+    if typ is not None:
+        amounts = [None if a is None or math.isnan(a) else Decimal(str(round(a, 6))) for a in amounts]
+    return pa.table(
+        {
+            "period": pa.array(days, pa.date32()),
+            "trips": pa.array([100_000 + i for i in range(n)], pa.int64()),
+            "avg_amount": pa.array(amounts, typ or pa.float64()),
+        }
+    )
+
+
+@pytest.mark.parametrize("typ", [None, pa.decimal128(18, 6)])
+def test_extremes_in_the_middle_of_a_long_result_are_traced(tmp_path, typ):
+    # The card names min and max of ALL rows, so an answer may state them.
+    from analyst.verify.trace import MAX_CELLS, load_handle_info, trace_float
+
+    store = ResultStore(tmp_path)
+    card = store.save(
+        _long_table(typ), produced_by="run_sql", source="SELECT 1", governed=False, elapsed_s=0.1
+    )
+    info = load_handle_info(store, card.handle_id)
+    assert trace_float(36.48, [info]) == pytest.approx(36.480324, abs=1e-6)
+    assert trace_float(19.99, [info]) == pytest.approx(19.990961, abs=1e-6)
+    assert trace_float(36.52, [info], derive=False) is None
+    assert sum(len(c) for c in info.columns) <= MAX_CELLS
+    # Each kept cell still stands beside its own day, in row order.
+    amounts, days = info.columns[1], info.column_dates[1]
+    assert len(amounts) == len(days) and days == sorted(days)
+    assert days[amounts.index(max(amounts))].isoformat() == "2025-01-20"
+
+
+def test_a_long_column_without_values_is_no_error():
+    from analyst.verify.trace import _extract_columns
+
+    cols, _, _ = _extract_columns(pa.table({"x": pa.array([None] * 3000, pa.float64())}))
+    assert cols == [[]]
