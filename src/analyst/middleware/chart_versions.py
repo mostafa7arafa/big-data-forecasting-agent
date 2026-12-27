@@ -753,8 +753,9 @@ class ChartVersions(AgentMiddleware):
                 "sees; the messages above may describe another one. To change a chart "
                 "or add to it, start from the selected version, keep its form, and pass "
                 "its id as revises to make_chart, draw_chart or make_table; without "
-                "revises the user gets a second, separate chart. To undo, call "
-                "select_chart_version."
+                "revises the user gets a second, separate chart. To undo, go one step "
+                "back from the selected version with select_chart_version; an undo the "
+                "user clicked is already in the selected version."
             ),
         ]
         for root, number, chart_id, kind, title in rows:
@@ -762,7 +763,8 @@ class ChartVersions(AgentMiddleware):
             back = "" if number == count else " (the user went back to it)"
             lines.append(
                 f"- root {root}; version {number} of {count}{back}; selected {chart_id} "
-                f"(to change it: revises={chart_id}); "
+                f"(to change it: revises={chart_id}; "
+                f"{f'to undo: version={number - 1}' if number > 1 else 'nothing to undo'}); "
                 f"kind {_json_text(kind, _MAX_KIND_CHARS)}; "
                 f"title {_json_text(title, _MAX_TITLE_CHARS)}"
             )

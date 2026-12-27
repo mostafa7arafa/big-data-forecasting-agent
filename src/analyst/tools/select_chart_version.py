@@ -67,6 +67,7 @@ async def select_chart_version(
                 hint="charts are kept per dataset and cutoff; use a chart of this segment",
             ) from exc
         handles = chart_handles(stored.spec)
+        unchanged = lineage.selected == item.chart_id
         async with thread_lock(thread_id):
             await store.aput(
                 charts_namespace(thread_id),
@@ -79,6 +80,10 @@ async def select_chart_version(
             f"chart {lineage.root} selected version {version} of {count}: "
             f"{item.chart_id} ({kind} '{title}')"
         )
+        if unchanged:
+            content += "; it was already selected, so the user sees no change" + (
+                f". To undo, select version {version - 1}" if version > 1 else ""
+            )
         artifact = {
             "chart_id": item.chart_id,
             "root": lineage.root,

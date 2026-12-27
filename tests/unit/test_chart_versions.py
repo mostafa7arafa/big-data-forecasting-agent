@@ -1432,6 +1432,46 @@ def test_select_reads_kind_title_from_chart_store():
     assert response.artifact["kind"] == "line"
 
 
+def test_undo_is_one_step_before_the_selected_version():
+    """After a clicked undo the agent picked the selected version again and said "Undone"."""
+    service = registry.get_service("events", None)
+    handle = service.query_metrics(
+        MetricQuery(metrics=["event_count"], grain="month")
+    ).handle_id
+    charts = [_save_chart(service, handle, f"Step {n}") for n in (1, 2, 3)]
+    root = charts[0].chart_id
+    store, thread_id = InMemoryStore(), "t-undo"
+    namespace = ("charts", thread_id)
+    for n, chart in enumerate(charts):
+        _put_version(
+            store, namespace, root, chart.chart_id,
+            created_at=f"2026-12-27T01:00:0{n}.000Z", kind="line", title="x",
+        )
+
+    def note_line(selected):
+        _put_selected(store, namespace, root, charts[selected - 1].chart_id)
+        model = ScriptedModel(script=[answer_turn("Ready.", [])])
+        _graph_run(model, store, f"{thread_id}", [HumanMessage("undo")])
+        text = _note_messages(model.seen[0])[0].content
+        return next(line for line in text.splitlines() if line.startswith("- root "))
+
+    assert "to undo: version=1)" in note_line(2)
+    assert "nothing to undo" in note_line(1)
+
+    def select(version):
+        return _invoke_async(
+            select_chart_version, {"chart_id": root, "version": version},
+            store=store, thread_id=thread_id,
+        ).content
+
+    _put_selected(store, namespace, root, charts[2].chart_id)
+    assert "already selected" not in select(2)
+    again = select(2)
+    assert "already selected" in again and "select version 1" in again
+    assert "already selected" not in select(1)
+    assert "To undo" not in select(1)
+
+
 def test_select_refuses_other_segment_and_missing_store():
     other_cutoff = date(2024, 2, 1)
     other = registry.get_service("events", other_cutoff)
