@@ -1,5 +1,6 @@
 // Chart payload contract (version 1), mirroring src/analyst/charts/payload.py.
 // Pure TypeScript; the fixtures in tests/fixtures/charts/*.json are the source of truth.
+import type { ThemeName } from "../composables/useTheme";
 
 export class PayloadError extends Error {
   constructor(message: string) {
@@ -37,6 +38,10 @@ export type LineData = { series: { name: string; x: string[]; y: Num[] }[] };
 export type ScatterData =
   | { mode: "points"; x: Num[]; y: Num[]; color: unknown[] | null }
   | { mode: "density"; x_edges: Num[]; y_edges: Num[]; counts: number[][] };
+export type CustomData = {
+  views: Record<ThemeName, object>;
+  datasets: Record<string, Record<string, unknown>[]>;
+};
 
 export type ChartBase = {
   version: 1;
@@ -79,6 +84,7 @@ export type ChartPayload = ChartBase &
           y_range: [number, number];
         };
       }
+    | { kind: "custom"; data: CustomData }
   );
 
 export type ChartKind = ChartPayload["kind"];
@@ -117,7 +123,14 @@ const REQUIRED: Record<string, string[]> = {
   scatter: [],
   kpi: [],
   small_multiples: ["facets"],
+  custom: [],
 };
+
+const isCustomViews = (v: unknown): v is Record<ThemeName, object> =>
+  isObj(v) && isObj(v.light) && isObj(v.night);
+
+const isCustomDatasets = (v: unknown): v is Record<string, Record<string, unknown>[]> =>
+  isObj(v) && Object.values(v).every((rows) => Array.isArray(rows));
 
 export function parsePayload(json: unknown): ChartPayload {
   if (!isObj(json)) throw new PayloadError("chart payload is not an object");
@@ -131,6 +144,12 @@ export function parsePayload(json: unknown): ChartPayload {
     if (mode === "points") needArrays(json.data, kind, ["x", "y"]);
     else if (mode === "density") needArrays(json.data, kind, ["x_edges", "y_edges", "counts"]);
     else throw new PayloadError(`scatter payload has unknown mode ${String(mode)}`);
+  }
+  if (kind === "custom") {
+    if (!isCustomViews(json.data.views))
+      throw new PayloadError("custom payload needs data.views.light and data.views.night objects");
+    if (!isCustomDatasets(json.data.datasets))
+      throw new PayloadError("custom payload needs data.datasets as an object of arrays");
   }
   const ds = json.downsampled;
   const downsampled =

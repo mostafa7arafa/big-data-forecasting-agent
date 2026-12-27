@@ -15,6 +15,7 @@ const KINDS = [
   "line", "area", "forecast_fan", "bar", "heatmap", "map",
   "histogram", "box", "scatter", "kpi", "small_multiples",
 ] as const;
+const CUSTOM = ["custom", "custom_facet", "custom_scatter"] as const;
 const THEMES = ["light", "night"] as const;
 
 // Illustrative polygons for the map fixture. Rings are clockwise (d3-geo): the
@@ -105,6 +106,12 @@ const views = computed(() => {
         <div class="lab-charts__frame" data-kind="state_downsampled">
           <span class="lab-charts__kind">downsampled</span>
           <ChartCard :payload="views.downsampled" />
+        </div>
+
+        <h2 class="lab-charts__theme">Custom</h2>
+        <div v-for="k in CUSTOM" :key="k" class="lab-charts__frame" :data-kind="k">
+          <span class="lab-charts__kind">{{ k }}</span>
+          <ChartCard :payload="views.fixtures[k]" />
         </div>
       </section>
     </div>

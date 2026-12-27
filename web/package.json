@@ -21,6 +21,9 @@
     "markdown-it": "14.3.3",
     "nuxt": "4.6.3",
     "uplot": "1.6.32",
+    "vega": "6.2.0",
+    "vega-interpreter": "2.2.1",
+    "vega-lite": "6.4.1",
     "vue": "3.5.44",
     "vue-router": "5.4.0"
   },

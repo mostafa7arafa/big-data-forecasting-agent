@@ -434,6 +434,142 @@ def _check_sort_warnings(vl_spec: dict[str, Any], vg_spec: dict[str, Any]) -> li
     return warnings
 
 
+
+_QUANTITATIVE_SCALE_TYPES = frozenset({"linear", "log", "pow", "sqrt", "symlog"})
+_AXIS_ORIENT_CHANNELS = {"bottom": "x", "top": "x", "left": "y", "right": "y"}
+
+
+def _collect_scale_types_and_axes(
+    node: Any, scale_types: dict[str, str], axes: list[dict[str, Any]]
+) -> None:
+    if isinstance(node, dict):
+        scales = node.get("scales")
+        if isinstance(scales, list):
+            for scale in scales:
+                if not isinstance(scale, dict):
+                    continue
+                name = scale.get("name")
+                if not isinstance(name, str):
+                    continue
+                scale_type = scale.get("type")
+                scale_types[name] = scale_type if isinstance(scale_type, str) else "linear"
+        axis_list = node.get("axes")
+        if isinstance(axis_list, list):
+            axes.extend(axis for axis in axis_list if isinstance(axis, dict))
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                _collect_scale_types_and_axes(value, scale_types, axes)
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                _collect_scale_types_and_axes(item, scale_types, axes)
+
+
+def _axis_group_orient(node: Any) -> str | None:
+    if isinstance(node, dict):
+        orient = node.get("orient")
+        if isinstance(orient, str) and orient in _AXIS_ORIENT_CHANNELS:
+            return orient
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                found = _axis_group_orient(value)
+                if found is not None:
+                    return found
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                found = _axis_group_orient(item)
+                if found is not None:
+                    return found
+    return None
+
+
+def _axis_part_texts(node: Any, role: str) -> list[str]:
+    texts: list[str] = []
+    if isinstance(node, dict):
+        if node.get("role") == role:
+            for item in node.get("items") or []:
+                if isinstance(item, dict) and item.get("text") is not None:
+                    texts.append(str(item["text"]))
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                texts.extend(_axis_part_texts(value, role))
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                texts.extend(_axis_part_texts(item, role))
+    return texts
+
+
+def _iter_sg_axis_groups(node: Any) -> list[dict[str, Any]]:
+    groups: list[dict[str, Any]] = []
+    if isinstance(node, dict):
+        if node.get("role") == "axis":
+            groups.append(node)
+        for value in node.values():
+            if isinstance(value, (dict, list)):
+                groups.extend(_iter_sg_axis_groups(value))
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                groups.extend(_iter_sg_axis_groups(item))
+    return groups
+
+
+def _check_axis_label_repeats(sg: dict[str, Any], vg_spec: dict[str, Any]) -> list[str]:
+    """Warn when a quantitative axis prints the same tick label twice in a row."""
+    scale_types: dict[str, str] = {}
+    axes: list[dict[str, Any]] = []
+    _collect_scale_types_and_axes(vg_spec, scale_types, axes)
+
+    # Map (channel, title) to the scale types of the compiled axes that draw labels.
+    spec_axes: dict[tuple[str, str | None], set[str]] = {}
+    for axis in axes:
+        if axis.get("labels") is False:
+            continue
+        orient = axis.get("orient")
+        if not isinstance(orient, str) or orient not in _AXIS_ORIENT_CHANNELS:
+            continue
+        scale_name = axis.get("scale")
+        if not isinstance(scale_name, str):
+            continue
+        scale_type = scale_types.get(scale_name, "linear")
+        title_obj = axis.get("title")
+        title = title_obj if isinstance(title_obj, str) and title_obj != "" else None
+        key = (_AXIS_ORIENT_CHANNELS[orient], title)
+        spec_axes.setdefault(key, set()).add(scale_type)
+
+    warnings: list[str] = []
+    axes_by_channel: dict[str, set[str]] = {}
+    for (channel, _title), types in spec_axes.items():
+        axes_by_channel.setdefault(channel, set()).update(types)
+
+    for group in _iter_sg_axis_groups(sg):
+        orient = _axis_group_orient(group)
+        if orient is None:
+            continue
+        channel = _AXIS_ORIENT_CHANNELS[orient]
+        labels = [text for text in _axis_part_texts(group, "axis-label") if text != ""]
+        if len(labels) < 2:
+            continue
+        title_parts = _axis_part_texts(group, "axis-title")
+        title = " ".join(title_parts).strip() or None
+        types = spec_axes.get((channel, title))
+        if types is None:
+            # A title may be formatted differently in the scene; accept only an
+            # unambiguous channel whose axes are all quantitative.
+            channel_types = axes_by_channel.get(channel, set())
+            if len(channel_types) != 1:
+                continue
+            types = channel_types
+        if not types or not all(st in _QUANTITATIVE_SCALE_TYPES for st in types):
+            continue
+        if any(a == b for a, b in pairwise(labels)):
+            message = f"{channel}: the tick format repeats labels; use a finer format or tickMinStep"
+            if message not in warnings:
+                warnings.append(message)
+    return warnings
+
 def main() -> int:
     # First, before any limit: a crash here must not be recorded as a desktop crash notice.
     _make_undumpable()
@@ -466,6 +602,7 @@ def main() -> int:
             )
         _check_scenegraph_colors(sg, allow_predicted=allow_predicted)
         warnings.extend(_check_scenegraph_data(sg, vg_spec))
+        warnings.extend(_check_axis_label_repeats(sg, vg_spec))
         for msg in warnings:
             sys.stderr.write(f"WARNING: {msg}\n")
         if w > 0 and h > 0:

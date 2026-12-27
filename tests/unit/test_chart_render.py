@@ -2210,3 +2210,131 @@ def test_render_custom_passes_colour_counts_to_theme(tmp_path, monkeypatch):
     render_custom(chart, store)
     rng = captured["spec"]["encoding"]["color"]["scale"]["range"]
     assert len(rng) == 3, rng
+
+
+# --- F4: repeated tick labels on a quantitative axis ---
+
+
+def _axis_warning_vl(axis: dict | None, *, x_type: str = "quantitative", x_values: list[dict] | None = None, width: int = 480) -> dict:
+    rows = x_values or [{"x": i / 2, "y": i} for i in range(10)]
+    x: dict = {"field": "x", "type": x_type, "title": "X"}
+    if axis is not None:
+        x["axis"] = axis
+    return {
+        "$schema": "https://vega.github.io/schema/vega-lite/v6.json",
+        "width": width,
+        "height": 200,
+        "data": {"values": rows},
+        "mark": "point",
+        "encoding": {
+            "x": x,
+            "y": {"field": "y", "type": "quantitative", "title": "Y"},
+        },
+    }
+
+
+def _axis_warnings_for_vl(vl_spec: dict) -> list[str]:
+    import vl_convert as vlc
+
+    from analyst.charts._render_worker import _check_axis_label_repeats
+
+    vg = vlc.vegalite_to_vega(vl_spec, vl_version="6.4")
+    sg = vlc.vega_to_scenegraph(vg, allowed_base_urls=[])
+    return _check_axis_label_repeats(sg, vg)
+
+
+def test_axis_repeat_warning_for_integer_format_with_half_steps():
+    warnings = _axis_warnings_for_vl(_axis_warning_vl({"format": "d", "tickMinStep": 0.5}))
+    assert warnings == ["x: the tick format repeats labels; use a finer format or tickMinStep"]
+
+
+@pytest.mark.parametrize("fmt", [".0s", ",.0s"])
+def test_axis_repeat_warning_for_si_formats_that_repeat(fmt):
+    warnings = _axis_warnings_for_vl(_axis_warning_vl({"format": fmt}))
+    assert warnings == ["x: the tick format repeats labels; use a finer format or tickMinStep"]
+
+
+def test_axis_repeat_warning_silent_with_tick_min_step_one():
+    warnings = _axis_warnings_for_vl(_axis_warning_vl({"format": ",.0f", "tickMinStep": 1}))
+    assert warnings == []
+
+
+def test_axis_repeat_warning_silent_for_normal_axis():
+    assert _axis_warnings_for_vl(_axis_warning_vl(None)) == []
+    assert _axis_warnings_for_vl(_axis_warning_vl({"format": ",.1f", "tickCount": 8})) == []
+
+
+def test_axis_repeat_warning_skips_time_axis_with_repeated_year_labels():
+    dates = [{"x": f"2024-0{m}-01", "y": m} for m in range(1, 5)]
+    warnings = _axis_warnings_for_vl(
+        _axis_warning_vl({"format": "%Y"}, x_type="temporal", x_values=dates)
+    )
+    assert warnings == []
+
+
+def test_axis_repeat_warning_skips_band_point_and_unlabelled_axes():
+    from analyst.charts._render_worker import _check_axis_label_repeats
+
+    def synthetic_sg(labels: list[str]) -> dict:
+        return {
+            "scenegraph": {
+                "items": [
+                    {
+                        "items": [
+                            {
+                                "role": "axis",
+                                "items": [
+                                    {
+                                        "orient": "bottom",
+                                        "items": [
+                                            {"role": "axis-title", "items": [{"text": "X"}]},
+                                            {"role": "axis-label", "items": [{"text": t} for t in labels]},
+                                        ],
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                ]
+            }
+        }
+
+    for scale_type in ("band", "point", "time", "utc", "ordinal"):
+        vg = {
+            "scales": [{"name": "x", "type": scale_type}],
+            "axes": [{"scale": "x", "orient": "bottom", "title": "X"}],
+        }
+        assert _check_axis_label_repeats(synthetic_sg(["1", "1"]), vg) == [], scale_type
+
+    unlabelled = {
+        "scales": [{"name": "x", "type": "linear"}],
+        "axes": [{"scale": "x", "orient": "bottom", "title": "X", "labels": False}],
+    }
+    assert _check_axis_label_repeats(synthetic_sg(["1", "1"]), unlabelled) == []
+    assert _check_axis_label_repeats({"scenegraph": {"items": []}}, unlabelled) == []
+
+
+def test_axis_repeat_warning_reaches_rendered_chart_warnings(tmp_path):
+    store = ResultStore(tmp_path)
+    h = _save(store, pa.table({"x": [i / 2 for i in range(10)], "y": [float(i) for i in range(10)]}), tag="repeat")
+    spec = CustomChart(
+        title="Repeated ticks",
+        data={"m": h},
+        vega={
+            "width": 480,
+            "height": 200,
+            "data": {"name": "m"},
+            "mark": "point",
+            "encoding": {
+                "x": {
+                    "field": "x",
+                    "type": "quantitative",
+                    "title": "X",
+                    "axis": {"format": "d", "tickMinStep": 0.5},
+                },
+                "y": {"field": "y", "type": "quantitative", "title": "Y"},
+            },
+        },
+    )
+    rendered = render_custom(spec, store)
+    assert "x: the tick format repeats labels; use a finer format or tickMinStep" in rendered.warnings

@@ -121,7 +121,27 @@ Two more runs, each with the 25-bar chart and "the 12 busiest zones as horizonta
 - A date copied without a type draws; `tickCount` takes interval names on a time axis; sorting by a count needs no field; `width: "container"` is refused at once.
 - An untraced claim value that is a count from the question gets a message that says so. What the check accepts is unchanged.
 
+## Rulings from Task 7: custom charts in the browser
+
+- **V1-R35: the browser trusts no stored chart.** The server validates every spec, and the renderer still draws through Vega's expression interpreter (no `unsafe-eval` needed), with a loader that refuses every request, tooltips as text, and a refusal of any compiled spec that binds an input or names a page element. The review found that such a binding could replace part of the page outside the card.
+- **V1-R36: an error after the first draw, such as in a hover handler, becomes the card's error state,** once. A theme change tries again; a second failure does not loop.
+- **V1-R37: Vega loads only when a custom chart is on the page.** 841 kB raw, 287 kB gzip in five lazy chunks. A page without one fetches none of them (tested).
+- **V1-R38: the agent is warned when a number axis prints the same label twice in a row,** read from the drawn chart, not guessed from the format.
+- **V1-R39: `Custom.vue` takes the title (the canvas's accessible name) and emits `error`;** the plan named only `data` and `drawn`. Reduced motion needs no more than CSS, because the allowed specs have no timed changes.
+
+- **V1-R40: a custom chart's canvas switches the page's equal-width digits off.** Vega measures text on a canvas outside the page, so the drawn numbers came out wider than planned (61 px for 52) and ran into the axis title. Found by asking a real question in the dashboard; the made-up fixtures have no long numbers.
+
+### Live check of Task 7 (2026-12-27)
+
+"Draw monthly trips in 2025 as bars with a 3-month rolling average line on top, and mark the peak month" in the dashboard: verified answer, chart drawn in both themes, no console errors, 40 s, $0.004. Two `draw_chart` calls were refused before the third drew.
+
+### Known limits from Task 7
+
+- The largest allowed chart (4,000 x 4,000) at pixel ratio 2 takes about 256 MB for one canvas; freezing it blocked the page for 239 ms. Browsers with a smaller canvas limit were not tested.
+- A chart wider than its card scrolls sideways inside the card.
+
 ## Open items
 
+- From the live check of Task 7, for the owner's review: monthly bars on a time axis come out very thin (a time unit with a band would widen them), and a custom chart has a hover box only when the agent asks for one.
 - Five or six ordered values are hard to tell apart as lines. For the owner's review.
 - "168 points" in a question does not exempt 168 in the answer's prose, unlike "25 zones". Older than V1; look at it before the eval of Task 10.

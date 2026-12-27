@@ -104,6 +104,27 @@ test("lab pages render with NUXT_PUBLIC_LAB=1", async ({ page }) => {
   await expect(page.getByTestId("lab-disabled")).toHaveCount(0);
 });
 
+test("a page without custom charts fetches no Vega chunk", async ({ page }) => {
+  await page.goto("/lab/chat?case=formatted&theme=light");
+  await expect(page.getByTestId("lab-chat-frame")).toBeVisible();
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  const scripts = await page.evaluate(async () => {
+    const urls = performance
+      .getEntriesByType("resource")
+      .map((e) => e.name)
+      .filter((u) => /\.js(?:\?|$)/.test(u));
+    const hits: string[] = [];
+    for (const url of urls) {
+      const text = await (await fetch(url)).text();
+      // Vega's canvas renderer lives in the lazily imported Vega chunk only.
+      if (text.includes("CanvasRenderer")) hits.push(url);
+    }
+    return { count: urls.length, hits };
+  });
+  expect(scripts.count).toBeGreaterThan(0);
+  expect(scripts.hits).toEqual([]);
+});
+
 test("lab pages are disabled without NUXT_PUBLIC_LAB", async ({ page }) => {
   await page.goto(`${LAB_OFF_URL}/lab/perf?points=1000`);
   await expect(page.getByTestId("lab-disabled")).toContainText("Lab disabled");

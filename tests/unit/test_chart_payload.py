@@ -369,6 +369,20 @@ def test_no_nan_in_json(store):
     json.dumps(p, allow_nan=False)
 
 
+def test_custom_payload_fixtures_match_code(tmp_path):
+    from tests.unit.custom_chart_fixtures import build_custom_fixture_texts
+
+    store = ResultStore(tmp_path / "custom_g")
+    texts = build_custom_fixture_texts(store)
+    assert sorted(texts) == ["custom", "custom_facet", "custom_scatter"]
+    for name, text in texts.items():
+        path = FIXTURES / f"{name}.json"
+        if os.environ.get("UPDATE_FIXTURES"):
+            path.write_text(text, encoding="utf-8")
+        assert path.is_file(), name
+        assert path.read_text(encoding="utf-8") == text, name
+
+
 def test_payloads_match_golden_fixtures(tmp_path):
     store = ResultStore(tmp_path / "g")
     ds = pd.date_range("2024-01-01", periods=6, freq="D")
