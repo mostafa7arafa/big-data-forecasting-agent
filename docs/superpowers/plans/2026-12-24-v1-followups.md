@@ -159,6 +159,33 @@ Two more runs, each with the 25-bar chart and "the 12 busiest zones as horizonta
 - Sixty columns by 50,000 rows: longest frame 27 ms while scrolling; a new page of 1,000 rows costs about 50 ms for the widths (2 to 5 columns: a few ms).
 - The fan's pan-and-zoom budget (50 fps) fails while the laptop runs on battery at about 1.4 GHz, equally with and without the tables (three runs each). On mains power all eight speed tests pass, the fan at 60 fps.
 
+## Rulings from Task 9: versions, undo, switch and download
+
+- **V1-R46: the agent is told the selected version for the whole turn.** The spec wants the agent to change the version the user selected. V1-R24's note was sent only with a turn's first model call and was gone when the model drew. The note now stays behind the same message with the same text for all calls of the turn, on the request only, never in the state. It names the version's place ("version 1 of 3 (the user went back to it)"), its id and a custom chart's marks. This replaces the part of V1-R24 that sent no note after tool results; the fixed place should also suit the prompt cache (reasoned, not measured).
+- **V1-R47: a chart over the data of a chart the user sees, sent without `revises`, is asked back.** Models leave the field out and the user gets a second chart. Both can be meant, so the repeated call passes. Only charts that stood there at the turn's first model call count. A table of a chart, a chart of a table and a custom chart beside a fan are not asked about. A required field was tried first: one replay repeated the same mistake until it gave up.
+- **V1-R48: the newest answer with a chart shows the selected version; earlier answers keep theirs** with a plain tag and the download.
+- **V1-R49: writes to one chart's history go out one at a time, in order.** A click overtaken before it was sent is skipped; after a failure the card shows what the Store holds. While the list is unknown (first read, or a failed read) version, undo and type are off and "Try again" is offered, because a switch would start a second history.
+- **V1-R50: the PNG is composed from the card**: title, handle, plot, legend, notes, at 2x, in the current theme and zoom, at most 8,000 px a side and 32 million pixels.
+
+### Live check of Task 9 (2026-12-27)
+
+A line chart, revised to bars by the agent, switched to a table, two quick undos, a pick from the menu, a reload: the card and the Store agreed after each step that was compared. The PNG was right and the controls were off during a run. Then "Mark the peak hour with a label" with version 1 selected changed the newest version instead: V1-R46 and V1-R47. The same follow-up replayed with GPT-6 Luna:
+
+| | ends as a new version of the selected chart | keeps the line form |
+|---|---|---|
+| before | 0 of 4 | 0 of 4 |
+| note for the whole turn, ask-back, marks | 14 of 14 | 12 of 14 |
+| final wording (after the review) | 8 of 8 | 7 of 8 |
+
+Asked for a separate second chart, it made one in 4 of 4 with the final wording. "Show me the rows" gave a table in 4 of 4, in 3 of them as the chart's next version. These are small samples of one model and one conversation.
+
+### Known limits from Task 9
+
+- Line, area, forecast and scatter charts are enlarged, not redrawn, in the PNG on a screen with a pixel ratio below 2: uPlot offers no supported way to draw at another ratio.
+- A server restart in the middle of a turn loses the note until the user writes again.
+- Zoomed in, a forecast can leave the plot at the top: the height seems to follow the points in view (from reading the code; sparse data shows it most). Older than V1.
+- A heatmap with 24 columns has overlapping labels along the bottom. Older than V1.
+
 ## Open items
 
 - For the owner's review: averages in a table show up to six decimals, a different number in each row (30.58519 above 30.914222).
