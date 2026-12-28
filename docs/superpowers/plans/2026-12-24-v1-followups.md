@@ -201,6 +201,9 @@ Asked for a separate second chart, it made one in 4 of 4 with the final wording.
 | V1, round 1 | 50 | 50 | $0.00159 | +4.6% |
 | V1, round 2 (with R52 and R53) | 53 | 51 | $0.00153 | +0.7% |
 | V1, round 3 (with the first round of final fixes) | 51 | 49 | $0.00158 | +3.8% |
+| V1, round 4 (with both rounds of final fixes) | 51 | 50 | $0.00164 | +7.4% |
+
+Without the questions answered with a custom chart (a008 in rounds 1, 3 and 4, a038 in rounds 3 and 4) the cost is +4.2%, +0.7%, +1.2% and +3.5%, together +2.4%.
 
 These are single rounds, so a difference of one or two rows is noise. No answer of round 2 has a custom chart. Rows that changed against the version before V1:
 
@@ -213,7 +216,9 @@ These are single rounds, so a difference of one or two rows is noise. No answer 
 
 - a031 (round 3): explained its method with "because"; 4 of 4 on a repeat. a038 (round 3): a right forecast drawn as a custom chart, not the fan; 3 of 4 on a repeat.
 
-**Chart questions: 7 of 8, then 8 of 8** with the first round of final fixes. In the first run v003 fails because the agent drew the two indexed measures and the baseline as a built-in line chart. The picture is right; the row demands a custom chart. The score stays as it is, because the row was fixed before the run. The five custom pictures show what was asked. In v001 the rolling average has no legend: only the title names it.
+- Round 4 missed a008, a019, a038, a044, and did not ask on the vague a060 and a061.
+
+**Chart questions: 7 of 8, then 8 of 8 twice** with the final fixes. In the first run v003 fails because the agent drew the two indexed measures and the baseline as a built-in line chart. The picture is right; the row demands a custom chart. The score stays as it is, because the row was fixed before the run. The five custom pictures show what was asked. In v001 the rolling average has no legend: only the title names it.
 
 ### Live acceptance (2026-12-28, in the dashboard, GPT-6 Luna)
 
@@ -232,14 +237,16 @@ These are single rounds, so a difference of one or two rows is noise. No answer 
 
 ## Final review (2026-12-28)
 
-An opus review of the whole branch: nothing critical, no way past the cutoff, 13 unsafe specs refused. Three important findings and five minor ones, fixed in two rounds with one re-review between them. The second round was checked with the reviewer's own probes, the full suite and by reading; it had no further independent review and no live round.
+An opus review of the whole branch: nothing critical, no way past the cutoff, 13 unsafe specs refused. Three important findings and five minor ones, fixed in two rounds with one re-review between them. The second round had its own review and live round (round 4 above); that review led to V1-R60.
 
 - **V1-R56: a table never takes the place of a chart made or brought back in the same answer**, also when the same table was a version of that chart before. Two cards of one chart show their own versions, without live controls.
 - **V1-R57: forecast values never look measured.** `draw_chart` refuses the colour `measured` on a forecast handle and warns when `predicted` is missing. Every chart or table with a forecast handle, except the fan, says "Forecast values, not measured." or "Includes forecast values, not measured."
 - **V1-R58: figures in the titles of tables and built-in charts are checked** like those of custom charts: against the rows, the query's own dates and filter values, and the usual wording (dates, years, "Top 10", "7-day"). Above the custom row limit only the card is read. All 62 titles of the saved runs pass.
 - **V1-R59: window work behind a brush is capped** at 150,000 (rows x ops x frame), about 100 ms in Node.
+- **V1-R60: a title names only days that have data.** `query_metrics` and `run_sql` store the first and last visible day (`data_range`); dates from the query's range, filters or SQL are moved into it. Before, "January 1 to December 31, 2024" passed with data to January 20. Results saved before this change are not limited. With a cutoff before all data, `run_sql` now always gives a clear error.
+- **V1-R61: `draw_chart` tells the agent to show a forecast with `forecast_fan`.** a038 was drawn as a custom chart in 3 of 8 tries before, 0 of 8 after. Repeats of chart questions after the change: v001 3 of 3, v006 2 of 3 (one answer added a table to the two right charts).
 
-Known limits: a title is refused for clock times ("5 pm to 8 pm"), a day range without a year and "80–95%"; figures in words are not checked; forecast values copied through `run_python` count as computed values; a chart over a hand-written `run_sql` query doesn't say so on the card. The agent sometimes draws a forecast as a custom chart instead of the fan.
+Known limits: a title is refused for clock times ("5 pm to 8 pm"), a day range without a year and "80–95%"; figures in words are not checked; forecast values copied through `run_python` count as computed values; a chart over a hand-written `run_sql` query doesn't say so on the card. An invented percentage passes when a number in the query's filter happens to match it; the same evidence also counts for text, rules and filters inside a custom chart. SQL numbers written as `1e5`, `.5` or `100_000` are misread, and nested SQL comments count as SQL.
 
 ## Open items
 

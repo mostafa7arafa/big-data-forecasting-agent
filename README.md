@@ -212,9 +212,9 @@ By the strict rule, the last of the three runs is no better than before the harn
 
 ### 5. Charts the agent draws
 
-Eight questions that need more than a ready-made chart: a rolling average, a marked peak, an average line, small panels with a shared marker, a table that stays a table. Two rounds on 2026-12-28 with `gpt-6-luna`: **7 and 8 of 8** pass. The checks read the chart's structure (marks, columns, panels), not its looks. The one miss is a correct picture drawn with a built-in chart where the test wants a custom one; the score stays, because the test was fixed before the run.
+Eight questions that need more than a ready-made chart: a rolling average, a marked peak, an average line, small panels with a shared marker, a table that stays a table. Three rounds on 2026-12-28 with `gpt-6-luna`: **7, 8 and 8 of 8** pass. The checks read the chart's structure (marks, columns, panels), not its looks. The one miss is a correct picture drawn with a built-in chart where the test wants a custom one; the score stays, because the test was fixed before the run.
 
-The 55 questions above, on the same day: 51 correct before this feature (one round), 50, 53 and 51 after it. In each of the last two rounds, two answers count only because the test now also reads figures in a shown table. Cost per question rose by 4.6%, 0.7% and 3.8%. [Details and every changed row](docs/superpowers/plans/2026-12-24-v1-followups.md).
+The 55 questions above, on the same day: 51 correct before this feature (one round), 50, 53, 51 and 51 after it. In the last three rounds, two, two and one of these count only because the test now also reads figures in a shown table. Cost per question rose by 4.6%, 0.7%, 3.8% and 7.4%; leaving out the questions answered with a custom chart, by 2.4% on average. [Details and every changed row](docs/superpowers/plans/2026-12-24-v1-followups.md).
 
 <p align="center">
   <img alt="A line chart of the average fare by pickup hour in 2025, with the peak marked: 05:00, $26.02." src="docs/assets/custom-chart-peak.png" width="70%">
