@@ -1683,6 +1683,20 @@ def _extract_sql_predicates(
                 all_nums.append(val)
 
 
+def _clamp_to_data_range(
+    card: SummaryCard, dates: list[tuple[int, int, int]]
+) -> list[tuple[int, int, int]]:
+    """Move dates of a query to the days that have data: a requested range proves nothing."""
+    bounds = card.meta.get("data_range")
+    if not (isinstance(bounds, (list, tuple)) and len(bounds) == 2):
+        return dates
+    parsed = [parse_text_date_value(b) if isinstance(b, str) else None for b in bounds]
+    if parsed[0] is None or parsed[1] is None:
+        return dates
+    lo, hi = parsed[0][0], parsed[1][0]
+    return [min(max(d, lo), hi) for d in dates]
+
+
 def _extract_card_query_evidence(
     card: SummaryCard,
     store: ResultStore,
@@ -1713,6 +1727,7 @@ def _extract_card_query_evidence(
                 seen_handles=seen_handles,
             )
 
+    query_dates: list[tuple[int, int, int]] = []
     query = card.meta.get("query")
     if isinstance(query, Mapping):
         time_range = query.get("time_range")
@@ -1721,11 +1736,11 @@ def _extract_card_query_evidence(
             if isinstance(lo_raw, str):
                 lo_p = parse_text_date_value(lo_raw.strip())
                 if lo_p is not None:
-                    _add_ymd(lo_p[0], dates)
+                    _add_ymd(lo_p[0], query_dates)
             if isinstance(hi_raw, str):
                 hi_p = parse_text_date_value(hi_raw.strip())
                 if hi_p is not None:
-                    _add_ymd(hi_p[0], dates, exclusive_end=True)
+                    _add_ymd(hi_p[0], query_dates, exclusive_end=True)
         filters = query.get("filters")
         if isinstance(filters, list):
             for flt in filters:
@@ -1748,14 +1763,16 @@ def _extract_card_query_evidence(
                             continue
                         parsed = parse_text_date_value(s)
                         if parsed is not None:
-                            _add_ymd(parsed[0], dates)
-                            text_date_cells.add(s)
+                            _add_ymd(parsed[0], query_dates)
+                            if _clamp_to_data_range(card, [parsed[0]]) == [parsed[0]]:
+                                text_date_cells.add(s)
                         if len(s) <= 64:
                             str_tokens.add(s)
                             str_tokens.update(tok for tok in s.split() if len(tok) <= 64)
 
     if card.produced_by == "run_sql" and isinstance(card.source, str):
-        _extract_sql_predicates(card.source, all_nums, dates)
+        _extract_sql_predicates(card.source, all_nums, query_dates)
+    dates.extend(_clamp_to_data_range(card, query_dates))
 
 
 def _extract_card_dates_and_levels(

@@ -133,9 +133,11 @@ def draw_chart(
 ) -> Result:
     """Draw a custom Vega-Lite 6 chart over named result handles. `data` maps
     1-6 short names to result handle ids and `spec` is the Vega-Lite JSON over
-    those names. Prefer a built-in `make_chart` kind when one fits. Set
-    `revises` to the selected version's chart id to change a chart or add to it;
-    leave it out only for a separate chart. Returns a chart id and any warnings."""
+    those names. Prefer a built-in `make_chart` kind when one fits; show a
+    forecast with its `forecast_fan` (in `small_multiples` for several series)
+    and use this only for a chart beside it. Set `revises` to the selected
+    version's chart id to change a chart or add to it; leave it out only for a
+    separate chart. Returns a chart id and any warnings."""
 
     def body() -> Result:
         service = service_for(runtime)

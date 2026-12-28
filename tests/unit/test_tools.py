@@ -563,3 +563,37 @@ def test_title_traces_query_time_range_filters_and_card_first_speed(tmp_path):
     assert small_h not in loads
     check_title_against_handles("Middle value 333", [small_h], st)
     assert small_h in loads
+
+
+@pytest.mark.parametrize("cutoff_day, last", [(20, "2024-01-20"), (None, "2024-02-29")])
+def test_title_dates_from_a_query_stop_at_the_covered_data(cutoff_day, last):
+    """A requested range or an open SQL bound is no evidence for days without data."""
+    from datetime import date
+
+    from analyst.charts.custom import check_title_against_handles
+    from analyst.data import registry
+    from analyst.errors import InvalidRequestError
+    from analyst.semantic.compiler import MetricQuery
+
+    cutoff = date(2024, 1, cutoff_day) if cutoff_day else None
+    service = registry.get_service("events", cutoff)
+    wide = (date(2023, 1, 1), date(2025, 1, 1))
+    daily = service.query_metrics(
+        MetricQuery(metrics=["event_count"], grain="day", time_range=wide)
+    )
+    total = service.query_metrics(MetricQuery(metrics=["event_count"], time_range=wide))
+    sql = service.run_sql(
+        "SELECT count(*) AS n FROM events WHERE ts >= DATE '2020-01-01' AND ts < DATE '2099-01-01'"
+    )
+    for card in (daily, total, sql):
+        assert card.meta["data_range"] == ["2024-01-01", last]
+        check_title_against_handles(f"Events, 2024-01-01 to {last}", [card.handle_id], service.store)
+        for title in (
+            "Events, January 1 to December 31, 2024",
+            "Events, 2024-01-01 to 2024-12-31",
+            "Events to 2098-12-31",
+            "Events from 2023-01-01",
+            "Events from 2020-01-01",
+        ):
+            with pytest.raises(InvalidRequestError):
+                check_title_against_handles(title, [card.handle_id], service.store)

@@ -135,6 +135,7 @@ class DataService:
         meta: dict = {
             "query": q_resolved.model_dump(mode="json"),
             "cutoff": self.engine.cutoff.isoformat() if self.engine.cutoff else None,
+            "data_range": _data_range(cov),
             **extra_meta,
         }
         return self.store.save(
@@ -159,6 +160,7 @@ class DataService:
             governed=False,
             elapsed_s=elapsed_s,
             notes=[note] if note else [],
+            meta={"data_range": _data_range(self.engine.coverage())},
         )
 
     def describe(self, target: str) -> str:
@@ -659,6 +661,11 @@ def _headline_ids(
     # A degenerate total (all zero/negative) cannot rank ids; keep every id.
     wanted = headline.index if not headline.empty else totals.index
     return [str(uid) for uid in wanted]
+
+
+def _data_range(cov: Coverage) -> list[str]:
+    """First and last visible day: titles may not name days outside it."""
+    return [cov.start.date().isoformat(), cov.end.date().isoformat()]
 
 
 def _coverage_notes(

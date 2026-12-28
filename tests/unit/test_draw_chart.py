@@ -1273,3 +1273,11 @@ def test_revise_keeps_lineage():
 
 def test_limit_constant():
     assert MAX_DRAWS == 3
+
+
+def test_the_tool_says_a_forecast_is_a_fan():
+    """Without it the agent drew 3 of 8 forecasts as a custom chart without history."""
+    from analyst.tools.draw_chart import draw_chart
+
+    text = " ".join(draw_chart.description.split())
+    assert "show a forecast with its `forecast_fan`" in text
