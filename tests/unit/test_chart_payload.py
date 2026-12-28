@@ -1391,3 +1391,86 @@ def test_bin_step_colour_count_and_range_use_data_extent(store):
         range_ = views[theme_name]["encoding"]["color"]["scale"]["range"]
         ordinal = theme_config(theme_name)["range"]["ordinal"]
         assert range_ == _spread_ordinal_colors(ordinal, 3), (theme_name, range_)
+
+
+def test_forecast_note_on_non_fan_payloads_and_not_fan(store):
+    from analyst.charts._inner import InnerFan, InnerLine
+    from analyst.charts.custom import CustomChart
+    from analyst.charts.spec import TableChart
+
+    note = "Forecast values, not measured."
+    fh = _forecast_pair(store)
+    hist = _save(
+        store,
+        pa.table({"ds": pd.date_range("2024-01-01", periods=3, freq="MS"), "v": [1.0, 2.0, 3.0]}),
+        tag="plain_hist",
+    )
+
+    # Non-fan charts and tables over a forecast handle carry the note.
+    for spec in (
+        LineChart(title="Forecast line", handle=fh, x="ds", y="yhat", series="unique_id"),
+        BarChart(title="Forecast bar", handle=fh, category="ds", value="yhat"),
+        TableChart(title="Forecast table", handle=fh),
+        SmallMultiplesChart(
+            title="Forecast line multiples",
+            facet="unique_id",
+            inner=InnerLine(handle=fh, x="ds", y="yhat"),
+        ),
+        CustomChart(
+            title="Forecast custom",
+            data={"fc": fh},
+            vega={
+                "data": {"name": "fc"},
+                "mark": {"type": "line", "color": "predicted"},
+                "encoding": {
+                    "x": {"field": "ds", "type": "temporal", "title": "Date"},
+                    "y": {"field": "yhat", "type": "quantitative", "title": "Forecast"},
+                },
+            },
+        ),
+    ):
+        payload = build_payload(_stored(spec), store)
+        assert note in payload["notes"], (spec.kind, payload["notes"])
+
+    # Forecast fans and small multiples with an inner fan do NOT carry the note.
+    for spec in (
+        ForecastFanChart(title="Fan", forecast_handle=fh, series_id="a"),
+        SmallMultiplesChart(
+            title="Fan multiples",
+            facet="unique_id",
+            inner=InnerFan(forecast_handle=fh),
+        ),
+        LineChart(title="Actuals line", handle=hist, x="ds", y="v"),
+        TableChart(title="Actuals table", handle=hist),
+    ):
+        payload = build_payload(_stored(spec), store)
+        assert note not in payload["notes"], (spec.kind, payload["notes"])
+
+    # Round 2 Item 3: mixed chart (forecast + measured handle) says "Includes forecast values, not measured."
+    mixed = CustomChart(
+        title="History and forecast",
+        data={"hist": hist, "fc": fh},
+        vega={
+            "layer": [
+                {
+                    "data": {"name": "hist"},
+                    "mark": {"type": "line", "color": "measured"},
+                    "encoding": {
+                        "x": {"field": "ds", "type": "temporal", "title": "Date"},
+                        "y": {"field": "v", "type": "quantitative", "title": "Units"},
+                    },
+                },
+                {
+                    "data": {"name": "fc"},
+                    "mark": {"type": "line", "color": "predicted"},
+                    "encoding": {
+                        "x": {"field": "ds", "type": "temporal", "title": "Date"},
+                        "y": {"field": "yhat", "type": "quantitative", "title": "Units"},
+                    },
+                },
+            ]
+        },
+    )
+    mixed_notes = build_payload(_stored(mixed), store)["notes"]
+    assert "Includes forecast values, not measured." in mixed_notes
+    assert "Forecast values, not measured." not in mixed_notes

@@ -129,7 +129,7 @@ def switch_options(spec: ChartSpec, store: ResultStore) -> list[str]:
             candidate = _candidate(spec, to, store)
             if candidate is None:
                 continue
-            validate_spec(candidate, store, geometries={})
+            validate_spec(candidate, store, geometries={}, check_title=False)
         except AnalystError:
             continue
         options.append(to)
@@ -150,5 +150,5 @@ def switch_spec(spec: ChartSpec, to: str, store: ResultStore) -> ChartSpec:
             f"cannot switch a {spec.kind} chart to {to!r}",
             hint=f"available: {', '.join(options) or 'none'}",
         )
-    validate_spec(candidate, store, geometries={})
+    validate_spec(candidate, store, geometries={}, check_title=False)
     return candidate

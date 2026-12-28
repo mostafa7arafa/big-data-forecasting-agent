@@ -1,27 +1,30 @@
 """Chart version writes and the request-only version note.
 
 The chart tools are synchronous, so their version records are written here, in
-``awrap_tool_call``, after a successful ``make_chart``/``make_table`` call.
-This middleware sits outside :class:`analyst.middleware.dedupe.DedupeReadCalls`,
-so a deduplicated repeat still selects its chart again. A second per-thread
-call lock wraps the whole handler and write for ``make_chart``, ``make_table``
-and ``select_chart_version``, so two calls from one model step take effect in
-the order of the tool calls, not in event-loop completion order. It is not
+``awrap_tool_call``, after a successful ``make_chart``, ``draw_chart`` or
+``make_table`` call. This middleware sits outside
+:class:`analyst.middleware.dedupe.DedupeReadCalls`, so a deduplicated repeat
+still selects its chart again. A second per-thread call lock wraps the whole
+handler and write for ``make_chart``, ``draw_chart``, ``make_table`` and
+``select_chart_version``, so two calls from one model step take effect in the
+order of the tool calls, not in event-loop completion order. It is not
 ``thread_lock``, which the inner code takes itself. Writes take the per-thread
 async lock from :mod:`analyst.charts.versions`; a Store failure is logged and
 leaves the chart usable with its own id as the root.
 
-Each model request also gets one request-only system-reminder note with the
-selected version of the charts in this run's segment (at most the 10 most
-recently changed). It is sent only at a run's start (a user's message or a
-background result), after a steer or a retry feedback message, and after a step
-that asked the user something — never after other tool results: the agent already has those
-and a note at the end of every request spoils prompt caching for Claude
-models. Like :class:`analyst.middleware.budget.BudgetNotes`, the note is
-appended to the outgoing request only and never saved in state. Kind and title
-come from the ChartStore (never the browser-writable Store item), missing ids
-are dropped before the cut to 10, titles are cut to 120 characters, ``<``/``>``
-are escaped, and control, format and line-separator characters are dropped.
+Each turn also carries a request-only system-reminder note with the selected
+version of the charts in this run's segment (at most the 10 most recently
+changed). A new note is written where the user may have changed something (a
+run's start — a user's message or a background result — a steer, a verify
+retry, or a step that asked the user something) and then stays behind that same
+message, with the same text, on the turn's later model requests so the model
+still sees the selected version after tool results while keeping the prompt
+prefix stable for prompt caching. Like :class:`analyst.middleware.budget.BudgetNotes`,
+the note is added to the outgoing request only and never saved in state. Kind
+and title come from the ChartStore (never the browser-writable Store item),
+missing ids are dropped before the cut to 10, titles are cut to 120 characters,
+``<``/``>`` are escaped, and control, format and line-separator characters are
+dropped.
 """
 
 from __future__ import annotations
@@ -48,7 +51,7 @@ from langgraph.types import Command
 from analyst.charts.spec import chart_handles
 from analyst.charts.store import CHART_ID_RE, StoredChart
 from analyst.charts.versions import (
-    add_version,
+    add_version_with_status,
     lineage_for_chart,
     list_versions,
     segment_of,
@@ -239,10 +242,16 @@ def _extract_tool_message(
 
 
 def _with_root(
-    result: ToolMessage | Command[Any], message: ToolMessage, root: str
+    result: ToolMessage | Command[Any],
+    message: ToolMessage,
+    root: str,
+    note: str | None = None,
 ) -> ToolMessage | Command[Any]:
     artifact = message.artifact if isinstance(message.artifact, Mapping) else {}
-    updated = message.model_copy(update={"artifact": {**artifact, "root": root}})
+    updates: dict[str, Any] = {"artifact": {**artifact, "root": root}}
+    if note is not None and isinstance(message.content, str):
+        updates["content"] = f"{message.content}\n{note}" if message.content else note
+    updated = message.model_copy(update=updates)
     if isinstance(result, ToolMessage):
         return updated
     if isinstance(result, Command) and isinstance(result.update, Mapping):
@@ -577,6 +586,7 @@ class ChartVersions(AgentMiddleware):
         runtime = getattr(request, "runtime", None)
         store = getattr(runtime, "store", None)
         root = chart_id
+        reselected_note: str | None = None
         if store is not None and thread_id is not None:
             try:
                 context = _context(request)
@@ -588,7 +598,7 @@ class ChartVersions(AgentMiddleware):
                     service.charts.get, chart_id
                 )
                 revises = artifact.get("revises")
-                root = await add_version(
+                recorded = await add_version_with_status(
                     store,
                     thread_id,
                     chart=stored,
@@ -596,6 +606,12 @@ class ChartVersions(AgentMiddleware):
                     by="agent",
                     charts=service.charts,
                 )
+                root = recorded.root
+                if recorded.reselected_version is not None:
+                    reselected_note = (
+                        f"this is version {recorded.reselected_version} of chart "
+                        f"{root}, now selected"
+                    )
             except Exception:
                 logger.exception("could not record a version for chart %s", chart_id)
                 root = chart_id
@@ -605,7 +621,7 @@ class ChartVersions(AgentMiddleware):
             self._remember_draw(
                 thread_id, messages, root, chart_id, _artifact_handles(artifact)
             )
-        return _with_root(result, message, root)
+        return _with_root(result, message, root, reselected_note)
 
     def wrap_model_call(
         self,

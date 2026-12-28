@@ -463,3 +463,213 @@ def test_artifacts_same_id_once_at_first_place():
         additional_kwargs={"source": "async_subagent"},
     )
     assert collect_artifacts([made, note], charts=service.charts) == [cid]
+
+
+def test_table_beside_chart_same_root_and_order():
+    """A make_table id never replaces a chart of the same root from the same turn."""
+    root = "c_aaaaaaaaaa"
+    c1 = _artifact_msg("make_chart", "c_1111111111", root=root, call_id="c1")
+    c2 = _artifact_msg("make_chart", "c_2222222222", root=root, call_id="c2")
+    d1 = _artifact_msg("draw_chart", "c_dddddddddd", root=root, call_id="d1")
+    t1 = _artifact_msg("make_table", "c_3333333333", root=root, call_id="t1")
+    t2 = _artifact_msg("make_table", "c_4444444444", root=root, call_id="t2")
+    sel = _artifact_msg("select_chart_version", "c_1111111111", root=root, call_id="s1")
+
+    # Chart then table of the same root -> both listed, chart first.
+    assert collect_artifacts([c1, t1]) == ["c_1111111111", "c_3333333333"]
+    # Table then chart of the same root -> still chart first.
+    assert collect_artifacts([t1, c1]) == ["c_1111111111", "c_3333333333"]
+    # draw_chart + make_table of the same root -> both listed, chart first.
+    assert collect_artifacts([d1, t1]) == ["c_dddddddddd", "c_3333333333"]
+    # Later chart replaces earlier chart, later table replaces earlier table.
+    assert collect_artifacts([c1, t1, c2, t2]) == ["c_2222222222", "c_4444444444"]
+    # select_chart_version replaces both.
+    assert collect_artifacts([c1, t1, sel]) == ["c_1111111111"]
+    # First-made order across roots, chart first within a root.
+    other = _artifact_msg("make_chart", "c_9999999999", root="c_bbbbbbbbbb", call_id="o1")
+    assert collect_artifacts([c1, other, t1]) == [
+        "c_1111111111",
+        "c_3333333333",
+        "c_9999999999",
+    ]
+    # Table alone (e.g. turning an earlier turn's chart into a table): one card.
+    assert collect_artifacts([t1]) == ["c_3333333333"]
+
+
+def test_table_beside_chart_three_turns():
+    """Reviewer's three turns: plot -> rows (1 card) -> chart and rows beside it (both, chart first)."""
+    import asyncio
+
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.store.memory import InMemoryStore
+
+    from analyst.data import registry
+    from analyst.graph import build_graph
+    from analyst.semantic.compiler import MetricQuery
+    from tests.unit.test_graph import CTX
+
+    handle = (
+        registry.get_service("events", None)
+        .query_metrics(MetricQuery(metrics=["event_count"], grain="month"))
+        .handle_id
+    )
+    line = {
+        "spec": {
+            "kind": "line",
+            "title": "Events by month",
+            "handle": handle,
+            "x": "period",
+            "y": "event_count",
+        }
+    }
+
+    def last_line_id(messages):
+        return [
+            m.artifact["chart_id"]
+            for m in messages
+            if isinstance(m, ToolMessage)
+            and isinstance(m.artifact, dict)
+            and m.artifact.get("kind") == "line"
+        ][-1]
+
+    def tbl_revising(messages):
+        return tool_turn(
+            call(
+                "make_table",
+                {"handle": handle, "title": "The rows", "revises": last_line_id(messages)},
+                "t2",
+            )
+        )
+
+    store = InMemoryStore()
+    saver = InMemorySaver()
+    cfg = {"configurable": {"thread_id": "t_beside", "dataset": "events"}}
+
+    turns = [
+        ("plot events by month", [tool_turn(call("make_chart", line, "m1")), answer_turn("Done.", [])]),
+        ("show me the rows", [tbl_revising, answer_turn("Done.", [])]),
+        (
+            "show me the chart and, beside it, the rows",
+            [
+                tool_turn(call("make_chart", line, "m3")),
+                tool_turn(call("make_table", {"handle": handle, "title": "The rows"}, "t3")),
+                answer_turn("Done.", []),
+            ],
+        ),
+    ]
+    outs = []
+    for q, script in turns:
+        g = build_graph(model=ScriptedModel(script=script), store=store, checkpointer=saver)
+        outs.append(asyncio.run(g.ainvoke({"messages": [HumanMessage(q)]}, cfg, context=CTX)))
+
+    chart_id = outs[0]["answer"].charts[0]
+    table_id = outs[1]["answer"].charts[0]
+    assert chart_id != table_id
+    # Turn 1: one chart; Turn 2 (turn earlier chart into table): one card;
+    # Turn 3: both chart and table shown, chart first.
+    assert outs[0]["answer"].charts == [chart_id]
+    assert outs[1]["answer"].charts == [table_id]
+    assert outs[2]["answer"].charts == [chart_id, table_id]
+
+
+def test_select_chart_version_then_make_table():
+    """Round 2 Item 4: table without revises keeps chart from select_chart_version; with revises replaces it."""
+    import asyncio
+
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.store.memory import InMemoryStore
+
+    from analyst.data import registry
+    from analyst.graph import build_graph
+    from analyst.semantic.compiler import MetricQuery
+    from tests.unit.test_graph import CTX
+
+    root = "c_aaaaaaaaaa"
+    sel_line = ToolMessage(
+        content="selected v1",
+        name="select_chart_version",
+        tool_call_id="s1",
+        status="success",
+        artifact={"chart_id": "c_1111111111", "root": root, "kind": "line", "handles": ["r_1111111111"]},
+    )
+    sel_table = ToolMessage(
+        content="selected v2",
+        name="select_chart_version",
+        tool_call_id="s2",
+        status="success",
+        artifact={"chart_id": "c_3333333333", "root": root, "kind": "table", "handles": ["r_1111111111"]},
+    )
+    tbl_plain = ToolMessage(
+        content="table queued",
+        name="make_table",
+        tool_call_id="t1",
+        status="success",
+        artifact={"chart_id": "c_2222222222", "root": root, "kind": "table", "revises": None, "handles": ["r_1111111111"]},
+    )
+    tbl_revises = ToolMessage(
+        content="table queued",
+        name="make_table",
+        tool_call_id="t2",
+        status="success",
+        artifact={"chart_id": "c_2222222222", "root": root, "kind": "table", "revises": "c_1111111111", "handles": ["r_1111111111"]},
+    )
+
+    # Without revises: both shown, chart first.
+    assert collect_artifacts([sel_line, tbl_plain]) == ["c_1111111111", "c_2222222222"]
+    # With revises on an earlier turn's chart: replaces selected chart -> one card.
+    assert collect_artifacts([sel_line, tbl_revises]) == ["c_2222222222"]
+    # Selecting a table then making a table without revises: later table replaces earlier table -> one card.
+    assert collect_artifacts([sel_table, tbl_plain]) == ["c_2222222222"]
+
+    # Reviewer's 4-turn repro: line -> area -> rows -> select v1 + rows beside it.
+    handle = (
+        registry.get_service("events", None)
+        .query_metrics(MetricQuery(metrics=["event_count"], grain="month"))
+        .handle_id
+    )
+    line = {
+        "spec": {
+            "kind": "line",
+            "title": "Events by month",
+            "handle": handle,
+            "x": "period",
+            "y": "event_count",
+        }
+    }
+    area = {"spec": {**line["spec"], "kind": "area"}}
+
+    def cid(messages, kind):
+        return [
+            m.artifact["chart_id"]
+            for m in messages
+            if isinstance(m, ToolMessage)
+            and isinstance(m.artifact, dict)
+            and m.artifact.get("kind") == kind
+        ][-1]
+
+    store = InMemoryStore()
+    saver = InMemorySaver()
+    cfg = {"configurable": {"thread_id": "t_sel_tbl", "dataset": "events"}}
+
+    turns = [
+        ("plot", [tool_turn(call("make_chart", line, "m1")), answer_turn("Done.", [])]),
+        ("make it an area", [lambda m: tool_turn(call("make_chart", {**area, "revises": cid(m, "line")}, "m2")), answer_turn("Done.", [])]),
+        ("show the rows instead", [lambda m: tool_turn(call("make_table", {"handle": handle, "title": "The rows", "revises": cid(m, "area")}, "t2")), answer_turn("Done.", [])]),
+        (
+            "go back to the line, and show the rows beside it",
+            [
+                lambda m: tool_turn(call("select_chart_version", {"chart_id": cid(m, "line"), "version": 1}, "s4")),
+                tool_turn(call("make_table", {"handle": handle, "title": "The rows"}, "t4a")),
+                tool_turn(call("make_table", {"handle": handle, "title": "The rows"}, "t4b")),
+                answer_turn("Done.", []),
+            ],
+        ),
+    ]
+    outs = []
+    for q, script in turns:
+        g = build_graph(model=ScriptedModel(script=script), store=store, checkpointer=saver)
+        outs.append(asyncio.run(g.ainvoke({"messages": [HumanMessage(q)]}, cfg, context=CTX)))
+
+    line_id = outs[0]["answer"].charts[0]
+    table_id = outs[2]["answer"].charts[0]
+    assert outs[3]["answer"].charts == [line_id, table_id]

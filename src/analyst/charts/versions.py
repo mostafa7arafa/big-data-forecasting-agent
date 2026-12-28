@@ -36,7 +36,9 @@ __all__ = [
     "CHARTS_NAMESPACE",
     "Lineage",
     "VersionItem",
+    "VersionResult",
     "add_version",
+    "add_version_with_status",
     "charts_namespace",
     "lineage_for_chart",
     "list_versions",
@@ -73,6 +75,15 @@ class Lineage:
     versions: list[VersionItem] = field(default_factory=list)
     selected: str = ""
     selected_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class VersionResult:
+    """Outcome of recording a chart version."""
+
+    root: str
+    #: 1-based version number when ``revises`` was None and an existing version was re-selected.
+    reselected_version: int | None = None
 
 
 def charts_namespace(thread_id: str) -> tuple[str, str]:
@@ -337,7 +348,7 @@ def _chart_fields(chart: StoredChart) -> tuple[str, str, str]:
     return spec.kind, spec.title, segment_of(chart.cutoff)
 
 
-async def add_version(
+async def add_version_with_status(
     store: BaseStore,
     thread_id: str,
     *,
@@ -345,14 +356,8 @@ async def add_version(
     revises: str | None,
     by: By,
     charts: ChartStore | None = None,
-) -> str:
-    """Record ``chart`` as a version (v1 or the next of ``revises``'s lineage).
-
-    Returns the lineage root. An id already in the target lineage is selected
-    without adding a duplicate version. A chart with no records yet becomes v1
-    of its own lineage, using its kind and title from ``charts`` when an older
-    chart is being revised. One Store read per call.
-    """
+) -> VersionResult:
+    """Record ``chart`` as a version and report whether an existing version was re-selected."""
     if by not in ("agent", "user"):
         raise ValueError(f"invalid version author {by!r}")
     async with thread_lock(thread_id):
@@ -362,8 +367,13 @@ async def add_version(
         if revises is None:
             existing = lineage_for_chart(lineages, chart.chart_id)
             if existing is not None:
+                version_num = next(
+                    i + 1
+                    for i, v in enumerate(existing.versions)
+                    if v.chart_id == chart.chart_id
+                )
                 await _select(store, thread_id, existing.root, chart.chart_id)
-                return existing.root
+                return VersionResult(root=existing.root, reselected_version=version_num)
             root = chart.chart_id
             target = lineages.get(root)
         else:
@@ -386,7 +396,7 @@ async def add_version(
             version.chart_id == chart.chart_id for version in target.versions
         ):
             await _select(store, thread_id, root, chart.chart_id)
-            return root
+            return VersionResult(root=root)
 
         entries: list[tuple[str, str, str, str, str]] = []
         if seed is not None:
@@ -412,7 +422,34 @@ async def add_version(
             )
             last = created
         await _select(store, thread_id, root, chart.chart_id)
-        return root
+        return VersionResult(root=root)
+
+
+async def add_version(
+    store: BaseStore,
+    thread_id: str,
+    *,
+    chart: StoredChart,
+    revises: str | None,
+    by: By,
+    charts: ChartStore | None = None,
+) -> str:
+    """Record ``chart`` as a version (v1 or the next of ``revises``'s lineage).
+
+    Returns the lineage root. An id already in the target lineage is selected
+    without adding a duplicate version. A chart with no records yet becomes v1
+    of its own lineage, using its kind and title from ``charts`` when an older
+    chart is being revised. One Store read per call.
+    """
+    result = await add_version_with_status(
+        store,
+        thread_id,
+        chart=chart,
+        revises=revises,
+        by=by,
+        charts=charts,
+    )
+    return result.root
 
 
 def _old_chart(charts: ChartStore | None, chart_id: str) -> StoredChart | None:

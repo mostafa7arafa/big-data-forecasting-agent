@@ -384,3 +384,182 @@ def test_tool_content_capped_with_artifact_kept():
     bad = invoke(make_chart, {"spec": _line(handle, y="y" * 5000)})
     assert bad.status == "error"
     assert len(bad.content) <= 4096 and bad.content.endswith("… (truncated)")
+
+
+def test_make_chart_and_make_table_check_title_figures():
+    handle = _handle()
+
+    # Untraced figures in title are refused as a tool error naming what to remove.
+    bad_table = invoke(
+        make_table,
+        {"handle": handle, "title": "Events rose 42% to 9,000,000"},
+    )
+    assert bad_table.status == "error"
+    assert "42%" in bad_table.content
+    assert "remove" in bad_table.content.lower()
+
+    bad_chart = invoke(
+        make_chart,
+        {"spec": {**_line(handle), "title": "Events rose 42% to 9,000,000"}},
+    )
+    assert bad_chart.status == "error"
+    assert "42%" in bad_chart.content
+    assert "remove" in bad_chart.content.lower()
+
+    # Out-of-range dates in title are refused.
+    bad_date = invoke(
+        make_table,
+        {"handle": handle, "title": "Events, Jan 1–14, 2029"},
+    )
+    assert bad_date.status == "error"
+
+    # Standard exemptions (years, Top N, window lengths, in-range dates) pass.
+    for ok_title in (
+        "Monthly events, 2024",
+        "Top 10 periods",
+        "7-day rolling events",
+        "Events, Jan 1–Feb 1, 2024",
+    ):
+        ok_t = invoke(make_table, {"handle": handle, "title": ok_title})
+        assert ok_t.status == "success", (ok_title, ok_t.content)
+        ok_c = invoke(make_chart, {"spec": {**_line(handle), "title": ok_title}})
+        assert ok_c.status == "success", (ok_title, ok_c.content)
+
+
+def test_title_traces_query_time_range_filters_and_card_first_speed(tmp_path):
+    """Round 2 Items 1 & 2: query dates/filters trace; card-first check never loads >5000-row handles."""
+    from datetime import date
+
+    import pyarrow as pa
+
+    from analyst.charts.custom import (
+        CUSTOM_ROW_LIMIT,
+        CustomChart,
+        check_title_against_handles,
+        validate_custom,
+    )
+    from analyst.data import registry
+    from analyst.data.results import ResultStore
+    from analyst.errors import InvalidRequestError
+    from analyst.semantic.compiler import MetricQuery
+
+    service = registry.get_service("events", None)
+
+    # 1. Aggregate handle with NO date column traces dates from meta["query"]["time_range"] (end exclusive -> end - 1 day).
+    agg = service.query_metrics(
+        MetricQuery(metrics=["event_count"], time_range=(date(2024, 1, 1), date(2024, 1, 8)))
+    )
+    check_title_against_handles("Events, 2024-01-01 to 2024-01-07", [agg.handle_id], service.store)
+    check_title_against_handles("Events, January 1–7, 2024", [agg.handle_id], service.store)
+    with pytest.raises(InvalidRequestError):
+        check_title_against_handles("Events, 2024-01-01 to 2024-01-15", [agg.handle_id], service.store)
+
+    # Monthly handle ends at 2024-02-01 in rows, but query time_range ends at 2024-03-01 (exclusive -> 2024-02-29).
+    monthly = service.query_metrics(
+        MetricQuery(
+            metrics=["event_count"],
+            grain="month",
+            time_range=(date(2024, 1, 1), date(2024, 3, 1)),
+        )
+    )
+    check_title_against_handles("Monthly events, 2024-01-01 to 2024-02-29", [monthly.handle_id], service.store)
+
+    # 2. Numeric filter values in meta["query"] and run_sql WHERE/HAVING count as traced; untraced ones fail.
+    sql_h = service.run_sql(
+        "SELECT region_id, count(*) AS n FROM events WHERE amount >= 50 GROUP BY region_id HAVING count(*) > 10"
+    ).handle_id
+    check_title_against_handles("Events of $50 or more by region", [sql_h], service.store)
+    with pytest.raises(InvalidRequestError):
+        check_title_against_handles("Events of $75 or more by region", [sql_h], service.store)
+
+    # Synthetic store for meta["query"]["filters"], forecast input_handle, custom chart, and >CUSTOM_ROW_LIMIT speed test.
+    st = ResultStore(tmp_path / "r2")
+    filtered_h = st.save(
+        pa.table({"zone": ["A", "B"], "n": [120_000, 150_000]}),
+        produced_by="query_metrics",
+        source="q_filter",
+        governed=True,
+        elapsed_s=0.0,
+        meta={
+            "query": {
+                "metrics": ["n"],
+                "dimensions": ["zone"],
+                "filters": [{"dimension": "threshold", "op": "eq", "values": [100_000]}],
+                "time_range": ["2025-08-01", "2025-08-08"],
+            }
+        },
+    ).handle_id
+    check_title_against_handles("Zones above 100,000 events, 1–7 August 2025", [filtered_h], st)
+    with pytest.raises(InvalidRequestError):
+        check_title_against_handles("Zones above 250,000 events", [filtered_h], st)
+
+    # Forecast handle inherits query time_range and filter values from its input_handle.
+    fc_h = st.save(
+        pa.table({"unique_id": ["s"], "ds": [date(2025, 8, 8)], "yhat": [500.0]}),
+        produced_by="forecast",
+        source="fc_in",
+        governed=True,
+        elapsed_s=0.0,
+        meta={"input_handle": filtered_h},
+    ).handle_id
+    check_title_against_handles("Forecast from zones above 100,000 (1–7 August 2025)", [fc_h], st)
+
+    # Custom chart uses the same query values and rank/date forms.
+    custom = CustomChart(
+        title="10 busiest zones above 100,000, 1–7 August 2025",
+        data={"m": filtered_h},
+        vega={
+            "data": {"name": "m"},
+            "mark": "bar",
+            "encoding": {
+                "x": {"field": "zone", "type": "nominal"},
+                "y": {"field": "n", "type": "quantitative", "title": "Events"},
+            },
+        },
+    )
+    validate_custom(custom, st, _backstop=False)
+
+    # 3. Speed: card-first check does not call store.load for exemptions or handles > CUSTOM_ROW_LIMIT.
+    n_big = CUSTOM_ROW_LIMIT + 1
+    big_h = st.save(
+        pa.table(
+            {
+                "d": [date(2025, 1, 1)] * n_big,
+                "v": [float(i) for i in range(n_big)],
+            }
+        ),
+        produced_by="run_sql",
+        source="SELECT d, v FROM t WHERE v >= 0",
+        governed=False,
+        elapsed_s=0.0,
+    ).handle_id
+    small_h = st.save(
+        pa.table({"v": [10.0, 333.0, 900.0]}),
+        produced_by="query_metrics",
+        source="small_mid",
+        governed=True,
+        elapsed_s=0.0,
+    ).handle_id
+
+    orig_load = st.load
+    loads: list[str] = []
+
+    def tracking_load(hid: str):
+        loads.append(hid)
+        return orig_load(hid)
+
+    st.load = tracking_load  # type: ignore[method-assign]
+    # Plain year / Top 10 / stats max / row count / bad figure on >CUSTOM_ROW_LIMIT never load rows.
+    check_title_against_handles("Events in 2025", [big_h], st)
+    check_title_against_handles("Top 10 rows", [big_h], st)
+    check_title_against_handles(f"Peak {n_big - 1}", [big_h], st)
+    check_title_against_handles(f"All {n_big:,} rows", [big_h], st)
+    with pytest.raises(InvalidRequestError):
+        check_title_against_handles("Events rose 42% to 9,000,000", [big_h], st)
+    assert big_h not in loads
+
+    # Small handle with plain year also skips loading rows; middle-row figure falls back to load.
+    check_title_against_handles("Events in 2025", [small_h], st)
+    assert small_h not in loads
+    check_title_against_handles("Middle value 333", [small_h], st)
+    assert small_h in loads

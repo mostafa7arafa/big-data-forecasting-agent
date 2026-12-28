@@ -450,3 +450,18 @@ def test_switch_route_long_kind_error_is_short(env):  # noqa: F811
     # Only the five known kinds can succeed.
     for kind in ("pie", "BAR", "line ", "table2"):
         assert client.post(url, json={"kind": kind}).status_code == 400
+
+
+def test_switch_fan_to_table_carries_forecast_note(env):  # noqa: F811
+    client = env.client
+    res = client.post(
+        f"/charts/events/{env.segment}/{env.charts.fan}/switch",
+        json={"kind": "table"},
+    )
+    assert res.status_code == 200, res.text
+    table_id = res.json()["chart_id"]
+    rendered = client.get(f"/charts/events/{env.segment}/{table_id}")
+    assert rendered.status_code == 200, rendered.text
+    payload = rendered.json()
+    assert payload["kind"] == "table"
+    assert "Forecast values, not measured." in payload["notes"]

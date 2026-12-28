@@ -2006,3 +2006,182 @@ def test_draw_refuses_same_handles_from_saved_messages():
     assert refusal.status == "error"
     assert "answer with the best version" in refusal.content.lower()
     assert "select_chart_version" in refusal.content
+
+
+def test_reselecting_existing_chart_without_revises_says_so():
+    """Item 4: selecting an existing version without revises reports version N of chart X."""
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    handle = (
+        registry.get_service("events", None)
+        .query_metrics(MetricQuery(metrics=["event_count"], grain="month"))
+        .handle_id
+    )
+    line = {
+        "spec": {
+            "kind": "line",
+            "title": "Events by month",
+            "handle": handle,
+            "x": "period",
+            "y": "event_count",
+        }
+    }
+    area = {"spec": {**line["spec"], "kind": "area"}}
+
+    def last_id(messages):
+        return [
+            m.artifact["chart_id"]
+            for m in messages
+            if isinstance(m, ToolMessage)
+            and isinstance(m.artifact, dict)
+            and "chart_id" in m.artifact
+        ][-1]
+
+    store = InMemoryStore()
+    saver = InMemorySaver()
+    cfg = {"configurable": {"thread_id": "t-reselect", "dataset": "events"}}
+
+    def run_turn(q, script):
+        g = build_graph(model=ScriptedModel(script=script), store=store, checkpointer=saver)
+        return asyncio.run(g.ainvoke({"messages": [HumanMessage(q)]}, cfg, context=CTX))
+
+    # Turn 1: create v1 (line). Not a reselection.
+    out1 = run_turn("plot", [tool_turn(call("make_chart", line, "c1")), answer_turn("Done.", [])])
+    c_line = out1["answer"].charts[0]
+    m1 = [m for m in out1["messages"] if isinstance(m, ToolMessage) and m.name == "make_chart"][-1]
+    assert "this is version" not in m1.content
+
+    # Turn 2a: revise to v2 (area); Turn 2b: revise earlier turn's area to v3 (table).
+    out2a = run_turn(
+        "make it an area",
+        [
+            lambda msgs: tool_turn(call("make_chart", {**area, "revises": last_id(msgs)}, "c2")),
+            answer_turn("Done.", []),
+        ],
+    )
+    assert out2a["answer"].charts
+    out2b = run_turn(
+        "turn it into a table",
+        [
+            lambda msgs: tool_turn(
+                call("make_table", {"handle": handle, "title": "Rows", "revises": last_id(msgs)}, "t2")
+            ),
+            answer_turn("Done.", []),
+        ],
+    )
+    assert out2b["answer"].charts
+
+    # Turn 3: ask for line again without revises while table is selected -> selects v1 and says so.
+    out3 = run_turn(
+        "also show the line separately",
+        [
+            tool_turn(call("make_chart", line, "c3")),
+            answer_turn("Done.", []),
+        ],
+    )
+    m3 = [
+        m
+        for m in out3["messages"]
+        if isinstance(m, ToolMessage) and m.name == "make_chart" and m.tool_call_id == "c3"
+    ][-1]
+    assert f"this is version 1 of chart {c_line}, now selected" in m3.content
+
+    # Turn 3b: ask for area again without revises while line is selected (repeat past ask-back) -> selects v2 and says so.
+    out3b = run_turn(
+        "also show the area as a separate chart",
+        [
+            tool_turn(call("make_chart", area, "c3ba")),
+            tool_turn(call("make_chart", area, "c3bb")),
+            answer_turn("Done.", []),
+        ],
+    )
+    m3b = [
+        m
+        for m in out3b["messages"]
+        if isinstance(m, ToolMessage) and m.name == "make_chart" and m.tool_call_id == "c3bb"
+    ][-1]
+    assert f"this is version 2 of chart {c_line}, now selected" in m3b.content
+
+    # Turn 4: make_table matching v3 without revises -> selects v3 and says so.
+    out4 = run_turn(
+        "show the rows again",
+        [
+            tool_turn(call("make_table", {"handle": handle, "title": "Rows"}, "t4")),
+            answer_turn("Done.", []),
+        ],
+    )
+    m4 = [
+        m
+        for m in out4["messages"]
+        if isinstance(m, ToolMessage) and m.name == "make_table" and m.tool_call_id == "t4"
+    ][-1]
+    assert f"this is version 3 of chart {c_line}, now selected" in m4.content
+
+    # Also draw_chart through ChartVersions middleware selecting an existing version without revises.
+    from analyst.charts.custom import CustomChart
+    from analyst.charts.store import RenderedChart, custom_spec_hash
+    from analyst.middleware.chart_versions import ChartVersions
+
+    service = registry.get_service("events", None)
+    custom_spec = CustomChart(
+        title="Custom",
+        data={"m": handle},
+        vega={
+            "data": {"name": "m"},
+            "mark": "line",
+            "encoding": {
+                "x": {"field": "period", "type": "temporal"},
+                "y": {"field": "event_count", "type": "quantitative"},
+            },
+        },
+    )
+    import base64
+
+    png_1x1 = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+    custom_stored = service.charts.save(
+        custom_spec,
+        dataset="events",
+        cutoff=None,
+        picture=RenderedChart(
+            png=png_1x1,
+            warnings=(),
+            spec_hash=custom_spec_hash(custom_spec),
+            width=1024,
+        ),
+    )
+    c_custom = custom_stored.chart_id
+    # Add c_custom as v4 of c_line, then select c_area so c_custom is not selected.
+    asyncio.run(add_version(store, "t-reselect", chart=custom_stored, revises=c_line, by="agent", charts=service.charts))
+    mw = ChartVersions()
+    req = SimpleNamespace(
+        tool_call={"name": "draw_chart", "args": {"title": "Custom", "data": {"m": handle}, "spec": {}}, "id": "d4"},
+        runtime=SimpleNamespace(store=store, config=cfg, context=CTX),
+        state={"messages": [HumanMessage("draw again", id="q-d4")]},
+    )
+
+    async def fake_handler(_req):
+        return ToolMessage(
+            content=f"chart {c_custom} drawn: custom 'Custom'",
+            name="draw_chart",
+            tool_call_id="d4",
+            artifact={"chart_id": c_custom, "kind": "custom", "handles": [handle], "revises": None, "root": c_custom},
+        )
+
+    res = asyncio.run(mw.awrap_tool_call(req, fake_handler))
+    assert f"this is version 4 of chart {c_line}, now selected" in res.content
+
+
+def test_stale_texts_updated():
+    """Item 6: prompts, state and chart_versions docstring reflect draw_chart and V1-R46."""
+    import inspect
+
+    from analyst import prompts, state
+    from analyst.middleware import chart_versions
+
+    assert "`make_chart`, `draw_chart` and `make_table`" in prompts.CLAIM_RULES
+    assert "``make_chart``, ``draw_chart`` and ``make_table``" in inspect.getsource(state.Answer)
+    doc = chart_versions.__doc__ or ""
+    assert "draw_chart" in doc
+    assert "never after other tool results" not in doc

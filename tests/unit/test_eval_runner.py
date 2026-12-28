@@ -598,7 +598,7 @@ def test_run_case_returns_chart_roots_from_store_and_messages():
         return tool_turn(
             call(
                 "make_chart",
-                {"spec": {"kind": "bar", "title": "V1", "handle": handle, "category": "area", "value": "event_count"}},
+                {"spec": {"kind": "bar", "title": "First", "handle": handle, "category": "area", "value": "event_count"}},
                 "mc1",
             )
         )
@@ -611,7 +611,7 @@ def test_run_case_returns_chart_roots_from_store_and_messages():
             call(
                 "make_chart",
                 {
-                    "spec": {"kind": "bar", "title": "V2", "handle": handle, "category": "area", "value": "event_count", "orientation": "horizontal"},
+                    "spec": {"kind": "bar", "title": "Second", "handle": handle, "category": "area", "value": "event_count", "orientation": "horizontal"},
                     "revises": c1,
                 },
                 "mc2",
@@ -668,7 +668,7 @@ def test_run_case_resolves_chart_roots_from_messages_without_store():
         return tool_turn(
             call(
                 "make_chart",
-                {"spec": {"kind": "bar", "title": "V1", "handle": handle, "category": "area", "value": "event_count"}},
+                {"spec": {"kind": "bar", "title": "First", "handle": handle, "category": "area", "value": "event_count"}},
                 "mc1",
             )
         )
@@ -681,7 +681,7 @@ def test_run_case_resolves_chart_roots_from_messages_without_store():
             call(
                 "make_chart",
                 {
-                    "spec": {"kind": "bar", "title": "V2", "handle": handle, "category": "area", "value": "event_count", "orientation": "horizontal"},
+                    "spec": {"kind": "bar", "title": "Second", "handle": handle, "category": "area", "value": "event_count", "orientation": "horizontal"},
                     "revises": c1,
                 },
                 "mc2",

@@ -43,7 +43,7 @@ class Verification(BaseModel):
 class Answer(BaseModel):
     narrative: str
     claims: list[Claim]
-    #: chart ids returned by ``make_chart`` and ``make_table``.
+    #: chart ids returned by ``make_chart``, ``draw_chart`` and ``make_table``.
     charts: list[str] = Field(default_factory=list)
     sql: list[str] = Field(default_factory=list)
     verification: Verification | None = None

@@ -290,7 +290,7 @@ def test_prompt_has_core_workflow():
         "When the user wants to see rows, call `make_table` on the handle; "
         "never type a data table into the narrative."
     ) in prompt
-    assert "- List the chart ids `make_chart` and `make_table` returned in `charts`." in prompt
+    assert "- List the chart ids `make_chart`, `draw_chart` and `make_table` returned in `charts`." in prompt
     # Task 5: to change or undo a chart, use revises and select_chart_version.
     assert "`revises`" in prompt
     assert "selected version" in prompt

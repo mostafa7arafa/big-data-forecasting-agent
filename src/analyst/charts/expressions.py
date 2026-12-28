@@ -96,11 +96,41 @@ _DURATION_RE = re.compile(
     re.IGNORECASE,
 )
 _TOP_N_RE = re.compile(r"\btop\s+(\d{1,2})\b", re.IGNORECASE)
-_PLAIN_YEAR_RE = re.compile(r"(?<![\w.,])((?:19|20|21)\d{2})(?![\w%]|\.\d|,\d)")
-_INTERVAL_LEVEL_RE = re.compile(
-    r"\b(\d{1,2})%\s+(?:(?:prediction|forecast|uncertainty)\s+)?(?:intervals?|bands?|PIs?|confidence)\b",
+_RANK_N_RE = re.compile(
+    r"\b(\d{1,2})\s+(?:busiest|largest|smallest|highest|lowest|biggest)\b",
     re.IGNORECASE,
 )
+_PLAIN_YEAR_RE = re.compile(r"(?<![\w.,])((?:19|20|21)\d{2})(?![\w%]|\.\d|,\d)")
+_MONTH_MAP: dict[str, int] = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7,
+    "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+_MONTH_NAME_ALT = (
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|"
+    r"aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+)
+_ORD_SUFFIX = r"(?:st|nd|rd|th)?"
+_DATE_RANGE_SEP = r"(?:\s*[-–—]\s*|\s+to\s+)"
+_MONTH_DAY_DATE_RE = re.compile(
+    rf"\b(?P<m1>{_MONTH_NAME_ALT})\.?\s+(?P<d1>\d{{1,2}}){_ORD_SUFFIX}"
+    rf"(?:{_DATE_RANGE_SEP}(?:(?P<m2>{_MONTH_NAME_ALT})\.?\s+)?(?P<d2>\d{{1,2}}){_ORD_SUFFIX})?"
+    r",?\s+(?P<year>(?:19|20|21)\d{2})\b",
+    re.IGNORECASE,
+)
+_DAY_FIRST_DATE_RE = re.compile(
+    rf"\b(?P<d1>\d{{1,2}}){_ORD_SUFFIX}"
+    rf"(?:(?:\s+(?P<m1>{_MONTH_NAME_ALT})\.?)?{_DATE_RANGE_SEP}(?P<d2>\d{{1,2}}){_ORD_SUFFIX})?"
+    rf"\s+(?P<m2>{_MONTH_NAME_ALT})\.?,?\s+(?P<year>(?:19|20|21)\d{{2}})\b",
+    re.IGNORECASE,
+)
+_INTERVAL_LEVEL_RE = re.compile(
+    r"\b(?P<levels>\d{1,2}%(?:\s*(?:/|&|\band\b|,)\s*\d{1,2}%)*)\s+"
+    r"(?:(?:prediction|forecast|uncertainty)\s+)?(?:intervals?|bands?|PIs?|confidence)\b",
+    re.IGNORECASE,
+)
+_SINGLE_LEVEL_RE = re.compile(r"(\d{1,2})%")
 _AS_DURATION_RE = re.compile(
     r"^(?:[A-Za-z]*)(\d{1,3})(?:h|hr|hrs|hour|hours|d|day|days|w|wk|wks|week|weeks|mo|mos|month|months|y|yr|yrs|year|years)$",
     re.IGNORECASE,
@@ -227,7 +257,38 @@ def check_text_numbers(
             )
         covered.append(m.span())
 
-    # 2. Allowed label tokens: Q1-Q4, H1-H2, whole-number durations <= 366, Top N <= 50, plain year, bound forecast levels.
+    # 1b. Month-name dates and day ranges (month-first: "Aug 1–7, 2025", "August 1 to 7, 2025",
+    #     "August 1st to 7th, 2025"; day-first: "1–7 August 2025", "7 August 2025", "28 Jan – 3 Feb 2026")
+    #     when every endpoint is a valid calendar date in the bound handle's date range.
+    if allow_iso_date is not None:
+        for m in _MONTH_DAY_DATE_RE.finditer(text):
+            year = int(m.group("year"))
+            m1 = _MONTH_MAP[m.group("m1").lower()]
+            d1 = int(m.group("d1"))
+            m2 = _MONTH_MAP[m.group("m2").lower()] if m.group("m2") else m1
+            d2 = int(m.group("d2")) if m.group("d2") else d1
+            try:
+                start_d = date(year, m1, d1)
+                end_d = date(year, m2, d2)
+            except ValueError:
+                continue
+            if start_d <= end_d and allow_iso_date(start_d.isoformat()) and allow_iso_date(end_d.isoformat()):
+                covered.append(m.span())
+        for m in _DAY_FIRST_DATE_RE.finditer(text):
+            year = int(m.group("year"))
+            m2 = _MONTH_MAP[m.group("m2").lower()]
+            m1 = _MONTH_MAP[m.group("m1").lower()] if m.group("m1") else m2
+            d1 = int(m.group("d1"))
+            d2 = int(m.group("d2")) if m.group("d2") else d1
+            try:
+                start_d = date(year, m1, d1)
+                end_d = date(year, m2, d2)
+            except ValueError:
+                continue
+            if start_d <= end_d and allow_iso_date(start_d.isoformat()) and allow_iso_date(end_d.isoformat()):
+                covered.append(m.span())
+
+    # 2. Allowed label tokens: Q1-Q4, H1-H2, whole-number durations <= 366, Top N / N busiest <= 50, plain year, bound forecast levels.
     for m in _QUARTER_HALF_RE.finditer(text):
         covered.append(m.span())
     for m in _DURATION_RE.finditer(text):
@@ -236,12 +297,17 @@ def check_text_numbers(
     for m in _TOP_N_RE.finditer(text):
         if 1 <= int(m.group(1)) <= _MAX_TOP_N:
             covered.append(m.span(1))
+    for m in _RANK_N_RE.finditer(text):
+        if 1 <= int(m.group(1)) <= _MAX_TOP_N:
+            covered.append(m.span(1))
     for m in _PLAIN_YEAR_RE.finditer(text):
         if not _span_covered(m.start(1), m.end(1), covered):
             covered.append(m.span(1))
     for m in _INTERVAL_LEVEL_RE.finditer(text):
-        if int(m.group(1)) in forecast_levels:
-            covered.append((m.start(1), m.start(1) + len(m.group(1)) + 1))
+        levels_start = m.start("levels")
+        for lm in _SINGLE_LEVEL_RE.finditer(m.group("levels")):
+            if int(lm.group(1)) in forecast_levels:
+                covered.append((levels_start + lm.start(), levels_start + lm.end()))
 
     # 3. Numbers extracted by analyst.verify.numbers (supports rounding, scale, percent).
     try:

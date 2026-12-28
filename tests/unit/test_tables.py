@@ -212,16 +212,17 @@ def test_csv_escapes_column_names():
     assert rows[0] == ["'=cmd", "'-x", "ok"]
 
 
-def test_csv_escapes_tab_and_carriage_return():
+def test_csv_escapes_tab_carriage_return_and_newline():
     table = pa.table(
         {
             "\tcol": pa.array(["\tlead"], type=pa.string()),
             "\rcol": pa.array(["\rlead"], type=pa.string()),
+            "\ncol": pa.array(["\nlead"], type=pa.string()),
         }
     )
     rows = list(csv.reader(io.StringIO(table_csv(table, _spec()))))
-    assert rows[0] == ["'\tcol", "'\rcol"]
-    assert rows[1] == ["'\tlead", "'\rlead"]
+    assert rows[0] == ["'\tcol", "'\rcol", "'\ncol"]
+    assert rows[1] == ["'\tlead", "'\rlead", "'\nlead"]
 
 
 def test_csv_filename_is_safe():

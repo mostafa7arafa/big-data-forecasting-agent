@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 TABLE_ROW_CAP = 50_000
 TABLE_PAGE_SIZE = 1_000
 _JS_MAX_SAFE_INT = 2**53
-_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 _UNSAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9-]+")
 
 

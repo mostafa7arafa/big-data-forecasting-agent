@@ -49,23 +49,30 @@ def _root_of(artifact: Mapping[str, object], chart_id: str) -> str:
 def collect_artifacts(
     messages: Sequence[BaseMessage], charts: ChartStore | None = None
 ) -> list[str]:
-    """One chart/table id per lineage, in first-made order.
+    """Chart/table ids per lineage, in first-made order.
 
-    The last id drawn or selected for a root in the turn wins. Worker
-    ``charts:`` lines and messages from before versions have no root and count
-    as their own. Worker ids are accepted only when ``charts`` is provided and
-    each id matches :data:`CHART_ID_RE` and exists in ``charts``.
+    A later chart replaces an earlier chart of the same root and a later table
+    replaces an earlier table, but a ``make_table`` never replaces a chart
+    (``make_chart`` or ``draw_chart``) of the same root from the same turn:
+    both are listed, chart first. ``select_chart_version`` replaces both.
+    Worker ``charts:`` lines and messages from before versions have no root and
+    count as their own. Worker ids are accepted only when ``charts`` is
+    provided and each id matches :data:`CHART_ID_RE` and exists in ``charts``.
     """
     order: list[str] = []
-    by_root: dict[str, str] = {}
+    # root -> [chart_id, table_id, selected_id]
+    by_root: dict[str, list[str | None]] = {}
+    selected_kind: dict[str, str | None] = {}
 
-    def put(root: str, chart_id: str) -> None:
+    def slot(root: str) -> list[str | None]:
         if root not in by_root:
             order.append(root)
-        by_root[root] = chart_id
+            by_root[root] = [None, None, None]
+        return by_root[root]
 
     for message in messages:
-        if _is_tool_message(message) and message_field(message, "name") in ARTIFACT_TOOLS:
+        name = message_field(message, "name")
+        if _is_tool_message(message) and name in ARTIFACT_TOOLS:
             if message_field(message, "status") == "error":
                 continue
             artifact = message_field(message, "artifact")
@@ -73,20 +80,45 @@ def collect_artifacts(
                 continue
             aid = artifact.get("chart_id") or artifact.get("table_id")
             if isinstance(aid, str) and _valid_chart_id(aid, charts):
-                put(_root_of(artifact, aid), aid)
+                root = _root_of(artifact, aid)
+                entry = slot(root)
+                if name == "select_chart_version":
+                    entry[0] = None
+                    entry[1] = None
+                    entry[2] = aid
+                    kind = artifact.get("kind")
+                    selected_kind[root] = kind if isinstance(kind, str) else None
+                elif name == "make_table":
+                    if (
+                        entry[2] is not None
+                        and not artifact.get("revises")
+                        and selected_kind.get(root) != "table"
+                    ):
+                        entry[0] = entry[2]
+                    entry[1] = aid
+                    entry[2] = None
+                    selected_kind.pop(root, None)
+                else:
+                    entry[0] = aid
+                    entry[2] = None
+                    selected_kind.pop(root, None)
             continue
         if charts is not None and (report := worker_report(message)) is not None:
             lines = _CHARTS_LINE.findall(report)
             if lines:
                 for cid in _CHART_ID.findall(lines[-1]):
                     if _valid_chart_id(cid, charts):
-                        put(cid, cid)
+                        entry = slot(cid)
+                        entry[0] = cid
+                        entry[2] = None
     out: list[str] = []
     seen_ids: set[str] = set()
     for root in order:
-        chart_id = by_root[root]
-        if chart_id in seen_ids:
-            continue
-        seen_ids.add(chart_id)
-        out.append(chart_id)
+        chart_id, table_id, selected_id = by_root[root]
+        candidates = (selected_id,) if selected_id is not None else (chart_id, table_id)
+        for cid in candidates:
+            if cid is None or cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            out.append(cid)
     return out

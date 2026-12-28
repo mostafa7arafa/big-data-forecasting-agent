@@ -74,7 +74,13 @@ function lineageFor(rawId: string): ChartLineage | null {
   return props.chartVersions?.lineageOf(rawId) ?? null;
 }
 
+function sharesRootInAnswer(rawId: string): boolean {
+  const root = lineageFor(rawId)?.root ?? rawId;
+  return props.charts.filter((id) => (lineageFor(id)?.root ?? id) === root).length > 1;
+}
+
 function isLiveSlot(rawId: string): boolean {
+  if (sharesRootInAnswer(rawId)) return false;
   if (!props.liveSlots) return true;
   return props.liveSlots.has(`${props.turnId ?? ""}:${props.partIndex ?? 0}:${rawId}`);
 }

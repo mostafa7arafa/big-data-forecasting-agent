@@ -927,4 +927,77 @@ describe("AnswerCard", () => {
     col.unmount();
     scope.stop();
   });
+
+  it("V1 final fix #1: two cards sharing a root in one answer each show their own id, never twice the selected one", async () => {
+    const { default: ChatColumn } = await import("../../app/components/chat/ChatColumn.vue");
+    const { useChartVersions } = await import("../../app/composables/useChartVersions");
+    const { effectScope } = await import("vue");
+
+    const chartId = "c_1111111111";
+    const tableId = "c_2222222222";
+    charts[chartId] = { ...fixture("line"), chart_id: chartId, title: "Events line", switch: ["area", "table"] };
+    charts[tableId] = { ...fixture("table"), chart_id: tableId, title: "Events rows", switch: [] };
+
+    // Selected is chartId (e.g. make_table ran first, then make_chart, or user selected v1).
+    const storeItems = new Map<string, Record<string, unknown>>([
+      [`${chartId}:2026-12-27T01:00:00.000Z:${chartId}`, { root: chartId, chart_id: chartId, kind: "line", title: "Events line", segment: "full", created_at: "2026-12-27T01:00:00.000Z", by: "agent" }],
+      [`${chartId}:2026-12-27T01:00:01.000Z:${tableId}`, { root: chartId, chart_id: tableId, kind: "table", title: "Events rows", segment: "full", created_at: "2026-12-27T01:00:01.000Z", by: "agent" }],
+      [`${chartId}:selected`, { root: chartId, chart_id: chartId }],
+    ]);
+    const putItem = vi.fn(async (_ns: string[], key: string, value: Record<string, unknown>) => {
+      storeItems.set(key, value);
+    });
+    const searchItems = vi.fn(async () => ({
+      items: [...storeItems.entries()].map(([key, value]) => ({ key, value })),
+    }));
+
+    const scope = effectScope();
+    const cv = scope.run(() => useChartVersions({ store: { searchItems, putItem } }, "thread-1"))!;
+    await cv.refresh();
+
+    const t1 = turn({ id: "t1", answer: answer({ charts: [chartId] }) });
+    const t2 = turn({ id: "t2", answer: answer({ charts: [tableId] }) });
+    const t3 = turn({ id: "t3", answer: answer({ charts: [chartId, tableId] }) });
+    const col = mount(ChatColumn, {
+      props: {
+        turns: [t1, t2, t3],
+        busy: false,
+        threadLoading: false,
+        live: null,
+        error: null,
+        queued: [],
+        dataset: "demo",
+        segment: "full",
+        threadId: "thread-1",
+        apiUrl: "http://api.test",
+        chartVersions: cv,
+      },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    // Turn 3 has two cards: card 1 must be the line chart (v1), card 2 must be the table (v2).
+    const allCards = col.findAll(".chart-card");
+    expect(allCards).toHaveLength(4);
+    const t3Card1 = allCards[2]!;
+    const t3Card2 = allCards[3]!;
+    expect(t3Card1.attributes("data-kind")).toBe("line");
+    expect(t3Card1.text()).toContain("Events line");
+    expect(t3Card2.attributes("data-kind")).toBe("table");
+    expect(t3Card2.text()).toContain("Events rows");
+    // Earlier turns remain static (never revived as live).
+    expect(allCards[0]!.find('[data-part="version-trigger"]').exists()).toBe(false);
+    expect(allCards[1]!.find('[data-part="version-trigger"]').exists()).toBe(false);
+
+    // Also when selected is tableId: both cards in turn 3 still show their own ids.
+    await cv.select(chartId, tableId);
+    await flushPromises();
+    expect(t3Card1.attributes("data-kind")).toBe("line");
+    expect(t3Card1.text()).toContain("Events line");
+    expect(t3Card2.attributes("data-kind")).toBe("table");
+    expect(t3Card2.text()).toContain("Events rows");
+
+    col.unmount();
+    scope.stop();
+  });
 });

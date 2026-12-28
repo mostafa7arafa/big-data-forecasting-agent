@@ -485,7 +485,7 @@ def test_continue_twice_no_duplicates():
             {"metrics": ["event_count"]},
             "r1",
             ["Fetch total_amount"],
-            chart_titles=("Chart 1",),
+            chart_titles=("Chart A",),
             metric_col="event_count",
         )
     )
@@ -511,7 +511,7 @@ def test_continue_twice_no_duplicates():
             {"metrics": ["total_amount"]},
             "r2",
             ["Fetch monthly breakdown"],
-            chart_titles=("Chart 2", "Chart 2"),
+            chart_titles=("Chart B", "Chart B"),
             metric_col="total_amount",
         )
     )

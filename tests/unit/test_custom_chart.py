@@ -1829,3 +1829,221 @@ def test_colour_warning_for_step_bins_and_child_with_own_data(tmp_path):
     )
     warnings = validate_custom(child_own, store, _backstop=False)
     assert "9 groups share 6 colours; group the small ones" in warnings, warnings
+
+
+def test_forecast_view_colour_rules(tmp_path):
+    """Item 2a: forecast views refuse 'measured', warn on missing/other role, allow predicted/range/rule."""
+    store = ResultStore(tmp_path)
+    fc = _save(
+        store,
+        pa.table(
+            {
+                "d": [date(2025, 2, 1), date(2025, 2, 2)],
+                "yhat": [50.0, 55.0],
+                "lo_80": [40.0, 45.0],
+                "hi_80": [60.0, 65.0],
+                "s": ["A", "B"],
+            }
+        ),
+        produced_by="forecast",
+        tag="fc_col",
+    )
+    X = {"field": "d", "type": "temporal", "title": "Date"}
+    Y = {"field": "yhat", "type": "quantitative", "title": "Forecast"}
+
+    # Explicit 'measured' refused (mark, encoding value, scale range, condition) with hint to use predicted.
+    for label, vega in (
+        ("mark.color", {"data": {"name": "fc"}, "mark": {"type": "line", "color": "measured"}, "encoding": {"x": X, "y": Y}}),
+        ("mark.stroke", {"data": {"name": "fc"}, "mark": {"type": "line", "stroke": "measured"}, "encoding": {"x": X, "y": Y}}),
+        ("enc.value", {"data": {"name": "fc"}, "mark": "line", "encoding": {"x": X, "y": Y, "color": {"value": "measured"}}}),
+        (
+            "scale.range",
+            {
+                "data": {"name": "fc"},
+                "mark": "line",
+                "encoding": {
+                    "x": X,
+                    "y": Y,
+                    "color": {"field": "s", "type": "nominal", "scale": {"domain": ["A", "B"], "range": ["measured", "comparison"]}},
+                },
+            },
+        ),
+        (
+            "condition",
+            {
+                "data": {"name": "fc"},
+                "params": [{"name": "sel", "select": "point"}],
+                "mark": "line",
+                "encoding": {"x": X, "y": Y, "color": {"condition": {"param": "sel", "value": "measured"}, "value": "predicted"}},
+            },
+        ),
+    ):
+        with pytest.raises(InvalidRequestError) as exc:
+            validate_custom(_make({"fc": fc}, vega), store, _backstop=False)
+        assert "measured" in exc.value.message.lower(), (label, exc.value.message)
+        assert "predicted" in exc.value.hint.lower(), (label, exc.value.hint)
+
+    # No colour role or another role -> accepted with warning naming the view.
+    w_none = validate_custom(
+        _make({"fc": fc}, {"data": {"name": "fc"}, "mark": "line", "encoding": {"x": X, "y": Y}}),
+        store,
+        _backstop=False,
+    )
+    assert any("vega" in w and "predicted" in w for w in w_none), w_none
+
+    w_layer = validate_custom(
+        _make(
+            {"fc": fc},
+            {
+                "layer": [
+                    {"data": {"name": "fc"}, "mark": {"type": "line", "color": "predicted"}, "encoding": {"x": X, "y": Y}},
+                    {"data": {"name": "fc"}, "mark": {"type": "point", "color": "cat-1"}, "encoding": {"x": X, "y": Y}},
+                ]
+            },
+        ),
+        store,
+        _backstop=False,
+    )
+    assert any("layer[1]" in w and "predicted" in w for w in w_layer), w_layer
+
+    # Predicted, range bands, errorband, rules, comparison role, and uncoloured text marks are fine with no warning.
+    for ok_vega in (
+        {"data": {"name": "fc"}, "mark": {"type": "line", "color": "predicted"}, "encoding": {"x": X, "y": Y}},
+        {"data": {"name": "fc"}, "mark": {"type": "line", "color": "comparison"}, "encoding": {"x": X, "y": Y}},
+        {"data": {"name": "fc"}, "mark": "text", "encoding": {"x": X, "y": Y, "text": {"field": "yhat", "type": "quantitative"}}},
+        {"data": {"name": "fc"}, "mark": {"type": "area", "color": "range"}, "encoding": {"x": X, "y": {"field": "lo_80", "type": "quantitative", "title": "Lo"}, "y2": {"field": "hi_80"}}},
+        {"data": {"name": "fc"}, "mark": "errorband", "encoding": {"x": X, "y": {"field": "lo_80", "type": "quantitative", "title": "Lo"}, "y2": {"field": "hi_80"}}},
+        {"data": {"name": "fc"}, "mark": "rule", "encoding": {"x": X}},
+        {"data": {"name": "fc"}, "mark": {"type": "rule", "color": "comparison"}, "encoding": {"x": X}},
+    ):
+        warns = validate_custom(_make({"fc": fc}, ok_vega), store, _backstop=False)
+        assert not any("predicted" in w for w in warns), (ok_vega, warns)
+
+
+def test_forecast_lookup_drawn_as_measured_warns(tmp_path):
+    """Round 2 Item 5: forecast columns brought into a non-forecast view via lookup warn when drawn as measured."""
+    store = ResultStore(tmp_path)
+    ds = [date(2026, 1, 1), date(2026, 1, 2)]
+    hist = _save(store, pa.table({"period": ds, "v": [100.0, 110.0]}), tag="lk_h")
+    fc = _save(store, pa.table({"ds": ds, "yhat": [105.0, 115.0]}), produced_by="forecast", tag="lk_f")
+    X = {"field": "period", "type": "temporal", "title": "Date"}
+    Y = lambda f: {"field": f, "type": "quantitative", "title": "Units"}
+    lk = {"lookup": "period", "from": {"data": {"name": "f"}, "key": "ds", "fields": ["yhat"]}}
+
+    # Forecast column looked up into history and drawn as measured -> accepted with warning naming view.
+    w_meas = validate_custom(
+        _make({"h": hist, "f": fc}, {"data": {"name": "h"}, "transform": [lk], "mark": {"type": "line", "color": "measured"}, "encoding": {"x": X, "y": Y("yhat")}}),
+        store,
+        _backstop=False,
+    )
+    assert any("vega" in w and "forecast" in w.lower() for w in w_meas), w_meas
+
+    # Default colour (no explicit role -> theme measured) -> warns too.
+    w_def = validate_custom(
+        _make({"h": hist, "f": fc}, {"data": {"name": "h"}, "transform": [lk], "mark": "line", "encoding": {"x": X, "y": Y("yhat")}}),
+        store,
+        _backstop=False,
+    )
+    assert any("vega" in w and "forecast" in w.lower() for w in w_def), w_def
+
+    # Looked up + folded -> warns too.
+    w_fold = validate_custom(
+        _make(
+            {"h": hist, "f": fc},
+            {
+                "data": {"name": "h"},
+                "transform": [lk, {"fold": ["v", "yhat"], "as": ["k", "val"]}],
+                "mark": "line",
+                "encoding": {"x": X, "y": Y("val"), "color": {"field": "k", "type": "nominal", "title": "K"}},
+            },
+        ),
+        store,
+        _backstop=False,
+    )
+    assert any("vega" in w and "forecast" in w.lower() for w in w_fold), w_fold
+
+    # Looked up with comparison role, text mark, or used only in tooltip (drawing measured v) -> no warning.
+    for ok_vega in (
+        {"data": {"name": "h"}, "transform": [lk], "mark": {"type": "line", "color": "comparison"}, "encoding": {"x": X, "y": Y("yhat")}},
+        {"data": {"name": "h"}, "transform": [lk], "mark": "text", "encoding": {"x": X, "y": Y("yhat"), "text": {"field": "yhat", "type": "quantitative"}}},
+        {"data": {"name": "h"}, "transform": [lk], "mark": {"type": "line", "color": "measured"}, "encoding": {"x": X, "y": Y("v"), "tooltip": [{"field": "yhat", "type": "quantitative"}]}},
+    ):
+        warns = validate_custom(_make({"h": hist, "f": fc}, ok_vega), store, _backstop=False)
+        assert not any("forecast" in w.lower() for w in warns), (ok_vega, warns)
+
+
+def test_brush_window_work_capped(tmp_path):
+    """Item 5: cap rows x window ops x frame size for transforms re-run per brush step."""
+    store = ResultStore(tmp_path)
+    n = 5_000
+    big = _save(
+        store,
+        pa.table({"i": list(range(n)), "v": [float(i % 17) for i in range(n)]}),
+        tag="brush_big",
+    )
+    Q = lambda f: {"field": f, "type": "quantitative", "title": f.upper()}
+
+    def brush_spec(right_txs: list[dict]) -> dict:
+        return {
+            "data": {"name": "b"},
+            "hconcat": [
+                {
+                    "params": [{"name": "br", "select": "interval"}],
+                    "mark": "point",
+                    "encoding": {"x": Q("i"), "y": Q("v")},
+                },
+                {
+                    "transform": [{"filter": {"param": "br"}}, *right_txs],
+                    "mark": "line",
+                    "encoding": {"x": Q("i"), "y": Q("wa")},
+                },
+            ],
+        }
+
+    # Reviewer's repro: 5000 rows x 3 median ops x 2001 frame = 30,015,000 -> refused.
+    ops3 = [{"op": "median", "field": "v", "as": f"w{c}"} for c in "abc"]
+    _assert_refused(
+        store,
+        _make({"b": big}, brush_spec([{"window": ops3, "frame": [-1000, 1000], "sort": [{"field": "i"}]}])),
+        "transform[1]",
+        "brush",
+    )
+    # Unbounded / omitted frame (defaults to [null, 0] -> frame_size = rows) -> refused.
+    _assert_refused(
+        store,
+        _make({"b": big}, brush_spec([{"window": [{"op": "median", "field": "v", "as": "wa"}], "sort": [{"field": "i"}]}])),
+        "transform[1]",
+        "brush",
+    )
+    _assert_refused(
+        store,
+        _make({"b": big}, brush_spec([{"window": [{"op": "median", "field": "v", "as": "wa"}], "frame": [None, None], "sort": [{"field": "i"}]}])),
+        "transform[1]",
+        "brush",
+    )
+    # Split across multiple window transforms summing over cap (95,000 + 95,000 = 190,000 > 150,000) -> refused.
+    _assert_refused(
+        store,
+        _make(
+            {"b": big},
+            brush_spec([
+                {"window": [{"op": "mean", "field": "v", "as": "wa"}], "frame": [-9, 9], "sort": [{"field": "i"}]},
+                {"window": [{"op": "mean", "field": "v", "as": "wb"}], "frame": [-9, 9], "sort": [{"field": "i"}]},
+            ]),
+        ),
+        "transform[2]",
+        "brush",
+    )
+
+    # Small rolling window under a brush (5000 x 1 x 7 = 35,000) stays fast and passes.
+    ok_brush = brush_spec([{"window": [{"op": "mean", "field": "v", "as": "wa"}], "frame": [-6, 0], "sort": [{"field": "i"}]}])
+    assert validate_custom(_make({"b": big}, ok_brush), store, _backstop=False) == []
+
+    # Same large window WITHOUT a brush filter (runs once, not per brush step) still passes.
+    static_win = {
+        "data": {"name": "b"},
+        "transform": [{"window": [{"op": "mean", "field": "v", "as": "wa"}], "frame": [-100, 100], "sort": [{"field": "i"}]}],
+        "mark": "line",
+        "encoding": {"x": Q("i"), "y": Q("wa")},
+    }
+    assert validate_custom(_make({"b": big}, static_win), store, _backstop=False) == []

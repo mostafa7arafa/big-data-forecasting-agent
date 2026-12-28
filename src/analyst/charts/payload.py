@@ -38,6 +38,7 @@ from analyst.charts.spec import (
     ScatterChart,
     SmallMultiplesChart,
     TableChart,
+    chart_handles,
 )
 from analyst.charts.store import StoredChart
 from analyst.charts.switch import switch_options
@@ -107,6 +108,18 @@ def build_payload(
     else:
         data = _build_data(spec, ctx, geometries, geometry_dir)
         downsampled = {"from": ctx.n_from, "to": ctx.n_to} if ctx.n_to < ctx.n_from else None
+    is_fan = isinstance(spec, ForecastFanChart) or (
+        isinstance(spec, SmallMultiplesChart) and spec.inner.kind == "forecast_fan"
+    )
+    if not is_fan:
+        handles = [hid for hid in chart_handles(spec) if store.exists(hid)]
+        forecast_flags = [store.card(hid).produced_by == "forecast" for hid in handles]
+        if any(forecast_flags):
+            ctx.note(
+                "Forecast values, not measured."
+                if all(forecast_flags)
+                else "Includes forecast values, not measured."
+            )
     return {
         "version": PAYLOAD_VERSION,
         "chart_id": stored.chart_id,

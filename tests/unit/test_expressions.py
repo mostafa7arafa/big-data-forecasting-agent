@@ -323,3 +323,133 @@ def test_text_date_inspector():
     assert inspect_text_date_col(["2025-01-01 09:15:00", "2025-01-02 00:00:00"]) == (True, True, ((2025, 1, 1), (2025, 1, 2)))
     assert inspect_text_date_col(["2025-01-01", "Alpha"]) == (False, False, None)
     assert inspect_text_date_col([None, None]) == (False, False, None)
+
+
+def test_text_numbers_month_day_ranges_and_paired_intervals():
+    """Item 3: narrow exemptions met in the saved runs (neutral names)."""
+    from analyst.charts.expressions import check_text_numbers
+
+    def in_range(lo: str, hi: str):
+        return lambda s: lo <= s <= hi
+
+    # Month-day ranges within the bound handle's date range pass.
+    for text, lo, hi in (
+        ("Daily units forecast, Aug 1–7, 2025", "2025-08-01", "2025-08-07"),
+        ("Daily orders forecast (Feb 1–14, 2026)", "2026-02-01", "2026-02-14"),
+        ("Daily orders forecast: February 1–14, 2026", "2026-02-01", "2026-02-14"),
+        ("Daily orders forecast, Jan 28–Feb 3, 2026", "2026-01-28", "2026-02-03"),
+    ):
+        check_text_numbers(
+            text,
+            lambda _v: False,
+            "title",
+            allow_iso_date=in_range(lo, hi),
+        )
+
+    # Month-day ranges outside the bound range (or invalid calendar day) are refused.
+    for bad_text, lo, hi in (
+        ("Daily units forecast, Aug 1–7, 2025", "2025-08-01", "2025-08-05"),
+        ("Daily orders forecast (Feb 1–28, 2026)", "2026-02-01", "2026-02-14"),
+        ("Daily orders forecast, Feb 1–14, 2029", "2026-02-01", "2026-02-14"),
+        ("Daily orders forecast, Feb 1–30, 2026", "2026-02-01", "2026-03-01"),
+    ):
+        with pytest.raises(InvalidRequestError):
+            check_text_numbers(
+                bad_text,
+                lambda _v: False,
+                "title",
+                allow_iso_date=in_range(lo, hi),
+            )
+
+    # Paired forecast interval levels pass only when every named level is bound.
+    for ok_text in (
+        "Daily units and 80% / 95% intervals",
+        "Daily units with 80% and 95% prediction bands",
+    ):
+        check_text_numbers(
+            ok_text,
+            lambda _v: False,
+            "title",
+            forecast_levels=frozenset({80, 95}),
+        )
+
+    with pytest.raises(InvalidRequestError):
+        check_text_numbers(
+            "Daily units and 80% / 95% intervals",
+            lambda _v: False,
+            "title",
+            forecast_levels=frozenset({80}),
+        )
+    with pytest.raises(InvalidRequestError):
+        check_text_numbers(
+            "Daily units and 80% / 95% intervals",
+            lambda _v: False,
+            "title",
+            forecast_levels=frozenset(),
+        )
+    with pytest.raises(InvalidRequestError):
+        check_text_numbers(
+            "Units rose 80%",
+            lambda _v: False,
+            "title",
+            forecast_levels=frozenset({80, 95}),
+        )
+
+
+def test_text_numbers_day_first_to_ordinals_and_rank_words():
+    """Round 2 Item 1: day-first dates, 'to' ranges, ordinals, and N busiest/largest/etc."""
+    from analyst.charts.expressions import check_text_numbers
+
+    def in_range(lo: str, hi: str):
+        return lambda s: lo <= s <= hi
+
+    for text, lo, hi in (
+        ("Daily units, 1–7 August 2025", "2025-08-01", "2025-08-31"),
+        ("Daily units, August 1 to 7, 2025", "2025-08-01", "2025-08-31"),
+        ("Daily units, August 1st to 7th, 2025", "2025-08-01", "2025-08-31"),
+        ("Daily units from Aug 1, 2025 to Aug 7, 2025", "2025-08-01", "2025-08-31"),
+        ("Daily units on 7 August 2025", "2025-08-01", "2025-08-31"),
+        ("Daily units, 28 Jan – 3 Feb 2026", "2026-01-28", "2026-02-03"),
+        ("Forecast, 1–14 February 2026", "2026-02-01", "2026-02-14"),
+    ):
+        check_text_numbers(
+            text,
+            lambda _v: False,
+            "title",
+            allow_iso_date=in_range(lo, hi),
+        )
+
+    # Out-of-range or invalid calendar day must still fail.
+    for bad_text, lo, hi in (
+        ("Daily units, 1–7 August 2025", "2025-08-01", "2025-08-05"),
+        ("Daily units on 7 August 2029", "2025-08-01", "2025-08-31"),
+        ("Daily units, August 1 to 40, 2025", "2025-08-01", "2025-08-31"),
+        ("Daily units, 40 August 2025", "2025-08-01", "2025-08-31"),
+        ("Daily units, August 1st to 20th, 2025", "2025-08-01", "2025-08-07"),
+    ):
+        with pytest.raises(InvalidRequestError):
+            check_text_numbers(
+                bad_text,
+                lambda _v: False,
+                "title",
+                allow_iso_date=in_range(lo, hi),
+            )
+
+    # N busiest|largest|smallest|highest|lowest|biggest up to 50.
+    for ok_rank in (
+        "10 busiest zones",
+        "The 3 largest regions",
+        "5 smallest segments",
+        "8 highest categories",
+        "4 lowest groups",
+        "50 biggest accounts",
+    ):
+        check_text_numbers(ok_rank, lambda _v: False, "title")
+
+    for bad_rank in (
+        "51 largest regions",
+        "0 busiest zones",
+        "100 highest categories",
+    ):
+        with pytest.raises(InvalidRequestError):
+            check_text_numbers(bad_rank, lambda _v: False, "title")

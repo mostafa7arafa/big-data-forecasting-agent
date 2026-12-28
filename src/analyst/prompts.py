@@ -103,7 +103,7 @@ Without one, describe what happened, not why.
 narrative only, never as a claim.
 - Describe a method choice without "because" or "due to" ("Three backtest \
 windows; the history is short.").
-- List the chart ids `make_chart` and `make_table` returned in `charts`.
+- List the chart ids `make_chart`, `draw_chart` and `make_table` returned in `charts`.
 - List any SQL you ran in `sql`.
 - Status sentences are not part of the answer and are never checked."""
 

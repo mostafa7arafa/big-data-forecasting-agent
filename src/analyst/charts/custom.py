@@ -7,7 +7,7 @@ import math
 import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterator, Mapping
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import DecimalException
 from typing import Any, Literal, NamedTuple
 
@@ -22,6 +22,7 @@ from analyst.charts.custom_rules import (
     FILTER_FIELD_TABLE,
     FILTER_PARAM_TABLE,
     MAX_BINS,  # noqa: F401 - re-exported
+    MAX_BRUSH_WINDOW_WORK,
     MAX_CANVAS_PX,
     MAX_DENSITY_GROUPS,
     MAX_DENSITY_STEPS,  # noqa: F401 - re-exported
@@ -53,8 +54,14 @@ from analyst.charts.expressions import (
     check_expression,
     extract_datum_columns,
     inspect_text_date_col,
+    parse_text_date_value,
 )
-from analyst.data.results import ResultStore, SummaryCard
+from analyst.data.results import (
+    ResultStore,
+    SummaryCard,
+    is_numeric_type_str,
+    is_temporal_type_str,
+)
 from analyst.errors import InvalidRequestError, UnknownNameError
 
 CUSTOM_ROW_LIMIT = 5_000
@@ -200,6 +207,8 @@ class _ViewState(NamedTuple):
     derived_text_date_cols: frozenset[str] = frozenset()
     data_explicit: bool = False
     view_transforms: tuple[dict[str, Any], ...] = ()
+    after_param_filter: bool = False
+    forecast_lookup_cols: frozenset[str] = frozenset()
 
 
 def _time_unit_bucket(v: Any, unit: str) -> Any:
@@ -519,6 +528,7 @@ class _Run:
         self.handles, self.sorted_numbers, self.string_tokens, self.date_range, self.num_mod = handles, sorted_numbers, string_tokens, date_range, num_mod
         self.spec_has_non_forecast, self.forecast_levels, self.text_date_cells = spec_has_non_forecast, forecast_levels, text_date_cells
         self.views = self.transforms = 0
+        self.brush_window_work = 0
         self.warnings: list[str] = []
 
     def is_in_range_iso_date(self, text: str) -> bool:
@@ -680,10 +690,39 @@ def _check_filter_temporal_cols(
         _check_temporal_col_type(pred["field"], numeric_cols, derived_td_cols, f"{path}.field")
 
 
+def _filter_uses_param(pred: Any, params: frozenset[str]) -> bool:
+    if isinstance(pred, dict):
+        if "param" in pred:
+            return True
+        for key in ("and", "or"):
+            sub = pred.get(key)
+            if isinstance(sub, list) and any(_filter_uses_param(item, params) for item in sub):
+                return True
+        if "not" in pred:
+            return _filter_uses_param(pred["not"], params)
+        return False
+    if isinstance(pred, str) and params:
+        return any(re.search(rf"\b{re.escape(name)}\b", pred) is not None for name in params)
+    return False
+
+
+def _window_frame_size(frame: Any, est_rows: int) -> int:
+    """Effective window frame width; Vega-Lite defaults omitted frame to ``[null, 0]``."""
+    rows = max(1, est_rows)
+    if not isinstance(frame, list) or len(frame) != 2:
+        return rows
+    lo, hi = frame
+    if lo is None or hi is None:
+        return rows
+    return max(1, min(rows, abs(int(hi) - int(lo)) + 1))
+
+
 def _check_transforms(transforms: list[Any], state: _ViewState, run: _Run, path: str) -> _ViewState:
     cols, str_cols, col_lens, created = set(state.columns), set(state.string_columns), dict(state.col_max_len), set(state.created_cols)
     real_dates, text_dates, num_cols, derived_td = set(state.real_date_cols), set(state.text_date_cols), set(state.numeric_cols), set(state.derived_text_date_cols)
     has_nf, est_rows, folds, concats = state.has_non_forecast_lookup, state.est_rows, state.fold_count, state.concat_count
+    after_param = state.after_param_filter
+    fc_lookup = set(state.forecast_lookup_cols)
 
     for i, tx in enumerate(transforms):
         tp = f"{path}[{i}]"
@@ -700,6 +739,8 @@ def _check_transforms(transforms: list[Any], state: _ViewState, run: _Run, path:
 
         if kind == "filter":
             _check_filter_temporal_cols(tx["filter"], num_cols, derived_td, f"{tp}.filter")
+            if _filter_uses_param(tx["filter"], state.params):
+                after_param = True
         elif kind == "calculate":
             flags: dict[str, Any] = {}
             check_expression(tx["calculate"], columns=cols, string_columns=str_cols, col_max_len=col_lens, allow_numbers=run.calc_number_ok, params=state.params, match_stated=run.number_matches, string_tokens=run.string_tokens, path=f"{tp}.calculate", require_datum=True, allow_iso_date=run.is_in_range_iso_date, forbid_date_strings=True, flags=flags)
@@ -730,9 +771,23 @@ def _check_transforms(transforms: list[Any], state: _ViewState, run: _Run, path:
                 real_dates.add(out)
             elif refs_text or src_derived:
                 derived_td.add(out)
+            if refs & fc_lookup:
+                fc_lookup.add(out)
+            else:
+                fc_lookup.discard(out)
         elif kind in ("aggregate", "joinaggregate", "window"):
             preserve = _PRESERVE_LEN_WINDOW if kind == "window" else _PRESERVE_LEN_AGG
             ops = tx[kind]
+            if kind == "window" and after_param:
+                frame_size = _window_frame_size(tx.get("frame"), est_rows)
+                work = est_rows * len(ops) * frame_size
+                run.brush_window_work += work
+                if run.brush_window_work > MAX_BRUSH_WINDOW_WORK:
+                    raise fail(
+                        tp,
+                        f"window work after a brush/selection filter ({run.brush_window_work:,} = rows x ops x frame) exceeds limit {MAX_BRUSH_WINDOW_WORK:,}",
+                        "use a smaller window frame, fewer window ops or rows, or compute the window in run_sql",
+                    )
             if kind == "aggregate":
                 new_cols = set(tx.get("groupby") or [])
                 new_lens = {c: col_lens.get(c, _DEFAULT_COL_STR_LEN) for c in new_cols}
@@ -741,10 +796,13 @@ def _check_transforms(transforms: list[Any], state: _ViewState, run: _Run, path:
                 new_text_d = text_dates & new_cols
                 new_derived = derived_td & new_cols
                 new_num = num_cols & new_cols
+                new_fc = fc_lookup & new_cols
                 for op in ops:
                     out, fld = op["as"], op.get("field")
                     new_cols.add(out); created.add(out)
                     new_lens[out] = col_lens.get(fld, _DEFAULT_COL_STR_LEN) if op["op"] in preserve and fld else _DEFAULT_COL_STR_LEN
+                    if fld in fc_lookup:
+                        new_fc.add(out)
                     if op["op"] in preserve and fld:
                         if fld in str_cols:
                             new_strs.add(out)
@@ -758,11 +816,16 @@ def _check_transforms(transforms: list[Any], state: _ViewState, run: _Run, path:
                         new_num.add(out)
                 cols, col_lens, str_cols = new_cols, new_lens, new_strs
                 real_dates, text_dates, derived_td, num_cols = new_real, new_text_d, new_derived, new_num
+                fc_lookup = new_fc
             else:
                 for op in ops:
                     out, fld = op["as"], op.get("field")
                     cols.add(out); created.add(out)
                     col_lens[out] = col_lens.get(fld, _DEFAULT_COL_STR_LEN) if op["op"] in preserve and fld else _DEFAULT_COL_STR_LEN
+                    if fld in fc_lookup:
+                        fc_lookup.add(out)
+                    else:
+                        fc_lookup.discard(out)
                     if op["op"] in preserve and fld:
                         if out != fld:
                             real_dates.discard(out); text_dates.discard(out); derived_td.discard(out)
@@ -813,6 +876,11 @@ def _check_transforms(transforms: list[Any], state: _ViewState, run: _Run, path:
                 num_cols.add(as_v[1])
             elif all(c in real_dates for c in fold_cols):
                 real_dates.add(as_v[1])
+            fc_lookup.discard(as_v[0])
+            if any(c in fc_lookup for c in fold_cols):
+                fc_lookup.add(as_v[1])
+            else:
+                fc_lookup.discard(as_v[1])
             est_rows *= len(fold_cols)
         elif kind == "lookup":
             target_h = run.handles[tx["from"]["data"]["name"]]
@@ -831,6 +899,10 @@ def _check_transforms(transforms: list[Any], state: _ViewState, run: _Run, path:
             as_v = tx.get("as")
             added = ([as_v] if isinstance(as_v, str) else list(as_v)) if as_v is not None else fields
             cols.update(added); created.update(added)
+            if target_h.card.produced_by == "forecast":
+                fc_lookup.update(added)
+            else:
+                fc_lookup.difference_update(added)
             fb = max(target_h.col_max_len.values(), default=_DEFAULT_COL_STR_LEN)
             for nm in added:
                 real_dates.discard(nm); text_dates.discard(nm); derived_td.discard(nm); num_cols.discard(nm)
@@ -874,6 +946,8 @@ def _check_transforms(transforms: list[Any], state: _ViewState, run: _Run, path:
         text_date_cols=frozenset(text_dates),
         numeric_cols=frozenset(num_cols),
         derived_text_date_cols=frozenset(derived_td),
+        after_param_filter=after_param,
+        forecast_lookup_cols=frozenset(fc_lookup),
     )
 
 
@@ -1119,6 +1193,141 @@ def _duplicate_range_colours(item: dict[str, Any]) -> bool:
     return False
 
 
+_MARK_COLOR_PROPS = ("color", "fill", "stroke")
+_MARK_COLOR_PARTS = (
+    "point",
+    "line",
+    "box",
+    "median",
+    "outliers",
+    "rule",
+    "ticks",
+    "band",
+    "borders",
+)
+
+
+def _forecast_view_roles(
+    mark_obj: Any,
+    encoding: dict[str, Any],
+    path: str,
+) -> list[tuple[str, str]]:
+    """Collect explicit ``(role, path)`` colour assignments on a leaf view."""
+    mp = f"{path}.mark" if path else "mark"
+    ep = f"{path}.encoding" if path else "encoding"
+    found: list[tuple[str, str]] = []
+    if isinstance(mark_obj, dict):
+        for prop in _MARK_COLOR_PROPS:
+            val = mark_obj.get(prop)
+            if isinstance(val, str):
+                found.append((val, f"{mp}.{prop}"))
+        for part in _MARK_COLOR_PARTS:
+            sub = mark_obj.get(part)
+            if isinstance(sub, dict):
+                for prop in _MARK_COLOR_PROPS:
+                    val = sub.get(prop)
+                    if isinstance(val, str):
+                        found.append((val, f"{mp}.{part}.{prop}"))
+    for ch in _MARK_COLOR_PROPS:
+        defn = encoding.get(ch)
+        items = defn if isinstance(defn, list) else ([defn] if isinstance(defn, dict) else [])
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            cp = f"{ep}.{ch}[{idx}]" if isinstance(defn, list) else f"{ep}.{ch}"
+            val = item.get("value")
+            if isinstance(val, str):
+                found.append((val, f"{cp}.value"))
+            scale = item.get("scale")
+            if isinstance(scale, dict) and isinstance(scale.get("range"), list):
+                for r_idx, role in enumerate(scale["range"]):
+                    if isinstance(role, str):
+                        found.append((role, f"{cp}.scale.range[{r_idx}]"))
+            cond = item.get("condition")
+            conds = cond if isinstance(cond, list) else ([cond] if isinstance(cond, dict) else [])
+            for c_idx, c_item in enumerate(conds):
+                if isinstance(c_item, dict) and isinstance(c_item.get("value"), str):
+                    c_path = f"{cp}.condition[{c_idx}].value" if isinstance(cond, list) else f"{cp}.condition.value"
+                    found.append((c_item["value"], c_path))
+    return found
+
+
+def _check_forecast_view_colour(
+    mark_obj: Any,
+    mark_type: str,
+    encoding: dict[str, Any],
+    data_name: str,
+    path: str,
+    run: _Run,
+) -> None:
+    """Enforce that views over forecast handles never draw values as ``measured``."""
+    if mark_type == "rule":
+        return
+    roles = _forecast_view_roles(mark_obj, encoding, path)
+    for role, role_path in roles:
+        if role == "measured":
+            raise fail(
+                role_path,
+                "forecast values cannot use colour role 'measured'",
+                "use role 'predicted' for forecast values (or 'range' for uncertainty bands)",
+            )
+    role_names = {role for role, _ in roles}
+    if (
+        mark_type in ("text", "errorband")
+        or "predicted" in role_names
+        or "range" in role_names
+        or "comparison" in role_names
+    ):
+        return
+    view_name = path or "vega"
+    msg = (
+        f"{view_name}: view over forecast handle {data_name!r} does not use colour "
+        "role 'predicted'; use 'predicted' so forecast values do not look measured"
+    )
+    if msg not in run.warnings:
+        run.warnings.append(msg)
+
+
+_NON_VALUE_CHANNELS = frozenset({"tooltip", "detail", "key", "order"})
+
+
+def _check_forecast_lookup_colour(
+    mark_obj: Any,
+    mark_type: str,
+    encoding: dict[str, Any],
+    fc_lookup_cols: frozenset[str],
+    path: str,
+    run: _Run,
+) -> None:
+    """Warn when a non-forecast view draws forecast columns brought in via lookup as measured."""
+    if not fc_lookup_cols or mark_type in ("rule", "text", "errorband"):
+        return
+    used_fc_cols: list[str] = []
+    for ch, defn in encoding.items():
+        if ch in _NON_VALUE_CHANNELS:
+            continue
+        items = defn if isinstance(defn, list) else ([defn] if isinstance(defn, dict) else [])
+        for item in items:
+            if isinstance(item, dict):
+                fld = item.get("field")
+                if isinstance(fld, str) and fld in fc_lookup_cols and fld not in used_fc_cols:
+                    used_fc_cols.append(fld)
+    if not used_fc_cols:
+        return
+    roles = _forecast_view_roles(mark_obj, encoding, path)
+    role_names = {role for role, _ in roles}
+    if "predicted" in role_names or "range" in role_names or "comparison" in role_names:
+        return
+    view_name = path or "vega"
+    cols_text = ", ".join(used_fc_cols)
+    msg = (
+        f"{view_name}: view draws forecast column(s) ({cols_text}) from lookup without "
+        "a forecast role; put forecast values in a separate forecast layer with role 'predicted'"
+    )
+    if msg not in run.warnings:
+        run.warnings.append(msg)
+
+
 def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *, is_root: bool = False, axis_checked: bool = False) -> tuple[float, float, int, float, float]:
     if "repeat" in node:
         raise fail(f"{path}.repeat" if path else "repeat", "repeat is not allowed", "use layer, hconcat or facet instead")
@@ -1161,6 +1370,8 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
             derived_text_date_cols=frozenset(),
             data_explicit=True,
             view_transforms=(),
+            after_param_filter=False,
+            forecast_lookup_cols=frozenset(),
         )
     if "params" in node:
         pp = f"{path}.params" if path else "params"
@@ -1249,6 +1460,12 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
                 f"{path}.data" if path else "data",
                 "this mark view has no data source",
                 f'add data: {{"name": "{dname}"}} to the root view',
+            )
+        if cur.data_name is not None and run.handles[cur.data_name].card.produced_by == "forecast":
+            _check_forecast_view_colour(mark_obj, mark_type, cur.encoding, cur.data_name, path, run)
+        elif cur.forecast_lookup_cols:
+            _check_forecast_lookup_colour(
+                mark_obj, mark_type, cur.encoding, cur.forecast_lookup_cols, path, run
             )
         # m6: warn when a nominal or ordinal colour field has more groups than colours.
         from analyst.charts.theme import theme_config
@@ -1377,7 +1594,216 @@ def _walk_view(node: dict[str, Any], path: str, state: _ViewState, run: _Run, *,
     return tw, th, tp_n, 0.0, 0.0
 
 
-def _load_handle(store: ResultStore, name: str, handle_id: str, all_nums: list[float], str_tokens: set[str], dates: list[tuple[int, int, int]], fc_levels: set[int], text_date_cells: set[str]) -> _HandleData:
+def _add_ymd(
+    ymd: tuple[int, int, int],
+    dates: list[tuple[int, int, int]],
+    *,
+    exclusive_end: bool = False,
+) -> None:
+    dates.append(ymd)
+    if exclusive_end:
+        try:
+            d = date(*ymd)
+            if d > date(1, 1, 1):
+                prev = d - timedelta(days=1)
+                dates.append((prev.year, prev.month, prev.day))
+        except ValueError:
+            pass
+
+
+_SQL_TOKEN_RE = re.compile(
+    r"--[^\n]*|/\*.*?\*/|'(?:''|[^'])*'|\"(?:\"\"|[^\"])*\"|\b[A-Za-z_][A-Za-z0-9_]*\b|-?\d+(?:\.\d+)?|[()<>!=;,]",
+    re.DOTALL,
+)
+_SQL_CLAUSE_END = frozenset(
+    {"GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "WINDOW", "QUALIFY", "UNION", "INTERSECT", "EXCEPT"}
+)
+
+
+def _extract_sql_predicates(
+    sql: str,
+    all_nums: list[float],
+    dates: list[tuple[int, int, int]],
+) -> None:
+    """Extract date literals and WHERE/HAVING numeric literals from a ``run_sql`` query."""
+    if not sql:
+        return
+    tokens: list[str] = []
+    for m in _SQL_TOKEN_RE.finditer(sql):
+        tok = m.group(0)
+        if tok.startswith(("--", "/*")):
+            continue
+        tokens.append(tok)
+
+    depth = 0
+    pred_depths: list[int] = []
+    for i, tok in enumerate(tokens):
+        if tok == "(":
+            depth += 1
+            continue
+        if tok == ")":
+            depth = max(0, depth - 1)
+            while pred_depths and pred_depths[-1] > depth:
+                pred_depths.pop()
+            continue
+        if tok == ";":
+            pred_depths.clear()
+            continue
+        upper = tok.upper()
+        if upper in ("WHERE", "HAVING"):
+            while pred_depths and pred_depths[-1] >= depth:
+                pred_depths.pop()
+            pred_depths.append(depth)
+            continue
+        if pred_depths and pred_depths[-1] == depth and upper in _SQL_CLAUSE_END:
+            pred_depths.pop()
+            continue
+
+        if tok.startswith("'") and tok.endswith("'") and len(tok) >= 2:
+            inner = tok[1:-1].replace("''", "'").strip()
+            parsed = parse_text_date_value(inner)
+            if parsed is not None:
+                prev_idx = i - 1
+                while prev_idx >= 0 and tokens[prev_idx].upper() in ("DATE", "TIMESTAMP", "TIMESTAMPTZ"):
+                    prev_idx -= 1
+                is_lt = (
+                    prev_idx >= 0
+                    and tokens[prev_idx] == "<"
+                    and not (prev_idx + 1 < i and tokens[prev_idx + 1] in ("=", ">"))
+                )
+                _add_ymd(parsed[0], dates, exclusive_end=is_lt)
+            continue
+
+        if pred_depths and (tok[0].isdigit() or (tok[0] == "-" and len(tok) > 1 and tok[1].isdigit())):
+            try:
+                val = float(tok)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if math.isfinite(val):
+                all_nums.append(val)
+
+
+def _extract_card_query_evidence(
+    card: SummaryCard,
+    store: ResultStore,
+    all_nums: list[float],
+    str_tokens: set[str],
+    dates: list[tuple[int, int, int]],
+    text_date_cells: set[str],
+    *,
+    seen_handles: set[str] | None = None,
+) -> None:
+    """Add dates and filter values from a handle's own query (and a forecast's input handle)."""
+    if seen_handles is None:
+        seen_handles = set()
+    if card.handle_id in seen_handles:
+        return
+    seen_handles.add(card.handle_id)
+
+    if card.produced_by == "forecast":
+        input_handle = card.meta.get("input_handle")
+        if isinstance(input_handle, str) and store.exists(input_handle):
+            _extract_card_query_evidence(
+                store.card(input_handle),
+                store,
+                all_nums,
+                str_tokens,
+                dates,
+                text_date_cells,
+                seen_handles=seen_handles,
+            )
+
+    query = card.meta.get("query")
+    if isinstance(query, Mapping):
+        time_range = query.get("time_range")
+        if isinstance(time_range, (list, tuple)) and len(time_range) == 2:
+            lo_raw, hi_raw = time_range
+            if isinstance(lo_raw, str):
+                lo_p = parse_text_date_value(lo_raw.strip())
+                if lo_p is not None:
+                    _add_ymd(lo_p[0], dates)
+            if isinstance(hi_raw, str):
+                hi_p = parse_text_date_value(hi_raw.strip())
+                if hi_p is not None:
+                    _add_ymd(hi_p[0], dates, exclusive_end=True)
+        filters = query.get("filters")
+        if isinstance(filters, list):
+            for flt in filters:
+                if not isinstance(flt, Mapping):
+                    continue
+                values = flt.get("values")
+                if not isinstance(values, list):
+                    continue
+                for val in values:
+                    if isinstance(val, int | float) and not isinstance(val, bool):
+                        try:
+                            fval = float(val)
+                        except (TypeError, ValueError, OverflowError):
+                            continue
+                        if math.isfinite(fval):
+                            all_nums.append(fval)
+                    elif isinstance(val, str):
+                        s = val.strip()
+                        if not s:
+                            continue
+                        parsed = parse_text_date_value(s)
+                        if parsed is not None:
+                            _add_ymd(parsed[0], dates)
+                            text_date_cells.add(s)
+                        if len(s) <= 64:
+                            str_tokens.add(s)
+                            str_tokens.update(tok for tok in s.split() if len(tok) <= 64)
+
+    if card.produced_by == "run_sql" and isinstance(card.source, str):
+        _extract_sql_predicates(card.source, all_nums, dates)
+
+
+def _extract_card_dates_and_levels(
+    card: SummaryCard,
+    dates: list[tuple[int, int, int]],
+    fc_levels: set[int],
+    text_date_cells: set[str],
+) -> None:
+    """Read date bounds and forecast interval levels from a SummaryCard without loading rows."""
+    if card.produced_by == "forecast":
+        for cname, _ in card.columns:
+            if (m := _INTERVAL_COL_RE.fullmatch(cname)) is not None:
+                fc_levels.add(int(m.group(1)))
+    for stat in card.stats:
+        if is_temporal_type_str(stat.type):
+            for bound in (stat.min, stat.max):
+                if isinstance(bound, str):
+                    parsed = parse_text_date_value(bound.strip())
+                    if parsed is not None:
+                        _add_ymd(parsed[0], dates)
+        elif isinstance(stat.min, str) and isinstance(stat.max, str):
+            lo_p = parse_text_date_value(stat.min.strip())
+            hi_p = parse_text_date_value(stat.max.strip())
+            if lo_p is not None and hi_p is not None:
+                _add_ymd(lo_p[0], dates)
+                _add_ymd(hi_p[0], dates)
+                text_date_cells.add(stat.min.strip())
+                text_date_cells.add(stat.max.strip())
+
+
+def _extract_card_stats_numbers(card: SummaryCard, all_nums: list[float]) -> None:
+    """Fallback traced numbers for handles above CUSTOM_ROW_LIMIT (card stats + row count)."""
+    if card.rows >= 0:
+        all_nums.append(float(card.rows))
+    for stat in card.stats:
+        if not is_numeric_type_str(stat.type):
+            continue
+        for bound in (stat.min, stat.max, stat.mean):
+            if isinstance(bound, int | float) and not isinstance(bound, bool):
+                try:
+                    fval = float(bound)
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                if math.isfinite(fval):
+                    all_nums.append(fval)
+
+
+def _load_handle(store: ResultStore, name: str, handle_id: str, all_nums: list[float], str_tokens: set[str], dates: list[tuple[int, int, int]], fc_levels: set[int], text_date_cells: set[str], *, enforce_row_limit: bool = True) -> _HandleData:
     if not isinstance(handle_id, str):
         raise fail(f"data.{name}", f"handle id must be a string, got {type(handle_id).__name__}", "pass a valid handle id")
     try:
@@ -1387,8 +1813,9 @@ def _load_handle(store: ResultStore, name: str, handle_id: str, all_nums: list[f
     if not exists:
         raise fail(f"data.{name}", f"unknown result handle {handle_id!r}", "use a handle id returned by a tool call")
     card = store.card(handle_id)
-    if card.rows > CUSTOM_ROW_LIMIT:
+    if enforce_row_limit and card.rows > CUSTOM_ROW_LIMIT:
         raise fail(f"data.{name}", f"handle {handle_id} has {card.rows} rows (limit {CUSTOM_ROW_LIMIT})", "aggregate first or use a built-in chart kind")
+    _extract_card_query_evidence(card, store, all_nums, str_tokens, dates, text_date_cells)
     table = store.load(handle_id)
     if card.produced_by == "forecast":
         for cname in table.column_names:
@@ -1499,6 +1926,114 @@ def _validate_inner(spec: CustomChart, store: ResultStore) -> list[str]:
     c_traced_str(spec.title, run.make_scope(init), "title")
     _walk_view(spec.vega, "", init, run, is_root=True)
     return run.warnings
+
+
+def check_title_against_handles(
+    title: str,
+    handles: list[str] | tuple[str, ...],
+    store: ResultStore,
+) -> None:
+    """Check figures in a built-in chart or table title against bound handles.
+
+    First checks using only card metadata (date bounds, forecast levels, query
+    ranges/filters, and standard exemptions) without loading Parquet rows. Only
+    if a figure remains untraced does it load rows, and never for handles over
+    :data:`CUSTOM_ROW_LIMIT` (those fall back to card stats, row count and query
+    values).
+    """
+    try:
+        title.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise fail("title", "invalid unicode surrogate in title", "use valid UTF-8 text") from exc
+    if not any(ch.isdigit() or ch.isnumeric() for ch in title):
+        return
+
+    unique_handles = list(dict.fromkeys(handles))
+    cards: list[SummaryCard] = []
+    for idx, hid in enumerate(unique_handles):
+        name = f"h{idx}"
+        if not isinstance(hid, str):
+            raise fail(f"data.{name}", f"handle id must be a string, got {type(hid).__name__}", "pass a valid handle id")
+        try:
+            exists = store.exists(hid)
+        except UnknownNameError as exc:
+            raise fail(f"data.{name}", f"invalid handle id {hid!r}", "use a handle id returned by a tool call") from exc
+        if not exists:
+            raise fail(f"data.{name}", f"unknown result handle {hid!r}", "use a handle id returned by a tool call")
+        cards.append(store.card(hid))
+
+    from analyst.verify import numbers as num_mod
+
+    all_nums: list[float] = []
+    str_tokens: set[str] = set()
+    dates: list[tuple[int, int, int]] = []
+    fc_levels: set[int] = set()
+    text_date_cells: set[str] = set()
+    seen_query: set[str] = set()
+
+    for card in cards:
+        _extract_card_dates_and_levels(card, dates, fc_levels, text_date_cells)
+        _extract_card_query_evidence(
+            card,
+            store,
+            all_nums,
+            str_tokens,
+            dates,
+            text_date_cells,
+            seen_handles=seen_query,
+        )
+
+    init = _ViewState(
+        None,
+        frozenset(),
+        frozenset(),
+        {},
+        frozenset(),
+        False,
+        frozenset(),
+        {},
+        0,
+        0,
+        0,
+    )
+
+    def _run_check() -> None:
+        run = _Run(
+            {},
+            sorted(all_nums),
+            frozenset(str_tokens),
+            (min(dates), max(dates)) if dates else None,
+            num_mod,
+            forecast_levels=frozenset(fc_levels),
+            text_date_cells=frozenset(text_date_cells),
+        )
+        c_traced_str(title, run.make_scope(init), "title")
+
+    # Pass 1: card metadata, query values/dates, and standard exemptions (zero rows loaded).
+    try:
+        _run_check()
+        return
+    except InvalidRequestError:
+        pass
+
+    # Pass 2: load rows only for handles within CUSTOM_ROW_LIMIT; larger handles use card stats + row count.
+    for idx, card in enumerate(cards):
+        if card.rows <= CUSTOM_ROW_LIMIT:
+            _load_handle(
+                store,
+                f"h{idx}",
+                card.handle_id,
+                all_nums,
+                str_tokens,
+                dates,
+                fc_levels,
+                text_date_cells,
+                enforce_row_limit=False,
+            )
+        else:
+            _extract_card_stats_numbers(card, all_nums)
+
+    _run_check()
 
 
 def validate_custom(spec: CustomChart, store: ResultStore, *, _backstop: bool = True) -> list[str]:
