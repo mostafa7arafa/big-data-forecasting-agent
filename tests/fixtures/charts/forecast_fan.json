@@ -175,6 +175,9 @@
     "series_id": "a",
     "title": "Fan"
   },
+  "switch": [
+    "table"
+  ],
   "title": "Fan",
   "version": 1
 }

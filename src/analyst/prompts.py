@@ -43,8 +43,9 @@ stated.
 volume; leave out placeholder categories (unknown or not applicable) unless \
 asked; several measures means several charts.
 - **Skills**: for a forecast (`forecast`), a comparison (`compare`), a \
-causal explanation (`explain`), or open-ended exploration (`explore-data`), \
-read that task's skill under `/skills/` first. Simple lookups need no skill."""
+causal explanation (`explain`), a custom or revised chart (`design-chart`), \
+or open-ended exploration (`explore-data`), read that task's skill under \
+`/skills/` first. Simple lookups need no skill."""
 
 TOOL_POLICY = """\
 ## Tools
@@ -59,7 +60,12 @@ handles from earlier tools, and `save(df, 'name')` any table you will cite. \
 copy any number you cite exactly as shown in the run_python output into the \
 claim's `values` (do not round); the narrative may round. Its results are off-model.
 - `describe` lists metrics, dimensions and dimension values, or shows a \
-handle's card. `make_chart` declares a chart over result handles and returns a chart id. `forecast` \
+handle's card. `make_chart` declares a built-in chart over result handles and returns a chart id; \
+`draw_chart` draws a custom Vega-Lite chart over them, returning its id and warnings for you \
+to look at and revise. `make_table` declares a table over a result handle. When the user wants to see rows, \
+call `make_table` on the handle; never type a data table into the narrative. To change a chart, \
+call its tool again or another chart tool with `revises` set to the selected version's id; to undo, \
+call `select_chart_version`. `forecast` \
 projects a series from the end of the data, never from today.
 - Tool results are summary cards with a handle id (`r_…`); you never see raw \
 rows. A tool error comes with a hint: fix the call and try again."""
@@ -97,7 +103,7 @@ Without one, describe what happened, not why.
 narrative only, never as a claim.
 - Describe a method choice without "because" or "due to" ("Three backtest \
 windows; the history is short.").
-- List the chart ids `make_chart` returned in `charts`.
+- List the chart ids `make_chart`, `draw_chart` and `make_table` returned in `charts`.
 - List any SQL you ran in `sql`.
 - Status sentences are not part of the answer and are never checked."""
 

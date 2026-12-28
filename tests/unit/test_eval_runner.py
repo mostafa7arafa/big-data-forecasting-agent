@@ -579,3 +579,272 @@ def test_summarize_groups_claim_cites_no_evidence_as_one_reason():
         ("claim cites no evidence", 3),
         ("untraced number 12%", 1),
     ]
+
+
+# --- V1 Task 10: chart_roots, --dataset charts, --out FILE --------------------
+
+
+def test_run_case_returns_chart_roots_from_store_and_messages():
+    from langchain_core.messages import ToolMessage
+    from langgraph.store.memory import InMemoryStore
+
+    from evals.graders.agent import grade_checks
+
+    store = InMemoryStore()
+    c_ids: list[str] = []
+
+    def make_first(messages):
+        handle = next(m.artifact["handle_id"] for m in messages if isinstance(m, ToolMessage))
+        return tool_turn(
+            call(
+                "make_chart",
+                {"spec": {"kind": "bar", "title": "First", "handle": handle, "category": "area", "value": "event_count"}},
+                "mc1",
+            )
+        )
+
+    def revise_first(messages):
+        handle = next(m.artifact["handle_id"] for m in messages if isinstance(m, ToolMessage) and "handle_id" in (m.artifact or {}))
+        c1 = next(m.artifact["chart_id"] for m in messages if isinstance(m, ToolMessage) and "chart_id" in (m.artifact or {}))
+        c_ids.append(c1)
+        return tool_turn(
+            call(
+                "make_chart",
+                {
+                    "spec": {"kind": "bar", "title": "Second", "handle": handle, "category": "area", "value": "event_count", "orientation": "horizontal"},
+                    "revises": c1,
+                },
+                "mc2",
+            )
+        )
+
+    def make_separate(messages):
+        handle = next(m.artifact["handle_id"] for m in messages if isinstance(m, ToolMessage) and "handle_id" in (m.artifact or {}))
+        return tool_turn(
+            call("make_table", {"handle": handle, "title": "Rows"}, "mt1")
+        )
+
+    grouped = {"metrics": ["event_count"], "dimensions": ["area"]}
+    graph = build_graph(
+        model=ScriptedModel(
+            script=[
+                tool_turn(call("query_metrics", grouped, "q1")),
+                make_first,
+                revise_first,
+                make_separate,
+                cite_total,
+            ]
+        ),
+        store=store,
+    )
+    out = asyncio.run(run_case(ROW, model=None, graph=graph))
+    assert "error" not in out
+    assert "chart_roots" in out
+    assert len(out["answer"]["charts"]) == 2
+    roots = out["chart_roots"]
+    # First chart and its revision share one root; separate table has its own root.
+    assert len(roots) == 3
+    c1 = c_ids[0]
+    assert roots[c1] == c1
+    same_lineage = [cid for cid, r in roots.items() if r == c1]
+    assert len(same_lineage) == 2
+    assert grade_checks(out, {"gold_check": ["one_version_shown()"]})["score"] is True
+    # Handle entry includes column names (no rows); chart_roots has only id->root strings.
+    handle_entry = next(iter(out["handles"].values()))
+    assert "columns" in handle_entry and "area" in handle_entry["columns"]
+    assert all(isinstance(k, str) and isinstance(v, str) for k, v in roots.items())
+    # No PNG bytes or data rows in chart_roots or charts.
+    assert "png" not in json.dumps(out["charts"]).lower() or '"png"' not in json.dumps(out["charts"])
+    json.dumps(out)
+
+
+def test_run_case_resolves_chart_roots_from_messages_without_store():
+    from langchain_core.messages import ToolMessage
+
+    c_ids: list[str] = []
+
+    def make_first(messages):
+        handle = next(m.artifact["handle_id"] for m in messages if isinstance(m, ToolMessage))
+        return tool_turn(
+            call(
+                "make_chart",
+                {"spec": {"kind": "bar", "title": "First", "handle": handle, "category": "area", "value": "event_count"}},
+                "mc1",
+            )
+        )
+
+    def revise_first(messages):
+        handle = next(m.artifact["handle_id"] for m in messages if isinstance(m, ToolMessage) and "handle_id" in (m.artifact or {}))
+        c1 = next(m.artifact["chart_id"] for m in messages if isinstance(m, ToolMessage) and "chart_id" in (m.artifact or {}))
+        c_ids.append(c1)
+        return tool_turn(
+            call(
+                "make_chart",
+                {
+                    "spec": {"kind": "bar", "title": "Second", "handle": handle, "category": "area", "value": "event_count", "orientation": "horizontal"},
+                    "revises": c1,
+                },
+                "mc2",
+            )
+        )
+
+    grouped = {"metrics": ["event_count"], "dimensions": ["area"]}
+    # Graph compiled with store=None: run_case still reconstructs root from revises in messages.
+    graph = scripted_graph(
+        tool_turn(call("query_metrics", grouped, "q1")),
+        make_first,
+        revise_first,
+        cite_total,
+    )
+    out = asyncio.run(run_case(ROW, model=None, graph=graph))
+    assert "error" not in out
+    c1 = c_ids[0]
+    roots = out["chart_roots"]
+    assert len(roots) == 2
+    assert set(roots.values()) == {c1}
+
+
+def test_eval_agent_dataset_charts_and_out_file(monkeypatch, tmp_path, capsys):
+    from evals.target import CHARTS_DATASET_NAME
+
+    script = _eval_script()
+    # Default is single, unchanged prefix and dataset name.
+    assert script.parse_args([]).dataset == "single"
+    assert script.parse_args(["--dataset", "charts"]).dataset == "charts"
+    assert CHARTS_DATASET_NAME == "analyst-charts"
+    assert example_id("v001", dataset_name=CHARTS_DATASET_NAME) != example_id("v001")
+
+    client = FakeClient()
+    tag = sync_dataset(client, [{**ROW, "id": "v001"}], dataset_name=CHARTS_DATASET_NAME)
+    assert re.fullmatch(r"v1-[0-9a-f]{8}", tag)
+
+    async def fake_run_local(rows, *, model):
+        return [
+            {
+                "id": r["id"],
+                "category": r["category"],
+                "outputs": {
+                    "answer": {"narrative": "Done.", "claims": [], "charts": ["c_1"]},
+                    "verification": {"label": "verified", "reason": "ok"},
+                    "tools": ["query_metrics", "draw_chart", "draw_chart"],
+                    "handles": {
+                        "r_1": {
+                            "handle_id": "r_1",
+                            "produced_by": "forecast",
+                            "columns": ["ds", "yhat"],
+                            "forecast": [{"unique_id": "series", "ds": "2026-02-01", "yhat": 123.0}],
+                        }
+                    },
+                    "charts": {"c_1": {"spec": {"kind": "custom"}}},
+                    "chart_roots": {"c_1": "c_1"},
+                    "latency_s": 4.2,
+                    "usage": {"input_tokens": 1200, "output_tokens": 300, "cost": 0.0045},
+                    "tool_bytes": 512,
+                },
+                "results": [{"key": "checks", "score": True, "comment": "ok"}],
+                "passed": True,
+                "passed_strict": True,
+            }
+            for r in rows
+        ]
+
+    monkeypatch.setattr(script, "run_local", fake_run_local)
+    rows = [{"id": "v001", "category": "lookup"}, {"id": "v002", "category": "lookup"}]
+    monkeypatch.setattr(script, "load_rows", lambda path: rows)
+
+    out_file = tmp_path / "run.jsonl"
+    script.main(["--dataset", "charts", "--dry-run", "--out", str(out_file)])
+    printed = capsys.readouterr().out
+    # Summary prints per-question cost, tokens, latency and draw_chart calls for charts.
+    assert "v001" in printed and "$0.0045" in printed and "1500" in printed and "4.2s" in printed and "draw_chart=2" in printed
+
+    # --out FILE has JSON lines with answers, checks, usage, and NO rows of data.
+    lines = [json.loads(line) for line in out_file.read_text().splitlines() if line.strip()]
+    assert len(lines) == 2
+    rec = lines[0]
+    assert rec["id"] == "v001"
+    assert rec["answer"]["narrative"] == "Done."
+    assert rec["checks"] == [{"key": "checks", "score": True, "comment": "ok"}]
+    assert rec["usage"]["cost"] == pytest.approx(0.0045)
+    assert rec["draw_chart_calls"] == 2
+    assert "forecast" not in rec["handles"]["r_1"]
+    assert "yhat" not in json.dumps(rec["handles"]["r_1"]["columns"]) or "2026-02-01" not in json.dumps(rec)
+
+    # Single dataset summary does NOT print the charts per-question table.
+    script.main(["--dataset", "single", "--dry-run"])
+    single_out = capsys.readouterr().out
+    assert "draw_chart=" not in single_out
+
+
+def test_default_eval_graph_has_store():
+    """The standalone eval graph must carry a Store so chart versions and undo work."""
+    from evals.target import _default_graph
+
+    assert getattr(_default_graph(), "store", None) is not None
+
+
+def test_run_case_handle_entries_include_rows_and_column_max():
+    graph = scripted_graph(tool_turn(call("query_metrics", COUNT, "c1")), cite_total)
+    out = asyncio.run(run_case(ROW, model=None, graph=graph))
+    assert "error" not in out
+    entry = next(iter(out["handles"].values()))
+    assert entry["rows"] == 1
+    assert isinstance(entry["column_max"], dict)
+    assert entry["column_max"]["event_count"] > 0
+    json.dumps(out)
+
+
+def test_run_experiment_out_writes_real_repetition_numbers(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    script = _eval_script()
+    rows = [{**ROW, "id": "v001"}, {**ROW, "id": "v002"}]
+    monkeypatch.setattr(script, "load_rows", lambda path: rows)
+    monkeypatch.setattr(script, "sync_dataset", lambda client, rs, **kw: "v1-00000000")
+
+    class FakeExp:
+        experiment_name = "exp-reps"
+
+        def __init__(self, items):
+            self._items = items
+
+        def __aiter__(self):
+            async def gen():
+                for it in self._items:
+                    yield it
+
+            return gen()
+
+    def make_item(row):
+        return {
+            "example": SimpleNamespace(outputs=row),
+            "run": SimpleNamespace(outputs={"answer": {"narrative": "ok"}, "tools": []}),
+            "evaluation_results": {
+                "results": [
+                    SimpleNamespace(key="passed", score=True, comment="ok"),
+                    SimpleNamespace(key="passed_strict", score=True, comment="ok"),
+                ]
+            },
+        }
+
+    async def fake_aevaluate(*args, **kwargs):
+        reps = kwargs["num_repetitions"]
+        items = [make_item(r) for _ in range(reps) for r in rows]
+        return FakeExp(items)
+
+    fake_ls = types.ModuleType("langsmith")
+    fake_ls.Client = FakeClient
+    fake_ls.aevaluate = fake_aevaluate
+    monkeypatch.setitem(sys.modules, "langsmith", fake_ls)
+
+    out_file = tmp_path / "exp.jsonl"
+    args = script.parse_args(["--dataset", "charts", "--reps", "3", "--out", str(out_file)])
+    asyncio.run(script.run_experiment(rows, args))
+    records = [json.loads(line) for line in out_file.read_text().splitlines() if line.strip()]
+    by_id: dict[str, list[int]] = {}
+    for rec in records:
+        by_id.setdefault(rec["id"], []).append(rec["rep"])
+    assert by_id == {"v001": [1, 2, 3], "v002": [1, 2, 3]}
+
+

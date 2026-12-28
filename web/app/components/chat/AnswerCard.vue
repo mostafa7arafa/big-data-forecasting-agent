@@ -7,6 +7,7 @@
 import { computed, shallowReactive } from "vue";
 import AnswerPart from "./AnswerPart.vue";
 import FeedbackBar from "./FeedbackBar.vue";
+import type { ChartVersionsApi } from "../../composables/useChartVersions";
 import type { ChartPayload } from "../../lib/payload";
 import type { LiveText } from "../../lib/live";
 import type { Asked, Question, QuestionAnswers, WaitingQuestion } from "../../lib/questions";
@@ -41,6 +42,12 @@ const props = defineProps<{
   answering?: { interruptId: string; questions: Question[] | null; answers: QuestionAnswers | null } | null;
   /** Whether Continue may be offered on this card (last turn, idle, no open question). */
   canContinue?: boolean;
+  /** True while a run is active in the thread. */
+  busy?: boolean;
+  /** Store-backed chart versions for this thread. */
+  chartVersions?: ChartVersionsApi | null;
+  /** Set of "${turnId}:${partIndex}:${rawChartId}" slots that carry live controls. */
+  liveSlots?: ReadonlySet<string> | null;
 }>();
 const emit = defineEmits<{ select: []; respond: [answers: QuestionAnswers]; skip: []; continue: [] }>();
 
@@ -100,6 +107,19 @@ const parts = computed<PartView[]>(() => {
   return list;
 });
 
+/** When mounted standalone without ChatColumn, newest part per lineage in this card is live. */
+const effectiveLiveSlots = computed<ReadonlySet<string>>(() => {
+  if (props.liveSlots) return props.liveSlots;
+  const latestByRoot = new Map<string, string>();
+  parts.value.forEach((part, idx) => {
+    for (const rawId of part.charts) {
+      const root = props.chartVersions?.lineageOf(rawId)?.root ?? rawId;
+      latestByRoot.set(root, `${props.turn.id}:${idx}:${rawId}`);
+    }
+  });
+  return new Set(latestByRoot.values());
+});
+
 /** The kind of the turn's first chart that has loaded (comparing and heatmap poses). */
 const chartKind = computed<string | null>(() => {
   const cur = parts.value.at(-1)?.charts ?? [];
@@ -155,6 +175,12 @@ const partialSource = computed<Answer | null>(() => {
         :live="part.earlier ? null : live"
         :interrupted-text="part.earlier ? '' : interruptedText"
         :revealable="revealable"
+        :thread-id="threadId"
+        :turn-id="turn.id"
+        :part-index="idx"
+        :busy="busy"
+        :chart-versions="chartVersions"
+        :live-slots="effectiveLiveSlots"
         @select="emit('select')"
         @respond="(a) => emit('respond', a)"
         @skip="emit('skip')"

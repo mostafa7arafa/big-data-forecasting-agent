@@ -1,0 +1,37 @@
+{
+  "namespace": ["charts", "t-versions"],
+  "thread_id": "t-versions",
+  "items": {
+    "c_1a2b3c4d5e:2026-12-27T01:02:03.456Z:c_1a2b3c4d5e": {
+      "root": "c_1a2b3c4d5e",
+      "chart_id": "c_1a2b3c4d5e",
+      "kind": "line",
+      "title": "Average fare by hour",
+      "segment": "full",
+      "created_at": "2026-12-27T01:02:03.456Z",
+      "by": "agent"
+    },
+    "c_1a2b3c4d5e:2026-12-27T01:02:04.457Z:c_2b3c4d5e6f": {
+      "root": "c_1a2b3c4d5e",
+      "chart_id": "c_2b3c4d5e6f",
+      "kind": "area",
+      "title": "Average fare by hour, rolling average",
+      "segment": "full",
+      "created_at": "2026-12-27T01:02:04.457Z",
+      "by": "agent"
+    },
+    "c_1a2b3c4d5e:2026-12-27T01:02:05.458Z:c_3c4d5e6f7a": {
+      "root": "c_1a2b3c4d5e",
+      "chart_id": "c_3c4d5e6f7a",
+      "kind": "bar",
+      "title": "Fare by hour",
+      "segment": "full",
+      "created_at": "2026-12-27T01:02:05.458Z",
+      "by": "user"
+    },
+    "c_1a2b3c4d5e:selected": {
+      "root": "c_1a2b3c4d5e",
+      "chart_id": "c_2b3c4d5e6f"
+    }
+  }
+}

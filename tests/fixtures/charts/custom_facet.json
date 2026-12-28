@@ -1,0 +1,554 @@
+{
+  "chart_id": "c_0123456789",
+  "cutoff": "2026-06-30",
+  "data": {
+    "datasets": {
+      "panel": [
+        {
+          "group": "North",
+          "month": "Jan",
+          "value": 12.0
+        },
+        {
+          "group": "North",
+          "month": "Feb",
+          "value": 18.0
+        },
+        {
+          "group": "North",
+          "month": "Mar",
+          "value": 15.0
+        },
+        {
+          "group": "North",
+          "month": "Apr",
+          "value": 21.0
+        },
+        {
+          "group": "North",
+          "month": "May",
+          "value": 24.0
+        },
+        {
+          "group": "North",
+          "month": "Jun",
+          "value": 20.0
+        },
+        {
+          "group": "South",
+          "month": "Jan",
+          "value": 19.0
+        },
+        {
+          "group": "South",
+          "month": "Feb",
+          "value": 25.0
+        },
+        {
+          "group": "South",
+          "month": "Mar",
+          "value": 22.0
+        },
+        {
+          "group": "South",
+          "month": "Apr",
+          "value": 28.0
+        },
+        {
+          "group": "South",
+          "month": "May",
+          "value": 31.0
+        },
+        {
+          "group": "South",
+          "month": "Jun",
+          "value": 27.0
+        }
+      ]
+    },
+    "views": {
+      "light": {
+        "$schema": "https://vega.github.io/schema/vega-lite/v6.json",
+        "config": {
+          "area": {
+            "color": "#2f6fa8"
+          },
+          "axis": {
+            "domainColor": "#cfccc2",
+            "gridColor": "#cfccc2",
+            "labelColor": "#55544f",
+            "labelFont": "Public Sans",
+            "labelFontSize": 11,
+            "tickColor": "#cfccc2",
+            "titleColor": "#1d1d1b",
+            "titleFont": "Public Sans",
+            "titleFontSize": 12,
+            "titleFontWeight": 500
+          },
+          "background": "#f7f6f1",
+          "bar": {
+            "color": "#2f6fa8"
+          },
+          "boxplot": {
+            "box": {
+              "color": "#2f6fa8"
+            },
+            "median": {
+              "color": "#f7f6f1"
+            },
+            "outliers": {
+              "color": "#2f6fa8"
+            },
+            "rule": {
+              "color": "#55544f"
+            },
+            "ticks": {
+              "color": "#55544f",
+              "fill": "#55544f"
+            }
+          },
+          "errorband": {
+            "band": {
+              "color": "#d6e5f1"
+            },
+            "borders": {
+              "color": "#2f6fa8"
+            }
+          },
+          "errorbar": {
+            "rule": {
+              "color": "#55544f"
+            },
+            "ticks": {
+              "color": "#55544f",
+              "fill": "#55544f"
+            }
+          },
+          "font": "Public Sans",
+          "header": {
+            "labelColor": "#1d1d1b",
+            "labelFont": "Public Sans",
+            "titleColor": "#1d1d1b",
+            "titleFont": "Public Sans"
+          },
+          "legend": {
+            "gradientStrokeColor": "#cfccc2",
+            "labelColor": "#55544f",
+            "labelFont": "Public Sans",
+            "labelFontSize": 11,
+            "titleColor": "#1d1d1b",
+            "titleFont": "Public Sans",
+            "titleFontSize": 11
+          },
+          "line": {
+            "color": "#2f6fa8"
+          },
+          "mark": {
+            "color": "#2f6fa8"
+          },
+          "point": {
+            "color": "#2f6fa8"
+          },
+          "range": {
+            "category": [
+              "#2f6fa8",
+              "#663c19",
+              "#467328",
+              "#543a78",
+              "#aa881d",
+              "#3d929e"
+            ],
+            "cyclical": [
+              "#e7f4db",
+              "#d4dfb6",
+              "#c6c890",
+              "#bdaf6f",
+              "#b59551",
+              "#aa7c3e",
+              "#9d6330",
+              "#875027",
+              "#713e1e"
+            ],
+            "diverging": [
+              "#e7f4db",
+              "#d4dfb6",
+              "#c6c890",
+              "#bdaf6f",
+              "#b59551",
+              "#aa7c3e",
+              "#9d6330",
+              "#875027",
+              "#713e1e"
+            ],
+            "heatmap": [
+              "#e7f4db",
+              "#d4dfb6",
+              "#c6c890",
+              "#bdaf6f",
+              "#b59551",
+              "#aa7c3e",
+              "#9d6330",
+              "#875027",
+              "#713e1e"
+            ],
+            "ordinal": [
+              "#bdaf6f",
+              "#b59551",
+              "#aa7c3e",
+              "#9d6330",
+              "#875027",
+              "#713e1e"
+            ],
+            "ramp": [
+              "#e7f4db",
+              "#d4dfb6",
+              "#c6c890",
+              "#bdaf6f",
+              "#b59551",
+              "#aa7c3e",
+              "#9d6330",
+              "#875027",
+              "#713e1e"
+            ]
+          },
+          "rule": {
+            "color": "#55544f"
+          },
+          "selection": {
+            "interval": {
+              "mark": {
+                "fill": "#d6e5f1",
+                "stroke": "#2f6fa8"
+              }
+            }
+          },
+          "text": {
+            "color": "#1d1d1b",
+            "font": "Public Sans"
+          },
+          "title": {
+            "color": "#1d1d1b",
+            "font": "Public Sans",
+            "fontSize": 14,
+            "fontWeight": 600,
+            "subtitleColor": "#55544f",
+            "subtitleFont": "Public Sans",
+            "subtitleFontSize": 12
+          },
+          "view": {
+            "stroke": null
+          }
+        },
+        "data": {
+          "name": "panel"
+        },
+        "facet": {
+          "column": {
+            "field": "group",
+            "sort": null,
+            "title": "Group",
+            "type": "nominal"
+          }
+        },
+        "spec": {
+          "encoding": {
+            "x": {
+              "axis": {
+                "labelAngle": 0
+              },
+              "field": "month",
+              "sort": null,
+              "title": "Month",
+              "type": "nominal"
+            },
+            "y": {
+              "axis": {
+                "format": ",.0f"
+              },
+              "field": "value",
+              "title": "Value",
+              "type": "quantitative"
+            }
+          },
+          "height": 160,
+          "mark": {
+            "color": "#2f6fa8",
+            "type": "bar"
+          },
+          "width": {
+            "step": 28
+          }
+        }
+      },
+      "night": {
+        "$schema": "https://vega.github.io/schema/vega-lite/v6.json",
+        "config": {
+          "area": {
+            "color": "#6ea6d8"
+          },
+          "axis": {
+            "domainColor": "#2e3540",
+            "gridColor": "#2e3540",
+            "labelColor": "#a9a293",
+            "labelFont": "Public Sans",
+            "labelFontSize": 11,
+            "tickColor": "#2e3540",
+            "titleColor": "#ece5d6",
+            "titleFont": "Public Sans",
+            "titleFontSize": 12,
+            "titleFontWeight": 500
+          },
+          "background": "#10151c",
+          "bar": {
+            "color": "#6ea6d8"
+          },
+          "boxplot": {
+            "box": {
+              "color": "#6ea6d8"
+            },
+            "median": {
+              "color": "#10151c"
+            },
+            "outliers": {
+              "color": "#6ea6d8"
+            },
+            "rule": {
+              "color": "#a9a293"
+            },
+            "ticks": {
+              "color": "#a9a293",
+              "fill": "#a9a293"
+            }
+          },
+          "errorband": {
+            "band": {
+              "color": "#1b2b3b"
+            },
+            "borders": {
+              "color": "#6ea6d8"
+            }
+          },
+          "errorbar": {
+            "rule": {
+              "color": "#a9a293"
+            },
+            "ticks": {
+              "color": "#a9a293",
+              "fill": "#a9a293"
+            }
+          },
+          "font": "Public Sans",
+          "header": {
+            "labelColor": "#ece5d6",
+            "labelFont": "Public Sans",
+            "titleColor": "#ece5d6",
+            "titleFont": "Public Sans"
+          },
+          "legend": {
+            "gradientStrokeColor": "#2e3540",
+            "labelColor": "#a9a293",
+            "labelFont": "Public Sans",
+            "labelFontSize": 11,
+            "titleColor": "#ece5d6",
+            "titleFont": "Public Sans",
+            "titleFontSize": 11
+          },
+          "line": {
+            "color": "#6ea6d8"
+          },
+          "mark": {
+            "color": "#6ea6d8"
+          },
+          "point": {
+            "color": "#6ea6d8"
+          },
+          "range": {
+            "category": [
+              "#74a9de",
+              "#90561c",
+              "#8fb96a",
+              "#8a6fb6",
+              "#e6cc80",
+              "#a3d0cf"
+            ],
+            "cyclical": [
+              "#112621",
+              "#1f3b2b",
+              "#375031",
+              "#546435",
+              "#767739",
+              "#9b8943",
+              "#c19a54",
+              "#dcb072",
+              "#f7c790"
+            ],
+            "diverging": [
+              "#112621",
+              "#1f3b2b",
+              "#375031",
+              "#546435",
+              "#767739",
+              "#9b8943",
+              "#c19a54",
+              "#dcb072",
+              "#f7c790"
+            ],
+            "heatmap": [
+              "#112621",
+              "#1f3b2b",
+              "#375031",
+              "#546435",
+              "#767739",
+              "#9b8943",
+              "#c19a54",
+              "#dcb072",
+              "#f7c790"
+            ],
+            "ordinal": [
+              "#546435",
+              "#767739",
+              "#9b8943",
+              "#c19a54",
+              "#dcb072",
+              "#f7c790"
+            ],
+            "ramp": [
+              "#112621",
+              "#1f3b2b",
+              "#375031",
+              "#546435",
+              "#767739",
+              "#9b8943",
+              "#c19a54",
+              "#dcb072",
+              "#f7c790"
+            ]
+          },
+          "rule": {
+            "color": "#a9a293"
+          },
+          "selection": {
+            "interval": {
+              "mark": {
+                "fill": "#1b2b3b",
+                "stroke": "#6ea6d8"
+              }
+            }
+          },
+          "text": {
+            "color": "#ece5d6",
+            "font": "Public Sans"
+          },
+          "title": {
+            "color": "#ece5d6",
+            "font": "Public Sans",
+            "fontSize": 14,
+            "fontWeight": 600,
+            "subtitleColor": "#a9a293",
+            "subtitleFont": "Public Sans",
+            "subtitleFontSize": 12
+          },
+          "view": {
+            "stroke": null
+          }
+        },
+        "data": {
+          "name": "panel"
+        },
+        "facet": {
+          "column": {
+            "field": "group",
+            "sort": null,
+            "title": "Group",
+            "type": "nominal"
+          }
+        },
+        "spec": {
+          "encoding": {
+            "x": {
+              "axis": {
+                "labelAngle": 0
+              },
+              "field": "month",
+              "sort": null,
+              "title": "Month",
+              "type": "nominal"
+            },
+            "y": {
+              "axis": {
+                "format": ",.0f"
+              },
+              "field": "value",
+              "title": "Value",
+              "type": "quantitative"
+            }
+          },
+          "height": 160,
+          "mark": {
+            "color": "#6ea6d8",
+            "type": "bar"
+          },
+          "width": {
+            "step": 28
+          }
+        }
+      }
+    }
+  },
+  "dataset": "demo",
+  "downsampled": null,
+  "kind": "custom",
+  "notes": [],
+  "spec": {
+    "data": {
+      "panel": "r_baac7f2508"
+    },
+    "kind": "custom",
+    "title": "First-half values by group",
+    "vega": {
+      "data": {
+        "name": "panel"
+      },
+      "facet": {
+        "column": {
+          "field": "group",
+          "sort": null,
+          "title": "Group",
+          "type": "nominal"
+        }
+      },
+      "spec": {
+        "encoding": {
+          "x": {
+            "axis": {
+              "labelAngle": 0
+            },
+            "field": "month",
+            "sort": null,
+            "title": "Month",
+            "type": "nominal"
+          },
+          "y": {
+            "axis": {
+              "format": ",.0f"
+            },
+            "field": "value",
+            "title": "Value",
+            "type": "quantitative"
+          }
+        },
+        "height": 160,
+        "mark": {
+          "color": "measured",
+          "type": "bar"
+        },
+        "width": {
+          "step": 28
+        }
+      }
+    }
+  },
+  "switch": [],
+  "title": "First-half values by group",
+  "version": 1
+}

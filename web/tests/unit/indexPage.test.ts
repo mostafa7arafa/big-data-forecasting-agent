@@ -10,6 +10,8 @@ import { defineComponent, h as render, ref, shallowRef } from "vue";
 const h = vi.hoisted(() => ({
   stream: null as any,
   listThreads: vi.fn(async (): Promise<unknown[]> => []),
+  searchStore: vi.fn(async (): Promise<{ items: unknown[] }> => ({ items: [] })),
+  putStore: vi.fn(async () => {}),
   effects: [] as { channels: string[]; onEvent: (e: unknown) => void }[],
 }));
 
@@ -33,6 +35,7 @@ vi.mock("@langchain/langgraph-sdk", () => ({
       get: async () => ({}),
     };
     runs = { list: async () => [], get: async () => ({}) };
+    store = { searchItems: h.searchStore, putItem: h.putStore };
   },
 }));
 
@@ -242,5 +245,25 @@ describe("index page", () => {
     expect(tp.props("earlierTraces")).toEqual([trace1]);
     // Must NOT carry Part 1's old custom events into Part 2!
     expect(tp.props("events")).toEqual([]);
+  });
+
+  it("V1 Task 9: refreshes chart versions from the Store when a run finishes", async () => {
+    vi.stubGlobal("useRoute", () => ({ query: { thread: "t1" } }));
+    h.searchStore.mockClear();
+    const w = mountPage();
+    await flushPromises();
+    const initialCalls = h.searchStore.mock.calls.filter((c) => Array.isArray(c[0]) && c[0][0] === "charts").length;
+    expect(initialCalls).toBeGreaterThanOrEqual(1);
+
+    h.stream.isLoading.value = true;
+    await flushPromises();
+    const duringRun = h.searchStore.mock.calls.filter((c) => Array.isArray(c[0]) && c[0][0] === "charts").length;
+    expect(duringRun).toBe(initialCalls);
+
+    h.stream.isLoading.value = false;
+    await flushPromises();
+    const afterRun = h.searchStore.mock.calls.filter((c) => Array.isArray(c[0]) && c[0][0] === "charts").length;
+    expect(afterRun).toBe(initialCalls + 1);
+    w.unmount();
   });
 });

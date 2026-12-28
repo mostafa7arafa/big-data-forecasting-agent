@@ -1,5 +1,6 @@
 // Chart payload contract (version 1), mirroring src/analyst/charts/payload.py.
 // Pure TypeScript; the fixtures in tests/fixtures/charts/*.json are the source of truth.
+import type { ThemeName } from "../composables/useTheme";
 
 export class PayloadError extends Error {
   constructor(message: string) {
@@ -37,6 +38,23 @@ export type LineData = { series: { name: string; x: string[]; y: Num[] }[] };
 export type ScatterData =
   | { mode: "points"; x: Num[]; y: Num[]; color: unknown[] | null }
   | { mode: "density"; x_edges: Num[]; y_edges: Num[]; counts: number[][] };
+export type CustomData = {
+  views: Record<ThemeName, object>;
+  datasets: Record<string, Record<string, unknown>[]>;
+};
+export type TableColumnType = "number" | "integer" | "date" | "text" | "boolean";
+export type TableColumn = { name: string; type: TableColumnType; unit: string | null };
+export type TableCell = string | number | boolean | null;
+export type TableData = {
+  columns: TableColumn[];
+  rows: TableCell[][];
+  page: number;
+  page_size: number;
+  total: number;
+  shown: number;
+};
+
+export type SwitchKind = "line" | "area" | "bar" | "hbar" | "table";
 
 export type ChartBase = {
   version: 1;
@@ -46,6 +64,8 @@ export type ChartBase = {
   title: string;
   notes: string[];
   downsampled: { from: number; to: number } | null;
+  /** Valid type-switch destinations from the server (empty when none apply). */
+  switch: SwitchKind[];
   /** The chart spec as stored; its optional fields vary by kind. */
   spec: Record<string, unknown>;
 };
@@ -79,9 +99,12 @@ export type ChartPayload = ChartBase &
           y_range: [number, number];
         };
       }
+    | { kind: "custom"; data: CustomData }
+    | { kind: "table"; data: TableData }
   );
 
 export type ChartKind = ChartPayload["kind"];
+export type TablePayload = Extract<ChartPayload, { kind: "table" }>;
 
 export type RevealPayload = {
   series: {
@@ -117,7 +140,48 @@ const REQUIRED: Record<string, string[]> = {
   scatter: [],
   kpi: [],
   small_multiples: ["facets"],
+  custom: [],
+  table: ["columns", "rows"],
 };
+
+const TABLE_COL_TYPES = new Set<string>(["number", "integer", "date", "text", "boolean"]);
+const SWITCH_KINDS = new Set<string>(["line", "area", "bar", "hbar", "table"]);
+
+const isNonNegInt = (v: unknown): v is number =>
+  typeof v === "number" && Number.isInteger(v) && v >= 0;
+
+function validateTableData(data: Record<string, unknown>): void {
+  const columns = data.columns as unknown[];
+  for (const col of columns) {
+    if (
+      !isObj(col) ||
+      typeof col.name !== "string" ||
+      typeof col.type !== "string" ||
+      !TABLE_COL_TYPES.has(col.type) ||
+      (col.unit !== null && typeof col.unit !== "string")
+    ) {
+      throw new PayloadError("table payload has invalid column metadata");
+    }
+  }
+  const rows = data.rows as unknown[];
+  if (!rows.every((r) => Array.isArray(r))) {
+    throw new PayloadError("table payload rows must be arrays");
+  }
+  if (!isNonNegInt(data.page)) throw new PayloadError("table payload has invalid data.page");
+  if (!isNonNegInt(data.page_size) || data.page_size < 1) {
+    throw new PayloadError("table payload has invalid data.page_size");
+  }
+  if (!isNonNegInt(data.total)) throw new PayloadError("table payload has invalid data.total");
+  if (!isNonNegInt(data.shown) || data.shown > data.total) {
+    throw new PayloadError("table payload has invalid data.shown");
+  }
+}
+
+const isCustomViews = (v: unknown): v is Record<ThemeName, object> =>
+  isObj(v) && isObj(v.light) && isObj(v.night);
+
+const isCustomDatasets = (v: unknown): v is Record<string, Record<string, unknown>[]> =>
+  isObj(v) && Object.values(v).every((rows) => Array.isArray(rows));
 
 export function parsePayload(json: unknown): ChartPayload {
   if (!isObj(json)) throw new PayloadError("chart payload is not an object");
@@ -132,13 +196,26 @@ export function parsePayload(json: unknown): ChartPayload {
     else if (mode === "density") needArrays(json.data, kind, ["x_edges", "y_edges", "counts"]);
     else throw new PayloadError(`scatter payload has unknown mode ${String(mode)}`);
   }
+  if (kind === "custom") {
+    if (!isCustomViews(json.data.views))
+      throw new PayloadError("custom payload needs data.views.light and data.views.night objects");
+    if (!isCustomDatasets(json.data.datasets))
+      throw new PayloadError("custom payload needs data.datasets as an object of arrays");
+  }
+  if (kind === "table") {
+    validateTableData(json.data);
+  }
   const ds = json.downsampled;
   const downsampled =
     isObj(ds) && typeof ds.from === "number" && typeof ds.to === "number" ? { from: ds.from, to: ds.to } : null;
+  const sw = Array.isArray(json.switch)
+    ? json.switch.filter((k): k is SwitchKind => typeof k === "string" && SWITCH_KINDS.has(k))
+    : [];
   return {
     ...(json as object),
     notes: Array.isArray(json.notes) ? (json.notes as string[]) : [],
     spec: isObj(json.spec) ? json.spec : {},
+    switch: sw,
     downsampled,
     cutoff: typeof json.cutoff === "string" ? json.cutoff : null,
   } as ChartPayload;

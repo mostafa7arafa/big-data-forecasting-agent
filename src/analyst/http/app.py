@@ -30,10 +30,14 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.routing import APIRoute
 from langgraph.config import get_store
 from langgraph_sdk.errors import LangGraphError, NotFoundError
+from pydantic import BaseModel, ConfigDict
 
 from analyst.charts.payload import DEFAULT_WIDTH, MAX_WIDTH, MIN_WIDTH, build_payload
 from analyst.charts.reveal import reveal_actuals, uncut_engine
+from analyst.charts.spec import TableChart
 from analyst.charts.store import CHART_ID_RE, StoredChart
+from analyst.charts.switch import SWITCH_KINDS, switch_options, switch_spec
+from analyst.charts.tables import column_units, table_csv, table_filename
 from analyst.config import get_settings
 from analyst.data.dataset import DatasetConfig, load_dataset
 from analyst.data.engine import QueryError
@@ -157,10 +161,10 @@ def _service(dataset: DatasetConfig, cutoff: date | None) -> DataService:
 
 def _chart(service: DataService, dataset: DatasetConfig, cutoff: date | None, chart_id: str) -> StoredChart:
     if not CHART_ID_RE.fullmatch(chart_id):
-        raise HttpError(404, "unknown chart", "use a chart id returned by make_chart")
+        raise HttpError(404, "unknown chart", "use a chart id returned by make_chart, draw_chart or make_table")
     stored = service.charts.get(chart_id)
     if stored.dataset != dataset.name or stored.cutoff != cutoff:
-        raise HttpError(404, f"unknown chart {chart_id}", "use a chart id returned by make_chart")
+        raise HttpError(404, f"unknown chart {chart_id}", "use a chart id returned by make_chart, draw_chart or make_table")
     return stored
 
 
@@ -220,11 +224,45 @@ async def meta() -> JSONResponse:
 # ------------------------------------------------------------ charts
 
 
-def _payload(dataset_name: str, segment: str, chart_id: str, width: int, x_from, x_to) -> dict:
+def _load_chart(
+    dataset_name: str, segment: str, chart_id: str
+) -> tuple[DatasetConfig, date | None, DataService, StoredChart]:
     dataset = _dataset(dataset_name)
     cutoff = _cutoff(segment)
     service = _service(dataset, cutoff)
     stored = _chart(service, dataset, cutoff, chart_id)
+    return dataset, cutoff, service, stored
+
+
+def _payload(
+    dataset_name: str,
+    segment: str,
+    chart_id: str,
+    width: int,
+    x_from,
+    x_to,
+    page: int | None = None,
+    sort: str | None = None,
+    desc: bool | None = None,
+) -> dict:
+    dataset, _cutoff_value, service, stored = _load_chart(dataset_name, segment, chart_id)
+    if not isinstance(stored.spec, TableChart):
+        if page is not None or sort is not None or desc is not None:
+            raise HttpError(
+                400,
+                "page, sort and desc apply only to table charts",
+                "remove these parameters or use a table chart",
+            )
+        return build_payload(
+            stored,
+            service.store,
+            width=max(MIN_WIDTH, min(MAX_WIDTH, width)),
+            x_from=x_from,
+            x_to=x_to,
+            geometries={g.name: g for g in dataset.geometries},
+            geometry_dir=dataset.dir,
+        )
+    units = column_units(service.store.card(stored.spec.handle), service)
     return build_payload(
         stored,
         service.store,
@@ -233,6 +271,10 @@ def _payload(dataset_name: str, segment: str, chart_id: str, width: int, x_from,
         x_to=x_to,
         geometries={g.name: g for g in dataset.geometries},
         geometry_dir=dataset.dir,
+        page=0 if page is None else page,
+        sort=sort,
+        desc=False if desc is None else desc,
+        units=units,
     )
 
 
@@ -244,9 +286,87 @@ async def chart(
     width: int = DEFAULT_WIDTH,
     x_from: Annotated[datetime | None, Query(alias="from")] = None,
     x_to: Annotated[datetime | None, Query(alias="to")] = None,
+    page: int | None = None,
+    sort: str | None = None,
+    desc: bool | None = None,
 ) -> JSONResponse:
-    payload = await asyncio.to_thread(_payload, dataset, segment, chart_id, width, x_from, x_to)
+    payload = await asyncio.to_thread(
+        _payload, dataset, segment, chart_id, width, x_from, x_to, page, sort, desc
+    )
     return JSONResponse(payload)
+
+
+def _csv_chart(
+    dataset_name: str,
+    segment: str,
+    chart_id: str,
+    sort: str | None,
+    desc: bool | None,
+) -> tuple[str, str]:
+    _dataset, _cutoff_value, service, stored = _load_chart(dataset_name, segment, chart_id)
+    if not isinstance(stored.spec, TableChart):
+        raise HttpError(400, "chart is not a table", "use /csv only on a table chart")
+    table = service.store.load(stored.spec.handle)
+    text = table_csv(
+        table, stored.spec, sort=sort, desc=False if desc is None else desc
+    )
+    return text, table_filename(stored.spec.title)
+
+
+@app.get("/charts/{dataset}/{segment}/{chart_id}/csv")
+async def chart_csv(
+    dataset: str,
+    segment: str,
+    chart_id: str,
+    sort: str | None = None,
+    desc: bool | None = None,
+) -> Response:
+    text, filename = await asyncio.to_thread(
+        _csv_chart, dataset, segment, chart_id, sort, desc
+    )
+    return Response(
+        text.encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+class _SwitchBody(BaseModel):
+    """POST /charts/.../switch accepts exactly one known kind in a JSON body."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: str
+
+
+def _switch_chart(
+    dataset_name: str, segment: str, chart_id: str, kind: str
+) -> str:
+    dataset, cutoff, service, stored = _load_chart(dataset_name, segment, chart_id)
+    options = switch_options(stored.spec, service.store)
+    if kind not in SWITCH_KINDS or kind not in options:
+        shown = kind if len(kind) <= 40 else kind[:37] + "..."
+        raise HttpError(
+            400,
+            f"cannot switch a {stored.spec.kind} chart to {shown!r}",
+            f"available: {', '.join(options) or 'none'}",
+        )
+    new_spec = switch_spec(stored.spec, kind, service.store)
+    new_stored = service.charts.save(
+        new_spec, dataset=dataset.name, cutoff=cutoff
+    )
+    return new_stored.chart_id
+
+
+@app.post("/charts/{dataset}/{segment}/{chart_id}/switch")
+async def chart_switch(
+    dataset: str, segment: str, chart_id: str, body: _SwitchBody
+) -> JSONResponse:
+    """Switch a built-in chart to another valid kind; the browser records the version."""
+    new_id = await asyncio.to_thread(
+        _switch_chart, dataset, segment, chart_id, body.kind
+    )
+    return JSONResponse({"chart_id": new_id})
 
 
 def _reveal(dataset_name: str, segment: str, chart_id: str) -> dict:

@@ -1,4 +1,6 @@
+import math
 from datetime import date
+from decimal import Decimal
 
 import pyarrow as pa
 import pytest
@@ -3454,3 +3456,183 @@ def test_more_ratio_words_need_their_numbers(tmp_path, text):
 def test_ratio_words_beside_their_numbers_and_counted_times_pass(tmp_path, text):
     for result in _labels(ResultStore(tmp_path), text, [100.0, 204.0]):
         assert result.label == "verified", result
+
+
+def test_count_from_question_in_claim_values_has_clear_message(tmp_path):
+    store = ResultStore(tmp_path)
+    h = save(store, [100.0])
+    question = "What are the 25 busiest zones by trips?"
+    answer = Answer(
+        narrative="The 25 busiest zones are shown.",
+        claims=[
+            Claim(
+                text="The 25 busiest zones had 100 trips.",
+                type="descriptive",
+                values=[25.0, 100.0],
+                handles=[h],
+            )
+        ],
+    )
+    result = run(answer, {}, store, question=question)
+    assert result.label == "not_verified"
+    assert (
+        "25 is a count from the question, not a result: remove it from the claim's values"
+        in result.problems
+    )
+    assert "untraced number 25" not in result.problems
+
+    # A value the question does not name stays an ordinary untraced number.
+    other = Answer(
+        narrative="There were 168 points.",
+        claims=[
+            Claim(
+                text="There were 168 points.",
+                type="descriptive",
+                values=[168.0, 100.0],
+                handles=[h],
+            )
+        ],
+    )
+    res_other = run(other, {}, store, question="What are the 25 busiest zones?")
+    assert "untraced number 168" in res_other.problems
+
+
+def test_question_count_message_keeps_existing_case_verdicts(tmp_path, monkeypatch):
+    import analyst.verify.claims as claims_mod
+
+    def verify_case(case, root):
+        store = ResultStore(root / case["id"])
+        handles_cited: list[str] = []
+        if case.get("handle_values"):
+            meta: dict = {}
+            if case.get("backtest_values"):
+                meta["backtest_handle"] = save(
+                    store,
+                    case["backtest_values"],
+                    produced_by="backtest",
+                    governed=case.get("governed", True),
+                    tag=f"bt_{case['id']}",
+                )
+            card = store.save(
+                pa.table({"v": pa.array(case["handle_values"], type=pa.float64())}),
+                produced_by=case.get("produced_by", "query_metrics"),
+                source=f"{case['id']}:{case['handle_values']}",
+                governed=case.get("governed", True),
+                elapsed_s=0.0,
+                meta=meta,
+            )
+            handles_cited = [card.handle_id]
+        claim = Claim(
+            text=case["sentence"],
+            type=case.get("claim_type", "descriptive"),
+            values=case.get("claim_values", []),
+            handles=handles_cited,
+        )
+        answer = Answer(narrative=case["sentence"], claims=[claim])
+        return verify_answer(
+            answer,
+            question="",
+            handles={},
+            memory=make_memory(),
+            cutoff=date(2026, 3, 1),
+            store=store,
+        )
+
+    cases = _load_h1_cases()
+    real_problem = claims_mod._question_count_problem
+    monkeypatch.setattr(claims_mod, "_question_count_problem", lambda value, question: None)
+    old = [verify_case(case, tmp_path / "old") for case in cases]
+    monkeypatch.setattr(claims_mod, "_question_count_problem", real_problem)
+    new = [verify_case(case, tmp_path / "new") for case in cases]
+    assert [(r.label, r.problems) for r in old] == [
+        (r.label, r.problems) for r in new
+    ]
+
+    # Where the new message applies, the verdict stays not_verified.
+    store = ResultStore(tmp_path / "count")
+    h = save(store, [100.0])
+    answer = Answer(
+        narrative="The 25 busiest zones had 100 trips.",
+        claims=[
+            Claim(
+                text="The 25 busiest zones had 100 trips.",
+                type="descriptive",
+                values=[25.0, 100.0],
+                handles=[h],
+            )
+        ],
+    )
+    monkeypatch.setattr(claims_mod, "_question_count_problem", lambda value, question: None)
+    old_count = run(answer, {}, store, question="What are the 25 busiest zones?")
+    monkeypatch.setattr(claims_mod, "_question_count_problem", real_problem)
+    new_count = run(answer, {}, store, question="What are the 25 busiest zones?")
+    assert old_count.label == new_count.label == "not_verified"
+    assert old_count.problems == ["untraced number 25"]
+    assert new_count.problems == [
+        "25 is a count from the question, not a result: remove it from the claim's values"
+    ]
+
+
+# --- extremes of a long result -------------------------------------------------
+
+
+def _long_table(typ=None, n=1369):
+    import datetime as dt
+
+    days = [dt.date(2023, 1, 1) + dt.timedelta(days=i) for i in range(n)]
+    amounts = [28.0 + (i % 7) / 100 for i in range(n)]
+    amounts[750], amounts[700] = 36.480323772947045, 19.990961317976993
+    amounts[720], amounts[721] = None, float("nan")
+    if typ is not None:
+        amounts = [None if a is None or math.isnan(a) else Decimal(str(round(a, 6))) for a in amounts]
+    return pa.table(
+        {
+            "period": pa.array(days, pa.date32()),
+            "trips": pa.array([100_000 + i for i in range(n)], pa.int64()),
+            "avg_amount": pa.array(amounts, typ or pa.float64()),
+        }
+    )
+
+
+@pytest.mark.parametrize("typ", [None, pa.decimal128(18, 6)])
+def test_extremes_in_the_middle_of_a_long_result_are_traced(tmp_path, typ):
+    # The card names min and max of ALL rows, so an answer may state them.
+    from analyst.verify.trace import MAX_CELLS, load_handle_info, trace_float
+
+    store = ResultStore(tmp_path)
+    card = store.save(
+        _long_table(typ), produced_by="run_sql", source="SELECT 1", governed=False, elapsed_s=0.1
+    )
+    info = load_handle_info(store, card.handle_id)
+    assert trace_float(36.48, [info]) == pytest.approx(36.480324, abs=1e-6)
+    assert trace_float(19.99, [info]) == pytest.approx(19.990961, abs=1e-6)
+    assert trace_float(36.52, [info], derive=False) is None
+    assert sum(len(c) for c in info.columns) <= MAX_CELLS
+    # Each kept cell still stands beside its own day, in row order.
+    amounts, days = info.columns[1], info.column_dates[1]
+    assert len(amounts) == len(days) and days == sorted(days)
+    assert days[amounts.index(max(amounts))].isoformat() == "2025-01-20"
+
+
+def test_a_long_column_without_values_is_no_error():
+    from analyst.verify.trace import _extract_columns
+
+    cols, _, _ = _extract_columns(pa.table({"x": pa.array([None] * 3000, pa.float64())}))
+    assert cols == [[]]
+
+
+@pytest.mark.parametrize(
+    ("question", "answer", "left"),
+    [
+        ("Draw 25 bars with full labels", "The chart shows 25 bars.", []),
+        ("Split it into six small panels", "There are 6 panels.", []),
+        ("Plot 168 labelled points", "All 168 points are labelled.", []),
+        ("Plot 168 data points", "All 168 points are shown.", []),
+        # a change in points is a result, whoever named it first
+        ("Did the share rise 5 points?", "It rose 5 points.", [5.0]),
+        ("Did it rise 5 percentage points?", "It rose 5 percentage points.", [5.0]),
+        ("Plot 168 labelled points", "The peak is 169.", [169.0]),
+    ],
+)
+def test_counts_of_chart_parts_in_the_question(question, answer, left):
+    assert [n.value for n in extract_numbers(answer, exclude=question)] == left

@@ -18,17 +18,22 @@
 //
 // Off screen, the card freezes (Task 10a, composables/useFreeze.ts): its canvases become
 // images, its renderer unmounts, and it thaws just before it scrolls back into view.
-import { computed, inject, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
-import { API_URL, useChart, type ChartSource } from "../../composables/useChart";
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
+import { API_URL, useChart, type ChartError, type ChartSource } from "../../composables/useChart";
 import { CHART_MEMORY, type XRange } from "../../composables/useUplot";
-import type { BarData, ChartPayload, FanData, LineData, ScatterData } from "../../lib/payload";
+import type { ChartLineage, ChartVersionsApi } from "../../composables/useChartVersions";
+import type { BarData, ChartPayload, FanData, LineData, ScatterData, SwitchKind } from "../../lib/payload";
 import { widthBucket } from "../../lib/chartWidth";
 import { isoOf } from "../../lib/chartTime";
 import { handleOf } from "../../lib/chartData";
+import { formatCompact } from "../../lib/format";
+import { composePng, pngFilename } from "../../lib/chartPng";
 import { ApiError, api } from "../../lib/api";
 import type { RevealPayload } from "../../lib/payload";
 import { revealStatement } from "../../lib/reveal";
 import { useFreeze } from "../../composables/useFreeze";
+import { useTheme } from "../../composables/useTheme";
+import ChartActions from "./ChartActions.vue";
 import ChartFrame from "./ChartFrame.vue";
 import ChartSkeleton from "./ChartSkeleton.vue";
 import Line from "./renderers/Line.vue";
@@ -42,6 +47,8 @@ import Box from "./renderers/Box.vue";
 import Heatmap from "./renderers/Heatmap.vue";
 import MapChart from "./renderers/Map.vue";
 import Scatter from "./renderers/Scatter.vue";
+import Custom from "./renderers/Custom.vue";
+import TableChart from "./renderers/Table.vue";
 
 type HistogramData = Extract<ChartPayload, { kind: "histogram" }>["data"];
 type BoxData = Extract<ChartPayload, { kind: "box" }>["data"];
@@ -53,15 +60,34 @@ const props = defineProps<{
   dataset?: string;
   segment?: string;
   chartId?: string;
+  /** Original chart id from Answer.charts (lineage anchor when Store has no record yet). */
+  sourceChartId?: string;
   /** Shapes the loading skeleton before the payload says what it is. */
   kind?: string;
   apiUrl?: string;
   /** Offer "Reveal what happened" on a forecast chart. */
   revealable?: boolean;
+  /** Card controls mode: "live" on newest answer, "static" on earlier answers, false on lab fixtures. */
+  controls?: "live" | "static" | false;
+  /** Lineage record for this chart from useChartVersions, if any. */
+  lineage?: ChartLineage | null;
+  /** Plain version number tag for earlier answers (1-based). */
+  versionTag?: number | null;
+  /** True while a run is active in the thread: disables version/undo/type, keeps download. */
+  busy?: boolean;
+  /** Store-backed versions composable for select/append actions. */
+  chartVersions?: ChartVersionsApi | null;
 }>();
-const emit = defineEmits<{ loaded: [payload: ChartPayload] }>();
+const emit = defineEmits<{
+  loaded: [payload: ChartPayload];
+  select: [chartId: string];
+  undo: [];
+  switch: [kind: SwitchKind];
+}>();
 
 const root = ref<HTMLElement | null>(null);
+const customRef = ref<{ toPng: (scale: number) => Promise<Blob> } | null>(null);
+const tableRef = ref<{ csvHref: string | null } | null>(null);
 const width = ref<number | null>(null);
 const injected = inject(API_URL, null);
 const fixture = computed(() => props.payload !== undefined);
@@ -83,20 +109,25 @@ const p = computed(() => chart.payload.value);
 
 const IMPLEMENTED = new Set([
   "line", "area", "forecast_fan", "small_multiples", "kpi",
-  "bar", "histogram", "box", "heatmap", "map", "scatter",
+  "bar", "histogram", "box", "heatmap", "map", "scatter", "custom", "table",
 ]);
 const drawn = ref(false);
+const renderFailure = ref<ChartError | null>(null);
+const cardState = computed(() => (renderFailure.value ? "error" : chart.state.value));
 // The renderers' user state (zoom, toggles), kept here: they unmount while frozen.
 const memory = new Map<string, unknown>();
 provide(CHART_MEMORY, memory);
 const plotBox = ref<HTMLElement | null>(null);
-const freeze = useFreeze(plotBox, () => chart.state.value === "ready" && drawn.value);
+const freeze = useFreeze(plotBox, () => chart.state.value === "ready" && drawn.value && p.value?.kind !== "table");
+const theme = useTheme();
+let offTheme: (() => void) | null = null;
 const frozen = computed(() => freeze.frozen.value);
 
 watch(
   () => [chart.state.value, p.value] as const,
   ([s, pl]) => {
     drawn.value = false;
+    renderFailure.value = null;
     freeze.release();
     if (s === "ready" && pl) emit("loaded", pl);
   },
@@ -110,6 +141,11 @@ function onDrawn(): void {
   drawn.value = true;
   freeze.drawn();
 }
+function onCustomError(problem: { message: string; hint?: string }): void {
+  renderFailure.value = { message: problem.message, hint: problem.hint ?? "", status: null };
+  drawn.value = false;
+  freeze.release();
+}
 
 const meta = computed(() => {
   const pl = p.value;
@@ -122,6 +158,7 @@ const meta = computed(() => {
 let ro: ResizeObserver | null = null;
 onMounted(() => {
   const measure = () => {
+    if (width.value !== null && (p.value?.kind === "table" || props.kind === "table")) return;
     const b = widthBucket(root.value?.clientWidth ?? 0);
     if (b !== width.value) width.value = b;
   };
@@ -130,6 +167,13 @@ onMounted(() => {
     ro = new ResizeObserver(measure);
     ro.observe(root.value);
   }
+  offTheme = theme.onChange(() => {
+    if (renderFailure.value && p.value?.kind === "custom") {
+      renderFailure.value = null;
+      drawn.value = false;
+      freeze.release();
+    }
+  });
 });
 
 // --- zoom and pan: the window at the same width, debounced ---
@@ -145,24 +189,239 @@ function onRange(r: XRange): void {
 }
 
 onBeforeUnmount(() => {
+  alive = false;
+  cardGen++;
   ro?.disconnect();
+  offTheme?.();
+  offTheme = null;
   if (timer) clearTimeout(timer);
 });
 
-const errorText = computed(() => chart.error.value);
+const errorText = computed(() => renderFailure.value ?? chart.error.value);
+
+// --- V1 Task 9: versions, undo, type switch and PNG/CSV download ---
+let alive = true;
+let cardGen = 0;
+let switchSeq = 0;
+const switching = ref(false);
+const downloading = ref(false);
+const actionError = ref<string | null>(null);
+
+const actionsVisible = computed(() => props.controls === "live" || props.controls === "static");
+const liveControls = computed(() => props.controls === "live");
+const rootId = computed(() => props.lineage?.root ?? props.sourceChartId ?? props.chartId ?? null);
+const versionsReady = computed(() => (props.chartVersions ? props.chartVersions.ready.value : true));
+const versionsLoading = computed(() => (props.chartVersions ? props.chartVersions.loading.value : false));
+const versionsLoadError = computed(() =>
+  liveControls.value && props.chartVersions ? props.chartVersions.loadError.value : null,
+);
+const actionsError = computed(
+  () => actionError.value ?? (liveControls.value && rootId.value ? (props.chartVersions?.errorOf(rootId.value) ?? null) : null),
+);
+const tableCsvHref = computed<string | null>(() => {
+  if (p.value?.kind !== "table") return null;
+  const fromTable = tableRef.value?.csvHref;
+  if (fromTable) return fromTable;
+  if (!fixture.value && props.dataset && props.segment && props.chartId) {
+    return api(apiUrl.value).csvUrl(props.dataset, props.segment, props.chartId);
+  }
+  return null;
+});
+
+function onSelectVersion(targetId: string): void {
+  actionError.value = null;
+  emit("select", targetId);
+  const lin = props.lineage;
+  if (lin && props.chartVersions) {
+    void props.chartVersions.select(lin.root, targetId);
+  }
+}
+
+function onUndo(): void {
+  actionError.value = null;
+  emit("undo");
+  const lin = props.lineage;
+  if (!lin || !props.chartVersions) return;
+  const idx = lin.versions.findIndex((v) => v.chart_id === lin.selected);
+  if (idx > 0) {
+    void props.chartVersions.select(lin.root, lin.versions[idx - 1]!.chart_id);
+  }
+}
+
+function onRetryVersions(): void {
+  void props.chartVersions?.refresh();
+}
+
+async function onSwitchType(kind: SwitchKind): Promise<void> {
+  if (!liveControls.value || props.busy || switching.value || !versionsReady.value || versionsLoading.value) return;
+  emit("switch", kind);
+  const pl = p.value;
+  if (!pl || fixture.value || !props.dataset || !props.segment || !props.chartId) return;
+  const gen = cardGen;
+  const seq = ++switchSeq;
+  const fromId = props.chartId;
+  const lin = props.lineage ?? null;
+  const targetRoot = lin?.root ?? props.sourceChartId ?? fromId;
+  switching.value = true;
+  actionError.value = null;
+  props.chartVersions?.clearError(targetRoot);
+
+  try {
+    const { chart_id: newId } = await api(apiUrl.value).switchChart(props.dataset, props.segment, fromId, kind);
+    if (!alive || gen !== cardGen || seq !== switchSeq) return;
+    if (props.chartVersions) {
+      await props.chartVersions.append(targetRoot, {
+        chart_id: newId,
+        kind: kind === "hbar" ? "bar" : kind,
+        title: pl.title,
+        segment: props.segment,
+        by: "user",
+        seed: lin
+          ? undefined
+          : {
+              chart_id: fromId,
+              kind: pl.kind,
+              title: pl.title,
+              segment: props.segment,
+              by: "agent",
+            },
+      });
+    }
+  } catch (e) {
+    if (!alive || gen !== cardGen || seq !== switchSeq) return;
+    actionError.value =
+      e instanceof ApiError
+        ? [e.error, e.hint].filter(Boolean).join(". ")
+        : e instanceof Error
+          ? e.message
+          : String(e);
+  } finally {
+    if (alive && gen === cardGen && seq === switchSeq) {
+      switching.value = false;
+    }
+  }
+}
+
+function waitUntilDrawn(timeoutMs = 10_000): Promise<void> {
+  if (drawn.value && !frozen.value) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const timerId = setTimeout(() => {
+      stop();
+      reject(new Error("timed out waiting for chart to draw"));
+    }, timeoutMs);
+    const done = (fn: () => void) => {
+      clearTimeout(timerId);
+      stop();
+      fn();
+    };
+    const stop = watch(
+      [drawn, frozen, cardState],
+      ([d, f, s]) => {
+        if (!alive) {
+          done(() => reject(new Error("chart unmounted")));
+          return;
+        }
+        if (s === "error") {
+          done(() => reject(new Error(errorText.value?.message || "chart failed to draw")));
+          return;
+        }
+        if (d && !f) {
+          done(resolve);
+        }
+      },
+      { immediate: true },
+    );
+  });
+}
+
+async function exportPng(opts?: { triggerDownload?: boolean }): Promise<Blob> {
+  const pl = p.value;
+  if (!pl || pl.kind === "table" || !root.value) {
+    throw new Error("PNG export is not available for this chart");
+  }
+  const wasFrozen = Boolean(frozen.value);
+  downloading.value = true;
+  actionError.value = null;
+  try {
+    if (wasFrozen) {
+      freeze.thaw();
+      await nextTick();
+      await waitUntilDrawn();
+      await nextTick();
+    } else if (!drawn.value && pl.kind === "custom") {
+      await waitUntilDrawn();
+      await nextTick();
+    } else {
+      await nextTick();
+    }
+    if (!root.value) throw new Error("chart unmounted");
+    const notes = [
+      ...pl.notes,
+      ...(pl.downsampled ? [`downsampled from ${formatCompact(pl.downsampled.from)} points`] : []),
+    ];
+    const blob = await composePng(root.value, {
+      title: pl.title,
+      source: meta.value,
+      notes,
+      cutoff: pl.cutoff,
+      theme: theme.themeAt(root.value),
+      scale: 2,
+      customPng:
+        pl.kind === "custom"
+          ? (s: number) => {
+              if (!customRef.value) return Promise.reject(new Error("custom chart is not drawn"));
+              return customRef.value.toPng(s);
+            }
+          : undefined,
+    });
+    if (opts?.triggerDownload !== false && typeof document !== "undefined" && typeof URL.createObjectURL === "function") {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = pngFilename(pl.title);
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1_000);
+    }
+    return blob;
+  } catch (e) {
+    actionError.value = e instanceof Error ? e.message : String(e);
+    throw e;
+  } finally {
+    downloading.value = false;
+    if (wasFrozen && alive) {
+      freeze.freeze();
+    }
+  }
+}
+
+function onDownload(): void {
+  if (downloading.value) return;
+  void exportPng({ triggerDownload: true }).catch(() => {
+    /* actionError already holds the message */
+  });
+}
+
+defineExpose({ exportPng });
 
 // --- reveal: component memory only ---
 const isFan = computed(() => {
   const pl = p.value;
   return pl?.kind === "forecast_fan" || (pl?.kind === "small_multiples" && pl.data.inner_kind === "forecast_fan");
 });
-const canReveal = computed(() => !!props.revealable && !fixture.value && chart.state.value === "ready" && isFan.value);
+const canReveal = computed(() => !!props.revealable && !fixture.value && cardState.value === "ready" && isFan.value);
 const reveal = ref<RevealPayload | null>(null);
 const revealState = ref<"idle" | "loading" | "ready" | "error">("idle");
 const revealError = ref<string | null>(null);
 watch(
   () => [props.dataset, props.segment, props.chartId],
   () => {
+    cardGen++;
+    switchSeq++;
+    switching.value = false;
+    actionError.value = null;
     memory.clear(); // another chart: its own view and toggles
     reveal.value = null;
     revealState.value = "idle";
@@ -204,16 +463,40 @@ const statements = computed<{ name: string | null; text: string }[]>(() => {
 </script>
 
 <template>
-  <div ref="root" class="chart-card" :data-state="chart.state.value" :data-kind="p?.kind ?? kind" :data-drawn="drawn || undefined" :data-frozen="frozen ? '' : undefined">
+  <div ref="root" class="chart-card" :data-state="cardState" :data-kind="p?.kind ?? kind" :data-drawn="drawn || undefined" :data-frozen="frozen ? '' : undefined">
     <ChartFrame
       :title="p?.title ?? null"
       :meta="meta"
-      :notes="chart.state.value === 'ready' ? p?.notes : []"
-      :downsampled="chart.state.value === 'ready' ? p?.downsampled : null"
+      :notes="cardState === 'ready' ? p?.notes : []"
+      :downsampled="cardState === 'ready' ? p?.downsampled : null"
     >
-      <ChartSkeleton v-if="chart.state.value === 'loading'" :kind="kind ?? null" />
+      <template v-if="actionsVisible" #actions>
+        <ChartActions
+          :live="liveControls"
+          :lineage="lineage ?? null"
+          :version-tag="versionTag ?? null"
+          :kind="p?.kind ?? kind ?? null"
+          :switch-options="p?.switch ?? []"
+          :ready="cardState === 'ready' && !!p"
+          :busy="!!busy"
+          :switching="switching"
+          :downloading="downloading"
+          :versions-ready="versionsReady"
+          :versions-loading="versionsLoading"
+          :load-error="versionsLoadError"
+          :csv-href="tableCsvHref"
+          :error="actionsError"
+          @select="onSelectVersion"
+          @undo="onUndo"
+          @switch="onSwitchType"
+          @download="onDownload"
+          @retry-versions="onRetryVersions"
+        />
+      </template>
 
-      <div v-else-if="chart.state.value === 'error'" class="chart-card__problem" role="alert">
+      <ChartSkeleton v-if="cardState === 'loading'" :kind="kind ?? null" />
+
+      <div v-else-if="cardState === 'error'" class="chart-card__problem" role="alert">
         <p class="chart-card__head">
           <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
             <path d="M8 1.75 14.5 13.25H1.5Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.4 1.9" />
@@ -224,7 +507,7 @@ const statements = computed<{ name: string | null; text: string }[]>(() => {
         <p v-if="errorText?.hint" class="chart-card__hint">{{ errorText.hint }}</p>
       </div>
 
-      <div v-else-if="chart.state.value === 'empty'" class="chart-card__problem" data-part="empty">
+      <div v-else-if="cardState === 'empty'" class="chart-card__problem" data-part="empty">
         <p class="chart-card__head">No data to draw</p>
         <p class="chart-card__hint">The query returned no values{{ p?.cutoff ? ` up to the cutoff ${p.cutoff}` : "" }} for this chart.</p>
       </div>
@@ -260,6 +543,26 @@ const statements = computed<{ name: string | null; text: string }[]>(() => {
             <Heatmap v-else-if="p.kind === 'heatmap'" :data="(p.data as HeatmapData)" @drawn="onDrawn" />
             <MapChart v-else-if="p.kind === 'map'" :data="(p.data as MapData)" :dataset="p.dataset" :api-url="apiUrl" @drawn="onDrawn" />
             <Scatter v-else-if="p.kind === 'scatter'" :data="(p.data as ScatterData)" @drawn="onDrawn" />
+            <Custom
+              v-else-if="p.kind === 'custom'"
+              ref="customRef"
+              :data="p.data"
+              :title="p.title"
+              @drawn="onDrawn"
+              @error="onCustomError"
+            />
+            <TableChart
+              v-else-if="p.kind === 'table'"
+              ref="tableRef"
+              :data="p.data"
+              :title="p.title"
+              :dataset="fixture ? undefined : props.dataset"
+              :segment="fixture ? undefined : props.segment"
+              :chart-id="fixture ? undefined : props.chartId"
+              :api-url="fixture ? undefined : apiUrl"
+              :hide-csv="actionsVisible"
+              @drawn="onDrawn"
+            />
           </template>
           <template v-else>
             <img
@@ -304,6 +607,7 @@ const statements = computed<{ name: string | null; text: string }[]>(() => {
 <style scoped>
 .chart-card { min-width: 0; }
 .chart-card__plot { position: relative; min-width: 0; }
+.chart-card[data-kind="custom"][data-frozen] .chart-card__plot { overflow: hidden; }
 .chart-card__shot { position: absolute; display: block; max-width: none; }
 .chart-card__problem {
   display: flex;

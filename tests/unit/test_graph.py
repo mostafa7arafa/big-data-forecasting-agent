@@ -257,8 +257,150 @@ def test_tool_argument_validation_error_reaches_model():
         if isinstance(m, ToolMessage) and m.tool_call_id == "bad"
     )
     assert bad.status == "error"
+    assert bad.content.startswith("ERROR: invalid arguments for query_metrics:")
     assert "metrics" in bad.content
+    assert "HINT: " in bad.content
+    assert "errors.pydantic.dev" not in bad.content
+    assert "Error invoking tool" not in bad.content
     assert out["answer"].verification.label == "verified"
+
+
+@pytest.mark.parametrize(
+    ("name", "spec", "expected", "forbidden"),
+    [
+        (
+            "bar",
+            {"kind": "bar", "title": "t", "handle": "r_0000000000", "x": "day"},
+            ["invalid arguments for make_chart", "BarChart", "category", "value"],
+            ["LineChart", "AreaChart", "Input should be 'line'"],
+        ),
+        (
+            "heatmap",
+            {"kind": "heatmap", "title": "t", "handle": "r_0000000000", "x": "day"},
+            ["invalid arguments for make_chart", "HeatmapChart", "y", "value"],
+            ["LineChart", "BarChart"],
+        ),
+        (
+            "kpi",
+            {"kind": "kpi", "title": "t", "handle": "r_0000000000"},
+            ["invalid arguments for make_chart", "KpiChart", "value", "label"],
+            ["LineChart", "function-after"],
+        ),
+        (
+            "small_multiples",
+            {
+                "kind": "small_multiples",
+                "title": "t",
+                "facet": "g",
+                "inner": {"kind": "bar", "handle": "r_0000000000"},
+            },
+            ["invalid arguments for make_chart", "SmallMultiplesChart", "inner", "category", "value"],
+            ["LineChart", "AreaChart", "Input should be 'line'"],
+        ),
+        (
+            "unknown_kind",
+            {"kind": "piechart", "title": "t"},
+            ["invalid arguments for make_chart", "spec.kind", "bar", "heatmap", "kpi", "small_multiples"],
+            ["LineChart", "BarChart", "AreaChart"],
+        ),
+        (
+            "no_kind",
+            {"title": "t", "handle": "r_0000000000"},
+            ["invalid arguments for make_chart", "spec.kind", "bar", "heatmap", "kpi", "small_multiples"],
+            ["LineChart", "BarChart", "AreaChart"],
+        ),
+        (
+            "small_inner_unknown_kind",
+            {
+                "kind": "small_multiples",
+                "title": "t",
+                "facet": "g",
+                "inner": {"kind": "pie", "handle": "r_0000000000"},
+            },
+            [
+                "invalid arguments for make_chart",
+                "SmallMultiplesChart",
+                "inner.kind",
+                "must be one of",
+                "area",
+                "bar",
+                "forecast_fan",
+                "line",
+            ],
+            ["LineChart", "AreaChart", "category"],
+        ),
+    ],
+)
+def test_make_chart_validation_names_the_chosen_branch(
+    name, spec, expected, forbidden
+):
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("make_chart", {"spec": spec}, "bad")),
+            answer_turn("Done.", []),
+        ]
+    )
+    out = run(model, [HumanMessage("chart it")])
+    bad = next(
+        m
+        for m in out["messages"]
+        if isinstance(m, ToolMessage) and m.tool_call_id == "bad"
+    )
+    assert bad.status == "error"
+    assert bad.content.startswith("ERROR: invalid arguments for make_chart:"), bad.content
+    assert "HINT: " in bad.content
+    for text in expected:
+        assert text in bad.content, (name, text, bad.content)
+    for text in forbidden:
+        assert text not in bad.content, (name, text, bad.content)
+
+
+def test_validation_loc_keys_cut_and_hint_survives():
+    long_key = "k" * 5_000
+    model = ScriptedModel(
+        script=[
+            tool_turn(
+                call(
+                    "draw_chart",
+                    {
+                        "title": "T",
+                        "data": {long_key: 5},
+                        "spec": {"data": {"name": "main"}, "mark": "line"},
+                    },
+                    "bad_data",
+                ),
+                call(
+                    "make_chart",
+                    {
+                        "spec": {
+                            "kind": "bar",
+                            "title": "t",
+                            "handle": "r_0000000000",
+                            "category": "c",
+                            "value": "y",
+                            long_key: 1,
+                        }
+                    },
+                    "bad_spec",
+                ),
+            ),
+            answer_turn("Done.", []),
+        ]
+    )
+    out = run(model, [HumanMessage("chart it")])
+    by_id = {
+        m.tool_call_id: m
+        for m in out["messages"]
+        if isinstance(m, ToolMessage)
+    }
+    for call_id in ("bad_data", "bad_spec"):
+        msg = by_id[call_id]
+        assert msg.status == "error", msg.content
+        assert msg.content.startswith("ERROR: invalid arguments for "), msg.content
+        assert "HINT: " in msg.content, msg.content
+        assert long_key not in msg.content
+        assert "k" * 61 not in msg.content
+        assert len(msg.content) <= 4096
 
 
 def test_tool_progress_emits_on_custom_stream():

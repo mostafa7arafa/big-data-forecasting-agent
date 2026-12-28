@@ -17,6 +17,7 @@ import Composer from "../components/chat/Composer.vue";
 import { useMeta } from "../composables/useMeta";
 import { useThreads } from "../composables/useThreads";
 import { useAgent } from "../composables/useAgent";
+import { useChartVersions } from "../composables/useChartVersions";
 import type { SubmitMode } from "../composables/useSend";
 import { SHOW_BACKGROUND_RESULT, useBackgroundTasks } from "../composables/useBackgroundTasks";
 import { segmentOf } from "../lib/api";
@@ -66,9 +67,13 @@ const agent = useAgent({
   ensureThread: (question) => threads.ensure(question),
 });
 
+const chartVersions = useChartVersions(client, threadId);
+
 // Which threads wait for an answer changes when a run ends; the thread just left may too.
+// Chart versions are also read again when a run ends so newly created/revised charts appear.
 watch([threadId, () => agent.isLoading.value], ([id, going], [oldId, was]) => {
   if (id !== oldId || (was && !going)) void threads.refresh();
+  if (id === oldId && was && !going) void chartVersions.refresh();
 });
 
 const ctx = computed(() => threads.context.value);
@@ -262,6 +267,7 @@ function onNew() {
         :compacted="agent.compacted.value"
         :waiting="agent.waiting.value"
         :answering="agent.answering.value"
+        :chart-versions="chartVersions"
         @select="selectTurn"
         @respond="agent.respond"
         @skip="agent.skipQuestion"

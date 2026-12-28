@@ -56,6 +56,11 @@
     "x": "ds",
     "y": "v"
   },
+  "switch": [
+    "line",
+    "bar",
+    "table"
+  ],
   "title": "Area",
   "version": 1
 }

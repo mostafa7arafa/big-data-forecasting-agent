@@ -37,6 +37,20 @@ export function useSvgFrame(host: Ref<HTMLElement | null>, onDraw: () => void) {
   return { width, redraw };
 }
 
+const canvasScalers = new WeakMap<HTMLCanvasElement, (dpr?: number) => void>();
+
+/**
+ * Temporarily redraw a `useCanvas`-managed canvas at an explicit devicePixelRatio
+ * (or restore the screen's native DPR when `dpr` is undefined). Returns true if the
+ * canvas is managed by `useCanvas`.
+ */
+export function redrawCanvasAtDpr(canvas: HTMLCanvasElement, dpr?: number): boolean {
+  const fn = canvasScalers.get(canvas);
+  if (!fn) return false;
+  fn(dpr);
+  return true;
+}
+
 export function useCanvas(
   canvas: Ref<HTMLCanvasElement | null>,
   paint: (ctx: CanvasRenderingContext2D, tok: Tokens, theme: ThemeName, width: number, height: number) => void,
@@ -46,13 +60,14 @@ export function useCanvas(
   let off: (() => void) | null = null;
   let ro: ResizeObserver | null = null;
   let alive = true;
+  let registeredEl: HTMLCanvasElement | null = null;
 
-  function redraw(tokens?: Tokens): void {
+  function redraw(tokens?: Tokens, dprOverride?: number): void {
     const el = canvas.value;
     if (!el || !alive) return;
     const width = Math.floor(el.clientWidth || el.parentElement?.clientWidth || 0) || 640;
     const height = Math.floor(el.clientHeight || 0) || 200;
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = dprOverride ?? (window.devicePixelRatio || 1);
     el.width = Math.max(1, Math.floor(width * dpr));
     el.height = Math.max(1, Math.floor(height * dpr));
     const ctx = el.getContext("2d");
@@ -61,10 +76,14 @@ export function useCanvas(
       ctx.clearRect(0, 0, width, height);
       paint(ctx, tokens ?? theme.tokens(el), theme.themeAt(el), width, height);
     }
-    onDraw();
+    if (dprOverride === undefined) onDraw();
   }
 
   onMounted(() => {
+    if (canvas.value) {
+      registeredEl = canvas.value;
+      canvasScalers.set(registeredEl, (dpr) => redraw(undefined, dpr));
+    }
     redraw();
     off = theme.onChange(() => {
       if (canvas.value) redraw(theme.tokens(canvas.value));
@@ -80,6 +99,10 @@ export function useCanvas(
 
   onBeforeUnmount(() => {
     alive = false;
+    if (registeredEl) {
+      canvasScalers.delete(registeredEl);
+      registeredEl = null;
+    }
     off?.();
     ro?.disconnect();
   });

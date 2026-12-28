@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from analyst.charts._inner import InnerSpec
+from analyst.charts.custom import CustomChart
 
 _EXTRA_FORBID = ConfigDict(extra="forbid")
 
@@ -161,7 +162,16 @@ class SmallMultiplesChart(BaseModel):
         return self
 
 
-ChartSpec = Annotated[
+class TableChart(BaseModel):
+    model_config = _EXTRA_FORBID
+
+    kind: Literal["table"] = "table"
+    title: str = Field(min_length=1, max_length=120)
+    handle: str
+    columns: list[str] | None = None
+
+
+BuiltinChartSpec = Annotated[
     LineChart
     | AreaChart
     | ForecastFanChart
@@ -176,6 +186,23 @@ ChartSpec = Annotated[
     Field(discriminator="kind"),
 ]
 
+ChartSpec = Annotated[
+    LineChart
+    | AreaChart
+    | ForecastFanChart
+    | BarChart
+    | HeatmapChart
+    | MapChart
+    | HistogramChart
+    | BoxChart
+    | ScatterChart
+    | KpiChart
+    | SmallMultiplesChart
+    | TableChart
+    | CustomChart,
+    Field(discriminator="kind"),
+]
+
 
 def chart_handles(spec: ChartSpec) -> list[str]:
     seen: set[str] = set()
@@ -186,7 +213,10 @@ def chart_handles(spec: ChartSpec) -> list[str]:
             seen.add(handle)
             out.append(handle)
 
-    if isinstance(spec, LineChart | AreaChart | BarChart | HeatmapChart | MapChart):
+    if isinstance(spec, CustomChart):
+        for handle in spec.data.values():
+            add(handle)
+    elif isinstance(spec, LineChart | AreaChart | BarChart | HeatmapChart | MapChart):
         add(spec.handle)
     elif isinstance(spec, ForecastFanChart):
         add(spec.forecast_handle)
@@ -195,6 +225,8 @@ def chart_handles(spec: ChartSpec) -> list[str]:
     elif isinstance(spec, KpiChart):
         add(spec.handle)
         add(spec.trend_handle)
+    elif isinstance(spec, TableChart):
+        add(spec.handle)
     elif isinstance(spec, SmallMultiplesChart):
         inner = spec.inner
         if inner.kind == "line" or inner.kind == "bar" or inner.kind == "area":

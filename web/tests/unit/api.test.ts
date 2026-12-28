@@ -55,4 +55,72 @@ describe("api", () => {
     expect(segmentOf("2026-06-30")).toBe("2026-06-30");
     expect(segmentOf("2026-06-30T00:00:00")).toBe("2026-06-30");
   });
+  it("fetches a table page with optional sort and desc", async () => {
+    const tablePayload = {
+      version: 1,
+      chart_id: "c_0123456789",
+      kind: "table",
+      dataset: "demo",
+      cutoff: null,
+      title: "Sample",
+      notes: [],
+      downsampled: null,
+      spec: { kind: "table", title: "Sample", handle: "r_1", columns: null },
+      data: {
+        columns: [{ name: "n", type: "integer", unit: null }],
+        rows: [[1], [2]],
+        page: 1,
+        page_size: 1000,
+        total: 1002,
+        shown: 1002,
+      },
+    };
+    const f = vi.fn(async () => json(200, tablePayload));
+    vi.stubGlobal("fetch", f);
+    const a = api("http://h/");
+    const p1 = await a.table("demo", "full", "c_0123456789", { page: 0 });
+    expect(p1.kind).toBe("table");
+    expect(f.mock.calls[0]![0]).toBe("http://h/charts/demo/full/c_0123456789?page=0");
+    await a.table("demo", "2026-06-30", "c_0123456789", { page: 2, sort: "n", desc: true });
+    expect(f.mock.calls[1]![0]).toBe("http://h/charts/demo/2026-06-30/c_0123456789?page=2&sort=n&desc=true");
+    await a.table("demo", "full", "c_0123456789", { page: 0, sort: "n", desc: false });
+    expect(f.mock.calls[2]![0]).toBe("http://h/charts/demo/full/c_0123456789?page=0&sort=n&desc=false");
+  });
+  it("rejects non-table payloads from api().table()", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(readFileSync(FIX, "utf8"), { status: 200 })));
+    await expect(api("http://h").table("demo", "full", "c_1", { page: 0 })).rejects.toThrow(/table/);
+  });
+  it("builds csvUrl carrying the current sort or omitting it for original order", () => {
+    const a = api("http://h/");
+    expect(a.csvUrl("demo", "full", "c_1")).toBe("http://h/charts/demo/full/c_1/csv");
+    expect(a.csvUrl("demo", "full", "c_1", {})).toBe("http://h/charts/demo/full/c_1/csv");
+    expect(a.csvUrl("demo", "full", "c_1", { sort: "col a", desc: false })).toBe(
+      "http://h/charts/demo/full/c_1/csv?sort=col+a&desc=false",
+    );
+    expect(a.csvUrl("demo", "2026-06-30", "c_1", { sort: "amount", desc: true })).toBe(
+      "http://h/charts/demo/2026-06-30/c_1/csv?sort=amount&desc=true",
+    );
+    expect(api("").csvUrl("demo", "full", "c_1", { sort: "x", desc: true })).toBe(
+      "/charts/demo/full/c_1/csv?sort=x&desc=true",
+    );
+  });
+  it("posts switchChart with kind and returns new chart_id or surfaces server hint on 400", async () => {
+    const f = vi
+      .fn()
+      .mockResolvedValueOnce(json(200, { chart_id: "c_2b3c4d5e6f" }))
+      .mockResolvedValueOnce(json(400, { error: "cannot switch a scatter chart to 'bar'", hint: "available: table" }));
+    vi.stubGlobal("fetch", f);
+    const a = api("http://h/");
+    const res = await a.switchChart("demo", "2026-06-30", "c_1a2b3c4d5e", "bar");
+    expect(res).toEqual({ chart_id: "c_2b3c4d5e6f" });
+    const [url, init] = f.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("http://h/charts/demo/2026-06-30/c_1a2b3c4d5e/switch");
+    expect(init.method).toBe("POST");
+    expect(JSON.parse(String(init.body))).toEqual({ kind: "bar" });
+    await expect(a.switchChart("demo", "full", "c_1a2b3c4d5e", "bar")).rejects.toMatchObject({
+      status: 400,
+      error: "cannot switch a scatter chart to 'bar'",
+      hint: "available: table",
+    });
+  });
 });

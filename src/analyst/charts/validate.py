@@ -3,6 +3,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from analyst.charts._inner import InnerArea, InnerBar, InnerFan, InnerLine, InnerSpec
+from analyst.charts.custom import (
+    CustomChart,
+    check_title_against_handles,
+    validate_custom,
+)
 from analyst.charts.spec import (
     AreaChart,
     BarChart,
@@ -16,8 +21,10 @@ from analyst.charts.spec import (
     MapChart,
     ScatterChart,
     SmallMultiplesChart,
+    TableChart,
     chart_handles,
 )
+from analyst.charts.tables import resolve_columns
 from analyst.data.dataset import GeometrySpec
 from analyst.data.results import (
     INTERVAL_HINT,
@@ -34,15 +41,28 @@ def validate_spec(
     spec: ChartSpec,
     store: ResultStore,
     geometries: Mapping[str, GeometrySpec],
+    *,
+    check_title: bool = True,
 ) -> None:
+    if isinstance(spec, CustomChart):
+        validate_custom(spec, store)
+        return
+    title_handles: list[str] = []
     for handle_id in chart_handles(spec):
         card = _require_handle(store, handle_id)
+        title_handles.append(handle_id)
         if isinstance(spec, ForecastFanChart) and handle_id == spec.forecast_handle:
             _validate_forecast_fan(spec, store, card)
+            input_handle = card.meta.get("input_handle")
+            if isinstance(input_handle, str) and store.exists(input_handle):
+                title_handles.append(input_handle)
         elif isinstance(spec, SmallMultiplesChart) and spec.inner.kind == "forecast_fan":
             inner: InnerFan = spec.inner  # type: ignore[assignment]
             if handle_id == inner.forecast_handle:
                 _validate_forecast_fan_inner(inner, store, card)
+                input_handle = card.meta.get("input_handle")
+                if isinstance(input_handle, str) and store.exists(input_handle):
+                    title_handles.append(input_handle)
 
     if isinstance(spec, (LineChart, AreaChart)):
         card = _require_handle(store, spec.handle)
@@ -108,6 +128,11 @@ def validate_spec(
             _require_numeric(trend_card, spec.trend_handle, spec.trend_y, role="trend_y")  # type: ignore[arg-type]
     elif isinstance(spec, SmallMultiplesChart):
         _validate_inner(spec.inner, store, facet=spec.facet)
+    elif isinstance(spec, TableChart):
+        card = _require_handle(store, spec.handle)
+        resolve_columns(_column_names(card), spec)
+    if check_title:
+        check_title_against_handles(spec.title, title_handles, store)
 
 
 def _validate_inner(
@@ -129,7 +154,7 @@ def _validate_inner(
             y=inner.y,
             series=inner.series,
         )
-        validate_spec(spec, store, {})
+        validate_spec(spec, store, {}, check_title=False)
     elif isinstance(inner, InnerBar):
         spec = BarChart(
             kind="bar",
@@ -142,7 +167,7 @@ def _validate_inner(
             mode=inner.mode,
             top_n=inner.top_n,
         )
-        validate_spec(spec, store, {})
+        validate_spec(spec, store, {}, check_title=False)
     elif isinstance(inner, InnerArea):
         spec = AreaChart(
             kind="area",
@@ -153,7 +178,7 @@ def _validate_inner(
             series=inner.series,
             stacked=inner.stacked,
         )
-        validate_spec(spec, store, {})
+        validate_spec(spec, store, {}, check_title=False)
     elif isinstance(inner, InnerFan):
         _require_handle(store, inner.forecast_handle)
         card = store.card(inner.forecast_handle)

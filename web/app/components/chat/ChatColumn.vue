@@ -9,6 +9,7 @@ import QuestionBubble from "./QuestionBubble.vue";
 import Swarm from "../swarm/Swarm.vue";
 import PanelHeading from "../survey/PanelHeading.vue";
 import SurveyMark from "../survey/SurveyMark.vue";
+import type { ChartVersionsApi } from "../../composables/useChartVersions";
 import type { LiveText } from "../../lib/live";
 import type { Question, QuestionAnswers, WaitingQuestion } from "../../lib/questions";
 import { questionTagOf, type Turn, type Verification } from "../../lib/turns";
@@ -45,6 +46,8 @@ const props = defineProps<{
   waiting?: WaitingQuestion | null;
   /** Locked question card while a response/skip is in flight. */
   answering?: { interruptId: string; questions: Question[] | null; answers: QuestionAnswers | null } | null;
+  /** Store-backed chart versions for this thread. */
+  chartVersions?: ChartVersionsApi | null;
 }>();
 const emit = defineEmits<{ select: [index: number]; respond: [answers: QuestionAnswers]; skip: []; continue: [] }>();
 
@@ -69,6 +72,31 @@ const streamingIndex = computed(() => {
 });
 
 const streamingId = computed(() => (streamingIndex.value >= 0 ? (props.turns[streamingIndex.value]?.id ?? null) : null));
+
+/** For every chart lineage in the thread, only its newest answer slot carries live controls. */
+const liveChartSlots = computed<ReadonlySet<string>>(() => {
+  const latestByRoot = new Map<string, string>();
+  for (const t of props.turns) {
+    const seenInTurn = new Set<string>();
+    const unique = (ids: readonly string[]) =>
+      ids.filter((id) => {
+        if (seenInTurn.has(id)) return false;
+        seenInTurn.add(id);
+        return true;
+      });
+    const partCharts: string[][] = [
+      ...(t.earlier ?? []).map((p) => unique(p.answer.charts)),
+      unique(t.answer?.charts ?? []),
+    ];
+    partCharts.forEach((ids, partIndex) => {
+      for (const rawId of ids) {
+        const root = props.chartVersions?.lineageOf(rawId)?.root ?? rawId;
+        latestByRoot.set(root, `${t.id}:${partIndex}:${rawId}`);
+      }
+    });
+  }
+  return new Set(latestByRoot.values());
+});
 
 // Text that streamed before a run stopped stays with the turn it belonged to (by the
 // turn's id: the list can shrink when the thread is compacted).
@@ -239,6 +267,9 @@ watch(
         :waiting="i === lastIndex ? waiting : null"
         :answering="i === lastIndex ? answering : null"
         :can-continue="i === lastIndex && !busy && !waiting && !answering"
+        :busy="busy"
+        :chart-versions="chartVersions"
+        :live-slots="liveChartSlots"
         @select="emit('select', i)"
         @respond="(a) => emit('respond', a)"
         @skip="emit('skip')"

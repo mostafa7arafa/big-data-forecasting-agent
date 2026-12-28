@@ -104,6 +104,27 @@ test("lab pages render with NUXT_PUBLIC_LAB=1", async ({ page }) => {
   await expect(page.getByTestId("lab-disabled")).toHaveCount(0);
 });
 
+test("a page without custom charts fetches no Vega chunk", async ({ page }) => {
+  await page.goto("/lab/chat?case=formatted&theme=light");
+  await expect(page.getByTestId("lab-chat-frame")).toBeVisible();
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  const scripts = await page.evaluate(async () => {
+    const urls = performance
+      .getEntriesByType("resource")
+      .map((e) => e.name)
+      .filter((u) => /\.js(?:\?|$)/.test(u));
+    const hits: string[] = [];
+    for (const url of urls) {
+      const text = await (await fetch(url)).text();
+      // Vega's canvas renderer lives in the lazily imported Vega chunk only.
+      if (text.includes("CanvasRenderer")) hits.push(url);
+    }
+    return { count: urls.length, hits };
+  });
+  expect(scripts.count).toBeGreaterThan(0);
+  expect(scripts.hits).toEqual([]);
+});
+
 test("lab pages are disabled without NUXT_PUBLIC_LAB", async ({ page }) => {
   await page.goto(`${LAB_OFF_URL}/lab/perf?points=1000`);
   await expect(page.getByTestId("lab-disabled")).toContainText("Lab disabled");
@@ -137,3 +158,101 @@ for (const r of RENDERERS) {
     expect(stats.maxGapMs).toBeLessThan(MAX_GAP_BUDGET_MS);
   });
 }
+
+test("table: 50,000 rows scroll within the 33 ms frame budget with sticky header and stable column widths", async ({ page }) => {
+  const ROWS = 50_000;
+  const FRAME_BUDGET_MS = 33;
+  const STEP_PX = 180;
+  const WARMUP = 20;
+  const STEPS = 120;
+
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  page.on("console", (m) => {
+    if (m.type() === "error") errors.push(m.text());
+  });
+
+  await page.goto(`/lab/perf?renderer=table&rows=${ROWS}`);
+  await page.waitForFunction(() => window.__perf?.ready === true, null, { timeout: 30_000 });
+
+  const stats = await page.evaluate(
+    ({ step, warmup, steps }) =>
+      new Promise<{
+        maxFrameMs: number;
+        over: number[];
+        bodyHeight: number;
+        domRows: number;
+        initialWidths: number[];
+        midWidths: number[];
+        endWidths: number[];
+        stickyDelta: number;
+        lastRowIndex: string | null;
+        rowCountAttr: string | null;
+      }>((resolve) => {
+        const scroller = document.querySelector<HTMLElement>(".tbl__scroll")!;
+        const table = scroller.querySelector<HTMLTableElement>("table")!;
+        const widths = () =>
+          [...table.querySelectorAll("thead th")].map((th) => Math.round(th.getBoundingClientRect().width));
+        const initialWidths = widths();
+        let midWidths: number[] = [];
+        let last = 0;
+        let n = 0;
+        let maxFrameMs = 0;
+        const over: number[] = [];
+        const frame = (now: number) => {
+          if (last) {
+            const dt = now - last;
+            if (n > warmup) {
+              maxFrameMs = Math.max(maxFrameMs, dt);
+              if (dt > 33) over.push(Math.round(dt));
+            }
+          }
+          last = now;
+          n++;
+          if (n === warmup + Math.floor(steps / 2)) midWidths = widths();
+          if (n >= warmup + steps) {
+            // Jump to the very bottom of the 50,000 rows and verify sticky header & widths.
+            scroller.scrollTop = scroller.scrollHeight;
+            requestAnimationFrame(() => {
+              const endWidths = widths();
+              const scrollerTop = scroller.getBoundingClientRect().top;
+              const thTop = table.querySelector("thead th")!.getBoundingClientRect().top;
+              const rows = [...table.querySelectorAll("tbody tr.tbl__row")];
+              resolve({
+                maxFrameMs,
+                over,
+                bodyHeight: scroller.clientHeight,
+                domRows: rows.length,
+                initialWidths,
+                midWidths,
+                endWidths,
+                stickyDelta: Math.abs(thTop - scrollerTop),
+                lastRowIndex: rows.at(-1)?.getAttribute("aria-rowindex") ?? null,
+                rowCountAttr: table.getAttribute("aria-rowcount"),
+              });
+            });
+            return;
+          }
+          if (n > warmup) scroller.scrollTop += step;
+          requestAnimationFrame(frame);
+        };
+        requestAnimationFrame(frame);
+      }),
+    { step: STEP_PX, warmup: WARMUP, steps: STEPS },
+  );
+
+  console.log("[perf] table 50k scroll", JSON.stringify(stats));
+  record("table-50k-scroll", { rows: ROWS, ...stats });
+
+  expect(stats.bodyHeight).toBeLessThanOrEqual(420);
+  expect(stats.domRows).toBeGreaterThan(0);
+  expect(stats.domRows).toBeLessThan(80);
+  expect(stats.over, "frames over 33 ms").toEqual([]);
+  expect(stats.maxFrameMs).toBeLessThanOrEqual(FRAME_BUDGET_MS);
+  expect(stats.midWidths).toEqual(stats.initialWidths);
+  expect(stats.endWidths).toEqual(stats.initialWidths);
+  expect(stats.stickyDelta).toBeLessThanOrEqual(2);
+  expect(stats.rowCountAttr).toBe("50001");
+  expect(Number(stats.lastRowIndex)).toBe(50001);
+  expect(errors).toEqual([]);
+});

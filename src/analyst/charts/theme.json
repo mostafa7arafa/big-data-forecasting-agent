@@ -1,0 +1,113 @@
+{
+  "font": "Public Sans",
+  "light": {
+    "surface": {
+      "paper": "#f7f6f1",
+      "ink": "#1d1d1b",
+      "ink_2": "#55544f",
+      "contour": "#9a5b2a",
+      "water": "#2f6fa8",
+      "water_tint": "#d6e5f1",
+      "wood": "#dce8cc",
+      "red": "#c8322b",
+      "rule": "#cfccc2"
+    },
+    "roles": {
+      "measured": "#2f6fa8",
+      "predicted": "#c8322b",
+      "comparison": "#9a5b2a",
+      "range": "#d6e5f1",
+      "cat-1": "#2f6fa8",
+      "cat-2": "#663c19",
+      "cat-3": "#467328",
+      "cat-4": "#543a78",
+      "cat-5": "#aa881d",
+      "cat-6": "#3d929e",
+      "sequential": [
+        "#e7f4db",
+        "#d4dfb6",
+        "#c6c890",
+        "#bdaf6f",
+        "#b59551",
+        "#aa7c3e",
+        "#9d6330",
+        "#875027",
+        "#713e1e"
+      ]
+    },
+    "category": [
+      "#2f6fa8",
+      "#663c19",
+      "#467328",
+      "#543a78",
+      "#aa881d",
+      "#3d929e"
+    ],
+    "sequential": [
+      "#e7f4db",
+      "#d4dfb6",
+      "#c6c890",
+      "#bdaf6f",
+      "#b59551",
+      "#aa7c3e",
+      "#9d6330",
+      "#875027",
+      "#713e1e"
+    ]
+  },
+  "night": {
+    "surface": {
+      "paper": "#10151c",
+      "ink": "#ece5d6",
+      "ink_2": "#a9a293",
+      "contour": "#cf9a62",
+      "water": "#6ea6d8",
+      "water_tint": "#1b2b3b",
+      "wood": "#1d2a22",
+      "red": "#e0574b",
+      "rule": "#2e3540"
+    },
+    "roles": {
+      "measured": "#6ea6d8",
+      "predicted": "#e0574b",
+      "comparison": "#cf9a62",
+      "range": "#1b2b3b",
+      "cat-1": "#74a9de",
+      "cat-2": "#90561c",
+      "cat-3": "#8fb96a",
+      "cat-4": "#8a6fb6",
+      "cat-5": "#e6cc80",
+      "cat-6": "#a3d0cf",
+      "sequential": [
+        "#112621",
+        "#1f3b2b",
+        "#375031",
+        "#546435",
+        "#767739",
+        "#9b8943",
+        "#c19a54",
+        "#dcb072",
+        "#f7c790"
+      ]
+    },
+    "category": [
+      "#74a9de",
+      "#90561c",
+      "#8fb96a",
+      "#8a6fb6",
+      "#e6cc80",
+      "#a3d0cf"
+    ],
+    "sequential": [
+      "#112621",
+      "#1f3b2b",
+      "#375031",
+      "#546435",
+      "#767739",
+      "#9b8943",
+      "#c19a54",
+      "#dcb072",
+      "#f7c790"
+    ]
+  }
+}

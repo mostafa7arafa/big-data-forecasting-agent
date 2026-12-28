@@ -23,6 +23,9 @@
     "trend_y": null,
     "value": "v"
   },
+  "switch": [
+    "table"
+  ],
   "title": "Kpi",
   "version": 1
 }

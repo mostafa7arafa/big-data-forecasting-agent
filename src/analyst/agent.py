@@ -95,13 +95,15 @@ from analyst.middleware.budget import (
 from analyst.middleware.budget import (
     retry_model_error as _retry_model_error,
 )
+from analyst.middleware.chart_preview import ChartPreview
+from analyst.middleware.chart_versions import ChartVersions
 from analyst.middleware.cost import _with_cost
 from analyst.middleware.dedupe import DedupeReadCalls
 from analyst.prompts import build_system_prompt
 from analyst.providers.catalog import model_info, model_spec_of
 from analyst.state import Answer
 from analyst.steer import SteerInbox
-from analyst.tools import DATA_TOOLS
+from analyst.tools import ANALYST_TOOLS
 from analyst.trace.build import STAMP_KEY
 from analyst.trace.middleware import atimed_model_call
 from analyst.turns import without_answer_record
@@ -443,17 +445,23 @@ def build_analyst_agent(
     # 4. TodoListMiddleware — provides ``write_todos``.
     # 5. AskUserMiddleware — interactive ``ask_user`` clarifying questions via
     #    LangGraph interrupt (analyst-only; not registered on the background worker).
-    # 6. DedupeReadCalls — per-turn cache for identical read-only data calls
+    # 6. ChartVersions — records chart versions in the Store after a successful
+    #    make_chart/make_table and injects the request-only chart-version note;
+    #    outside DedupeReadCalls so a deduplicated repeat selects its chart again.
+    # 7. DedupeReadCalls — per-turn cache for identical read-only data calls
     #    (analyst-only; inside TraceMiddleware so deduped calls stay in the trace,
     #    outside ToolRetryMiddleware so repeats skip retry wrappers).
-    # 7. ModelRetryMiddleware / ToolRetryMiddleware — transient retries; model
+    # 8. ModelRetryMiddleware / ToolRetryMiddleware — transient retries; model
     #    retries skip StructuredOutputError and re-raise on exhaustion.
-    # 8. AsyncSubAgentMiddleware + BackgroundGuard — background worker tools.
-    # 9. HelperLedger — folds helper call counts before the hard guard sees
-    #    them, and reserves each helper's maximum against that guard.
-    # 10. analyst_budget() — soft budget notes (40/25) + hard guard (150/60, end).
-    # 11. extra_middleware — caller and later-task extensions.
-    # 12. SteerInbox — drains the steer inbox before each model call. Analyst
+    # 9. AsyncSubAgentMiddleware + BackgroundGuard — background worker tools.
+    # 10. HelperLedger — folds helper call counts before the hard guard sees
+    #     them, and reserves each helper's maximum against that guard.
+    # 11. analyst_budget() — soft budget notes (40/25) + hard guard (150/60, end).
+    # 12. extra_middleware — caller and later-task extensions.
+    # 13. ChartPreview — attaches the latest custom chart picture to the next
+    #     outgoing model request only (vision models; never saved in state).
+    #     Placed just before SteerInbox so a steer cannot hide the picture.
+    # 14. SteerInbox — drains the steer inbox before each model call. Analyst
     #     only: the background worker and helpers do not get this middleware.
     middleware: list[AgentMiddleware] = [
         FilesystemMiddleware(backend=backend, tools=list(FS_TOOLS)),
@@ -469,6 +477,7 @@ def build_analyst_agent(
         _StripAnswerRecord(),
         TodoListMiddleware(),
         AskUserMiddleware(),
+        ChartVersions(),
         DedupeReadCalls(),
         ModelRetryMiddleware(on_failure="error", retry_on=_retry_model_error),
         ToolRetryMiddleware(),
@@ -477,6 +486,7 @@ def build_analyst_agent(
         HelperLedger(),
         *analyst_budget(),
         *extra_middleware,
+        ChartPreview(),
         SteerInbox(),
     ]
     specs = [
@@ -488,7 +498,7 @@ def build_analyst_agent(
 
     return create_deep_agent(
         model=model,
-        tools=DATA_TOOLS,
+        tools=ANALYST_TOOLS,
         system_prompt=build_system_prompt(
             memory, dataset=ctx.dataset, cutoff=ctx.cutoff, background=ctx.background
         ),

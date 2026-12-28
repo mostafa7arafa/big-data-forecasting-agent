@@ -120,6 +120,18 @@ def test_several_frames_and_unreadable_frame(svc, monkeypatch):
     assert not bad.path.exists() and not f1.path.exists() and not f2.path.exists()
 
 
+def test_refused_frame_says_why_and_how_to_fix_it(svc, monkeypatch):
+    late = pa.array([2**31 - 1], type=pa.int32()).cast(pa.date32())
+    good = frame(svc, "good", pa.table({"x": [1]}))
+    bad = frame(svc, "bad", pa.table({"d": late}))
+    install(monkeypatch, [ExecResult(True, "", None, [bad, good])])
+    msg = invoke("pass")
+    assert "'bad' was refused" in msg.content
+    assert "outside the years 1 to 9999" in msg.content
+    assert "cast the column to text" in msg.content
+    assert "handle:" in msg.content  # the good frame is kept
+
+
 def test_many_columns_truncated_and_content_capped(svc, monkeypatch):
     t = pa.table({f"c{i}": [i] for i in range(30)})
     f = frame(svc, "wide", t)

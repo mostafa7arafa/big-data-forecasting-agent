@@ -39,8 +39,17 @@ __all__ = [
 ]
 
 #: Read-only data tools whose successful results are deduplicated within a turn.
+#: Kept apart from :data:`analyst.verify.artifacts.ARTIFACT_TOOLS` (which also
+#: carries ``select_chart_version``, a state-changing tool).
 DEDUPE_TOOLS: frozenset[str] = frozenset(
-    {"describe", "read_knowledge", "query_metrics", "make_chart"}
+    {
+        "describe",
+        "read_knowledge",
+        "query_metrics",
+        "make_chart",
+        "make_table",
+        "draw_chart",
+    }
 )
 
 

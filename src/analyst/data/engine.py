@@ -57,7 +57,8 @@ class Engine:
         self._table = _identifier(dataset.table)
         self._time_column = _identifier(dataset.time_column)
         self._coverage: Coverage | None = None
-        self._con = duckdb.connect(":memory:")
+        # All TIMESTAMP WITH TIME ZONE values are shown in UTC, whatever the host zone.
+        self._con = duckdb.connect(":memory:", config={"TimeZone": "UTC"})
         source = (
             f"read_parquet({_literal(str((dataset.root / dataset.files).resolve()))}, "
             "union_by_name=true)"

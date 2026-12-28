@@ -13,25 +13,41 @@ import re
 import statistics
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import date, datetime
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from analyst.charts.versions import list_versions
 from analyst.context import AnalystContext
 from analyst.data import registry
 from analyst.sandbox import close_sandbox
+from analyst.verify.artifacts import ARTIFACT_TOOLS
 from analyst.verify.trace import collect_handles
 from evals.graders.agent import GATES, GRADERS, LABELS, passed, passed_strict
 
 DATASET_NAME = "analyst-single-turn"
+CHARTS_DATASET_NAME = "analyst-charts"
 _TAG = re.compile(r"v(\d+)-([0-9a-f]{8})")
+_EVAL_GRAPH = None
 
 
-def example_id(row_id: str) -> UUID:
-    return uuid5(NAMESPACE_URL, "analyst-single-turn/" + row_id)
+def _default_graph():
+    """Compile the eval graph with an in-memory Store so chart versions and undo work."""
+    global _EVAL_GRAPH
+    if _EVAL_GRAPH is None:
+        from langgraph.store.memory import InMemoryStore
+
+        from analyst.graph import build_graph
+
+        _EVAL_GRAPH = build_graph(store=InMemoryStore())
+    return _EVAL_GRAPH
+
+
+def example_id(row_id: str, *, dataset_name: str = DATASET_NAME) -> UUID:
+    return uuid5(NAMESPACE_URL, f"{dataset_name}/{row_id}")
 
 
 def _jsonable(value: Any) -> Any:
@@ -52,11 +68,21 @@ def _handle_entries(messages: list, store) -> dict[str, dict]:
         if handle_id in entries or not store.exists(handle_id):
             return
         card = store.card(handle_id)
+        column_max = {
+            st.name: float(st.max)
+            for st in card.stats
+            if isinstance(st.max, (int, float))
+            and not isinstance(st.max, bool)
+            and math.isfinite(st.max)
+        }
         entry = {
             **card.meta,
             "handle_id": handle_id,
             "produced_by": produced_by or card.produced_by,
             "governed": card.governed if governed is None else governed,
+            "rows": card.rows,
+            "columns": [name for name, _ in card.columns],
+            "column_max": column_max,
         }
         if entry["produced_by"] == "forecast":
             entry["forecast"] = _jsonable(store.load(handle_id).to_pylist())
@@ -79,6 +105,72 @@ def _chart_entries(answer, charts) -> dict[str, dict]:
         except Exception:  # noqa: BLE001 - verify already flags an unknown chart id
             continue
     return entries
+
+
+_MAX_TABLE_ROWS = 200
+
+
+def _shown_tables(charts: dict[str, dict], store) -> dict[str, list[dict]]:
+    """The rows of each small table the answer shows, for the grader only."""
+    tables: dict[str, list[dict]] = {}
+    for chart_id, chart in charts.items():
+        spec = chart.get("spec") or {}
+        if spec.get("kind") != "table" or not store.exists(spec["handle"]):
+            continue
+        rows = store.load(spec["handle"])
+        if rows.num_rows <= _MAX_TABLE_ROWS:
+            tables[chart_id] = _jsonable(rows.select(spec.get("columns") or rows.column_names).to_pylist())
+    return tables
+
+
+async def _chart_roots(
+    messages: list, store, thread_id: str, answer
+) -> dict[str, str]:
+    """Map every chart id touched in the turn to its lineage root (ids and roots only)."""
+    roots: dict[str, str] = {}
+    if store is not None:
+        try:
+            lineages = await list_versions(store, thread_id)
+        except Exception:  # noqa: BLE001 - fall back to messages when Store is unavailable
+            lineages = {}
+        for root, lineage in lineages.items():
+            roots[root] = root
+            for item in lineage.versions:
+                roots[item.chart_id] = root
+
+    def resolve(cid: str) -> str:
+        seen: set[str] = set()
+        cur = cid
+        while cur in roots and roots[cur] != cur and cur not in seen:
+            seen.add(cur)
+            cur = roots[cur]
+        return roots.get(cur, cur)
+
+    for m in messages:
+        if not isinstance(m, ToolMessage) or m.name not in ARTIFACT_TOOLS:
+            continue
+        if m.status == "error" or not isinstance(m.artifact, Mapping):
+            continue
+        cid = m.artifact.get("chart_id") or m.artifact.get("table_id")
+        if not isinstance(cid, str) or not cid:
+            continue
+        if cid in roots:
+            continue
+        revises = m.artifact.get("revises")
+        art_root = m.artifact.get("root")
+        if isinstance(revises, str) and revises:
+            root = resolve(revises)
+            roots.setdefault(revises, root)
+            roots[cid] = root
+        elif isinstance(art_root, str) and art_root:
+            roots[cid] = resolve(art_root)
+        else:
+            roots[cid] = cid
+
+    for cid in (answer.charts if answer is not None else []):
+        if isinstance(cid, str) and cid:
+            roots.setdefault(cid, cid)
+    return {k: resolve(k) for k in roots}
 
 
 def _tools(messages: list) -> list[str]:
@@ -130,9 +222,7 @@ def _interrupt_questions(state: dict) -> list[str]:
 async def run_case(inputs: dict, *, model: str | None, graph=None) -> dict:
     """Run one eval row through the graph; an exception becomes ``{"error": ...}``."""
     if graph is None:
-        from analyst.graph import graph as default_graph
-
-        graph = default_graph
+        graph = _default_graph()
     started = time.perf_counter()
     # One thread (and so one Python kernel) per row: rows never share sandbox state.
     thread_id = f"eval-{inputs['id']}-{uuid4().hex[:8]}"
@@ -158,12 +248,18 @@ async def run_case(inputs: dict, *, model: str | None, graph=None) -> dict:
         verification = state.get("verification")
         if verification is None and answer is not None:
             verification = answer.verification
+        charts = _chart_entries(answer, service.charts)
+        chart_roots = await _chart_roots(
+            messages, getattr(graph, "store", None), thread_id, answer
+        )
         return {
             "answer": answer.model_dump(mode="json") if answer is not None else {},
             "verification": verification.model_dump(mode="json") if verification else None,
             "tools": _tools(messages),
             "handles": handles,
-            "charts": _chart_entries(answer, service.charts),
+            "charts": charts,
+            "tables": await asyncio.to_thread(_shown_tables, charts, store),
+            "chart_roots": chart_roots,
             "asked": asked,
             "ask_questions": ask_questions,
             "latency_s": time.perf_counter() - started,
@@ -184,9 +280,9 @@ def content_hash(rows: list[dict]) -> str:
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()
 
 
-def _example(row: dict) -> dict:
+def _example(row: dict, *, dataset_name: str = DATASET_NAME) -> dict:
     return {
-        "id": example_id(row["id"]),
+        "id": example_id(row["id"], dataset_name=dataset_name),
         "inputs": {"id": row["id"], "question": row["question"], "cutoff": row["cutoff"]},
         "outputs": row,
         "metadata": {"category": row["category"], "tier": row["tier"]},
@@ -200,25 +296,31 @@ def _differs(existing, wanted: dict) -> bool:
     )
 
 
-def sync_dataset(client, rows: list[dict]) -> str:
+def sync_dataset(
+    client,
+    rows: list[dict],
+    *,
+    dataset_name: str = DATASET_NAME,
+    description: str = "Single-turn analyst eval set",
+) -> str:
     """Upsert the rows as examples; tag a new dataset version ``v<n>-<hash8>`` on change."""
-    if not client.has_dataset(dataset_name=DATASET_NAME):
-        client.create_dataset(DATASET_NAME, description="Single-turn analyst eval set")
-    have = {e.id: e for e in client.list_examples(dataset_name=DATASET_NAME)}
-    examples = [_example(r) for r in rows]
+    if not client.has_dataset(dataset_name=dataset_name):
+        client.create_dataset(dataset_name, description=description)
+    have = {e.id: e for e in client.list_examples(dataset_name=dataset_name)}
+    examples = [_example(r, dataset_name=dataset_name) for r in rows]
     new = [e for e in examples if e["id"] not in have]
     old = [e for e in examples if e["id"] in have and _differs(have[e["id"]], e)]
     stale = sorted(str(i) for i in set(have) - {e["id"] for e in examples})
     if stale:
         print("stale ids: " + ", ".join(stale))
     if new:
-        client.create_examples(dataset_name=DATASET_NAME, examples=new)
+        client.create_examples(dataset_name=dataset_name, examples=new)
     if old:
-        client.update_examples(dataset_name=DATASET_NAME, updates=old)
+        client.update_examples(dataset_name=dataset_name, updates=old)
     digest = content_hash(rows)[:8]
     tags = [
         t
-        for v in client.list_dataset_versions(dataset_name=DATASET_NAME)
+        for v in client.list_dataset_versions(dataset_name=dataset_name)
         for t in (v.tags or [])
         if _TAG.fullmatch(t)
     ]
@@ -227,8 +329,8 @@ def sync_dataset(client, rows: list[dict]) -> str:
             return tag
     number = max((int(_TAG.fullmatch(t).group(1)) for t in tags), default=0) + 1
     tag = f"v{number}-{digest}"
-    latest = client.read_dataset_version(dataset_name=DATASET_NAME, tag="latest")
-    client.update_dataset_tag(dataset_name=DATASET_NAME, as_of=latest.as_of, tag=tag)
+    latest = client.read_dataset_version(dataset_name=dataset_name, tag="latest")
+    client.update_dataset_tag(dataset_name=dataset_name, as_of=latest.as_of, tag=tag)
     return tag
 
 
@@ -361,6 +463,7 @@ def summarize(results: list[dict]) -> dict:
     labels: Counter[str] = Counter({label: 0 for label in LABELS})
     reasons: Counter[str] = Counter()
     orig_asked: list[bool] = []
+    per_question: list[dict[str, Any]] = []
     for r in original:
         by_cat[r["category"]].append(r["passed"])
         for res in r["results"]:
@@ -383,19 +486,37 @@ def summarize(results: list[dict]) -> dict:
         labels[label if label in LABELS else "no_label"] += 1
         if label == "not_verified":
             reasons[_reason_bucket(str(verification.get("reason") or "?"))] += 1
-        if "latency_s" in out:
-            latency.append(float(out["latency_s"]))
+        row_latency: float | None = None
+        if "latency_s" in out and isinstance(out["latency_s"], (int, float)):
+            row_latency = float(out["latency_s"])
+            latency.append(row_latency)
         usage = out.get("usage") or {}
+        row_tokens: float | None = None
+        row_cost: float | None = None
         if usage:
             in_tok = usage.get("input_tokens")
             out_tok = usage.get("output_tokens")
             if isinstance(in_tok, (int, float)) and isinstance(out_tok, (int, float)):
-                tokens.append(float(in_tok) + float(out_tok))
+                row_tokens = float(in_tok) + float(out_tok)
+                tokens.append(row_tokens)
             c = usage.get("cost")
             if isinstance(c, (int, float)):
-                cost.append(float(c))
+                row_cost = float(c)
+                cost.append(row_cost)
         if "tool_bytes" in out:
             tool_bytes.append(float(out["tool_bytes"]))
+        per_question.append(
+            {
+                "id": r.get("id"),
+                "passed": bool(r.get("passed")),
+                "cost_usd": row_cost,
+                "tokens": row_tokens,
+                "latency_s": row_latency,
+                "draw_chart_calls": sum(
+                    1 for t in (out.get("tools") or []) if t == "draw_chart"
+                ),
+            }
+        )
     orig_flags = [bool(r["passed"]) for r in original]
     strict_flags = [_row_passed_strict(r) for r in original]
     amb_asked = [bool((r.get("outputs") or {}).get("asked")) for r in ambiguous]
@@ -428,10 +549,17 @@ def summarize(results: list[dict]) -> dict:
         "ambiguous_asked": sum(amb_asked),
         "ambiguous_ask_rate": rate(amb_asked),
         "ambiguous_passed": sum(1 for r in ambiguous if r["passed"]),
+        "per_question": per_question,
     }
 
 
-def format_summary(summary: dict, *, experiment: str | None = None, url: str | None = None) -> str:
+def format_summary(
+    summary: dict,
+    *,
+    experiment: str | None = None,
+    url: str | None = None,
+    per_question: bool = False,
+) -> str:
     def pct(x: float | None) -> str:
         return "n/a" if x is None else f"{x:.0%}"
 
@@ -492,4 +620,17 @@ def format_summary(summary: dict, *, experiment: str | None = None, url: str | N
     if reasons:
         line += "; not_verified reasons: " + ", ".join(f"{r} ({n})" for r, n in reasons)
     lines.append(line)
+    if per_question:
+        rows = summary.get("per_question") or []
+        if rows:
+            lines.append("Per question:")
+            for q in rows:
+                q_cost = "n/a" if q["cost_usd"] is None else "$" + format(q["cost_usd"], ".4f")
+                q_tok = "n/a" if q["tokens"] is None else format(q["tokens"], ".0f")
+                q_lat = "n/a" if q["latency_s"] is None else f"{q['latency_s']:.1f}s"
+                status = "PASS" if q["passed"] else "FAIL"
+                lines.append(
+                    f"  {q['id'] or '?'} {status} cost={q_cost} tokens={q_tok} "
+                    f"latency={q_lat} draw_chart={q['draw_chart_calls']}"
+                )
     return "\n".join(lines)

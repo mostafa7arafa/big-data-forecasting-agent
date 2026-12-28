@@ -2,11 +2,13 @@ import hashlib
 import json
 import subprocess
 import sys
+from datetime import date, datetime
 
 import pyarrow as pa
 import pytest
 
 from analyst.data.results import ResultStore
+from analyst.errors import InvalidRequestError
 
 
 def _handle(source: str, produced_by: str, meta: dict | None = None) -> str:
@@ -273,6 +275,7 @@ def test_save_in_fresh_process(tmp_path):
     script = f"""
 import pyarrow as pa
 from analyst.data.results import ResultStore
+from analyst.errors import InvalidRequestError
 store = ResultStore({str(root)!r})
 table = pa.table({{"x": [1, 2]}})
 card = store.save(
@@ -294,3 +297,229 @@ def test_orphan_parquet_without_card_is_unknown(tmp_path):
     store = ResultStore(tmp_path)
     with pytest.raises(KeyError, match="unknown result handle r_deadbeef00"):
         store.load("r_deadbeef00")
+
+
+def test_duplicate_column_names_rejected(tmp_path):
+    table = pa.Table.from_arrays(
+        [pa.array([1, 2]), pa.array(["a", "b"])], names=["dup", "dup"]
+    )
+    store = ResultStore(tmp_path)
+    with pytest.raises(InvalidRequestError) as exc:
+        store.save(
+            table,
+            produced_by="run_sql",
+            source="select 1 as dup, 'a' as dup",
+            governed=False,
+            elapsed_s=0.0,
+        )
+    assert "duplicate" in exc.value.message.lower()
+    assert "dup" in exc.value.message
+    assert exc.value.hint
+
+
+_EPOCH_DATE = date(1970, 1, 1)
+
+
+def _ms_for(d: date) -> int:
+    return (d - _EPOCH_DATE).days * 86_400_000
+
+
+def _raw_date32(value: int) -> pa.Array:
+    return pa.array([value], type=pa.int32()).cast(pa.date32())
+
+
+def _raw_date64(value: int) -> pa.Array:
+    return pa.array([value], type=pa.int64()).cast(pa.date64())
+
+
+def _raw_timestamp(unit: str, value: int) -> pa.Array:
+    return pa.array([value], type=pa.int64()).cast(pa.timestamp(unit))
+
+
+_MAX_I64 = 2**63 - 1
+_MIN_I64 = -(2**63)
+_MAX_I32 = 2**31 - 1
+_MIN_I32 = -(2**31)
+
+
+#: Days since the epoch of the first day outside the range, at each end.
+_YEAR_0 = (date(1, 1, 1) - _EPOCH_DATE).days - 1
+_YEAR_10000 = (date(9999, 12, 31) - _EPOCH_DATE).days + 1
+
+
+@pytest.mark.parametrize(
+    ("column_name", "column", "case"),
+    [
+        ("dates", pa.array([_YEAR_0], type=pa.date32()), "date32_before"),
+        ("dates", pa.array([_YEAR_10000], type=pa.date32()), "date32_after"),
+        ("dates", _raw_date32(_MAX_I32), "date32_infinity"),
+        ("dates", _raw_date32(_MIN_I32), "date32_minus_infinity"),
+        ("dates", _raw_date64(_YEAR_0 * 86_400_000), "date64_before"),
+        ("dates", _raw_date64(_YEAR_10000 * 86_400_000), "date64_after"),
+        ("dates", _raw_date64(_MAX_I64), "date64_huge"),
+        ("ts", _raw_timestamp("us", _YEAR_0 * 86_400_000_000), "timestamp_before"),
+        ("ts", _raw_timestamp("us", _YEAR_10000 * 86_400_000_000), "timestamp_after"),
+        (
+            "ts",
+            pa.array([datetime(1, 1, 1)], type=pa.timestamp("us", tz="UTC")),
+            "zoned_first_day",
+        ),
+        (
+            "ts",
+            pa.array([datetime(9999, 12, 31)], type=pa.timestamp("us", tz="UTC")),
+            "zoned_last_day",
+        ),
+        ("ts", _raw_timestamp("s", _MAX_I64), "timestamp_s_outside"),
+        ("ts", _raw_timestamp("ms", _MAX_I64), "timestamp_ms_outside"),
+        ("ts", _raw_timestamp("us", _MAX_I64), "timestamp_us_infinity"),
+        ("ts", _raw_timestamp("us", _MIN_I64), "timestamp_us_minus_infinity"),
+        (
+            "dates",
+            pa.array([_YEAR_10000], type=pa.date32()).dictionary_encode(),
+            "dictionary_date",
+        ),
+        (
+            "dates",
+            pa.array([[_YEAR_10000]], type=pa.list_(pa.date32())),
+            "list_date",
+        ),
+        (
+            "dates",
+            pa.array([[_YEAR_10000]], type=pa.large_list(pa.date32())),
+            "large_list_date",
+        ),
+        (
+            "dates",
+            pa.array([[_YEAR_10000]], type=pa.list_(pa.date32(), 1)),
+            "fixed_size_list_date",
+        ),
+        (
+            "dates",
+            pa.array([[[_YEAR_0]]], type=pa.list_(pa.list_(pa.date32()))),
+            "nested_list_date",
+        ),
+        (
+            "dates",
+            pa.array(
+                [{"d": _YEAR_10000}],
+                type=pa.struct([("d", pa.date32())]),
+            ),
+            "struct_date",
+        ),
+        (
+            "dates",
+            pa.array(
+                [{"events": [_YEAR_10000]}],
+                type=pa.struct([("events", pa.list_(pa.date32()))]),
+            ),
+            "struct_of_list_date",
+        ),
+        (
+            "dates",
+            pa.array(
+                [[{"d": _YEAR_0}]],
+                type=pa.list_(pa.struct([("d", pa.date32())])),
+            ),
+            "list_of_struct_date",
+        ),
+        (
+            "dates",
+            pa.array(
+                [[("a", _YEAR_10000)]],
+                type=pa.map_(pa.string(), pa.date32()),
+            ),
+            "map_date",
+        ),
+    ],
+)
+def test_temporal_outside_years_1_to_9999_refused(
+    tmp_path, column_name, column, case
+):
+    table = pa.table({column_name: column})
+    store = ResultStore(tmp_path)
+    with pytest.raises(InvalidRequestError) as exc:
+        store.save(
+            table,
+            produced_by="run_sql",
+            source=f"bad temporal {case}",
+            governed=False,
+            elapsed_s=0.0,
+        )
+    assert column_name in exc.value.message
+    assert "outside the years 1 to 9999" in exc.value.message
+    hint = exc.value.hint.lower()
+    assert "filter" in hint
+    assert "cast" in hint
+    assert "text" in hint
+    # Refused before any result files were written.
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_safe_temporal_boundaries_and_units_save_and_preview(tmp_path):
+    table = pa.table(
+        {
+            "d32": pa.array([date(1, 1, 1), date(9999, 12, 31)], type=pa.date32()),
+            "d64": pa.array(
+                [_ms_for(date(1, 1, 1)), _ms_for(date(9999, 12, 31))],
+                type=pa.int64(),
+            ).cast(pa.date64()),
+            "ts_s": pa.array(
+                [datetime(1, 1, 1), datetime(9999, 12, 31)],
+                type=pa.timestamp("s"),
+            ),
+            "ts_ms": pa.array(
+                [datetime(1, 1, 1), datetime(9999, 12, 31)],
+                type=pa.timestamp("ms"),
+            ),
+            "ts_us": pa.array(
+                [datetime(1, 1, 1), datetime(9999, 12, 31)],
+                type=pa.timestamp("us"),
+            ),
+            "zoned": pa.array(
+                [datetime(1, 1, 2), datetime(9999, 12, 30)],
+                type=pa.timestamp("us", tz="America/New_York"),
+            ),
+            "ts_ns": pa.array(
+                [datetime(2024, 1, 1), datetime(1960, 1, 1)],
+                type=pa.timestamp("ns"),
+            ),
+            "dict_date": pa.array(
+                [date(1, 1, 1), date(9999, 12, 31)], type=pa.date32()
+            ).dictionary_encode(),
+            "list_date": pa.array(
+                [[date(1, 1, 1)], [date(9999, 12, 31)]],
+                type=pa.list_(pa.date32()),
+            ),
+            "struct_date": pa.array(
+                [{"d": date(1, 1, 1)}, {"d": date(9999, 12, 31)}],
+                type=pa.struct([("d", pa.date32())]),
+            ),
+        }
+    )
+    store = ResultStore(tmp_path)
+    card = store.save(
+        table,
+        produced_by="run_sql",
+        source="safe temporal boundaries",
+        governed=False,
+        elapsed_s=0.0,
+    )
+    assert "0001-01-01" in card.preview
+    assert "9999-12-31" in card.preview
+    assert "2024-01-01" in card.preview
+    assert store.load(card.handle_id).num_rows == 2
+
+
+def test_ns_extremes_are_inside_the_safe_years(tmp_path):
+    table = pa.table(
+        {"ns": pa.array([_MIN_I64, _MAX_I64], type=pa.int64()).cast(pa.timestamp("ns"))}
+    )
+    store = ResultStore(tmp_path)
+    card = store.save(
+        table,
+        produced_by="run_sql",
+        source="ns extremes",
+        governed=False,
+        elapsed_s=0.0,
+    )
+    assert card.rows == 2

@@ -19,6 +19,7 @@ from analyst.data.service import DataService
 from analyst.graph import build_graph
 from analyst.middleware.dedupe import DEDUPE_TOOLS, DedupeReadCalls, call_key
 from analyst.tools._common import MAX_CONTENT_CHARS
+from analyst.verify.artifacts import ARTIFACT_TOOLS
 from analyst.worker import build_worker
 from tests.unit.test_graph import (  # noqa: F401 - autouse events_service fixture
     COUNT,
@@ -158,7 +159,14 @@ def test_errors_not_cached():
 def test_never_dedupes(tool_name: str):
     assert tool_name not in DEDUPE_TOOLS
     assert DEDUPE_TOOLS == frozenset(
-        {"describe", "read_knowledge", "query_metrics", "make_chart"}
+        {
+            "describe",
+            "read_knowledge",
+            "query_metrics",
+            "make_chart",
+            "make_table",
+            "draw_chart",
+        }
     )
     assert not (DEDUPE_TOOLS & ASYNC_TASK_TOOL_NAMES)
 
@@ -443,6 +451,55 @@ def test_make_chart_repeat_returns_same_chart_id(monkeypatch):
     assert second.artifact == first.artifact
     assert second.artifact["chart_id"] == first.artifact["chart_id"]
     assert second.content == f"already fetched (same call as ch1):\n{first.content}"
+
+
+def test_artifact_tool_names_shared():
+    assert ARTIFACT_TOOLS == frozenset(
+        {"make_chart", "make_table", "select_chart_version", "draw_chart"}
+    )
+    assert frozenset({"make_chart", "make_table", "draw_chart"}) <= DEDUPE_TOOLS
+    # select_chart_version changes state: never deduplicated.
+    assert "select_chart_version" not in DEDUPE_TOOLS
+
+
+def test_make_table_repeat_returns_same_chart_id(monkeypatch):
+    saves = 0
+    original_save = ChartStore.save
+
+    def counting_save(self, *args, **kwargs):
+        nonlocal saves
+        saves += 1
+        return original_save(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChartStore, "save", counting_save)
+
+    def table_step(call_id: str):
+        def step(messages: list[BaseMessage]) -> AIMessage:
+            hid = handles_in(messages)[0]
+            return tool_turn(
+                call("make_table", {"handle": hid, "title": "Event rows"}, call_id)
+            )
+
+        return step
+
+    model = ScriptedModel(
+        script=[
+            tool_turn(call("query_metrics", COUNT, "q1")),
+            table_step("t1"),
+            table_step("t2"),
+            answer_turn("Table ready.", []),
+        ]
+    )
+    out = run(model, [HumanMessage("show me the rows")])
+    assert saves == 1
+    by_id = _tool_messages(out["messages"])
+    first = by_id["t1"]
+    second = by_id["t2"]
+    assert first.status != "error", first.content
+    assert second.status != "error", second.content
+    assert second.artifact == first.artifact
+    assert second.artifact["chart_id"] == first.artifact["chart_id"]
+    assert second.content == f"already fetched (same call as t1):\n{first.content}"
 
 
 def test_parallel_identical_calls_safe(monkeypatch):

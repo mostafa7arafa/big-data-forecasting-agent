@@ -74,7 +74,19 @@ export function useChart(source: MaybeRefOrGetter<ChartSource>) {
     }
   }
 
-  watch(() => sourceKey(toValue(source)), () => void load(), { immediate: true });
+  let lastIdentity: string | null = null;
+  watch(
+    () => sourceKey(toValue(source)),
+    () => {
+      const src = toValue(source);
+      const idKey = identityKey(src);
+      // A table's data does not depend on container width; never refetch it on resize.
+      if (payload.value?.kind === "table" && idKey !== null && idKey === lastIdentity) return;
+      lastIdentity = idKey;
+      void load();
+    },
+    { immediate: true },
+  );
 
   return {
     state,
@@ -91,4 +103,8 @@ export function useChart(source: MaybeRefOrGetter<ChartSource>) {
 /** What identifies a source: the fixture object itself, or the request's parts. */
 function sourceKey(s: ChartSource): unknown {
   return "payload" in s ? s.payload : [s.apiUrl, s.dataset, s.segment, s.id, s.width].join("\u0000");
+}
+
+function identityKey(s: ChartSource): string | null {
+  return "payload" in s ? null : [s.apiUrl, s.dataset, s.segment, s.id].join("\u0000");
 }

@@ -175,8 +175,9 @@ def test_store_rejects_bad_ids(tmp_path):
     only_file = charts_dir / f"{stored.chart_id}.json"
 
     for bad in ("../x", "c_ZZ", "c_" + "a" * 11):
-        with pytest.raises(UnknownNameError):
+        with pytest.raises(UnknownNameError) as exc:
             store.get(bad)
+        assert "make_table" in exc.value.hint
         with pytest.raises(UnknownNameError):
             store.exists(bad)
     assert list(charts_dir.iterdir()) == [only_file]
@@ -625,3 +626,14 @@ def test_validate_forecast_fan_real_service_single_series(
             {},
         )
     assert "series" in sm_exc.value.hint
+
+
+def test_make_chart_schema_excludes_custom():
+    import json
+
+    from langchain_core.utils.function_calling import convert_to_openai_tool
+
+    from analyst.tools.make_chart import make_chart
+
+    schema = convert_to_openai_tool(make_chart)
+    assert "custom" not in json.dumps(schema).lower()

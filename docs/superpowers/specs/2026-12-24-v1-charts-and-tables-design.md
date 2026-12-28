@@ -137,8 +137,8 @@ Versions are the newest at least two weeks old on 2026-12-24, from the npm and P
 
 | Need | Reused (exact) | Built by us |
 |---|---|---|
-| Chart grammar | `vega-lite` 6.5.0, `vega` 6.4.0 | allowlist validator, handle binding |
-| Safe expressions | `vega-interpreter` 2.3.2 | refusing loader |
+| Chart grammar | `vega-lite` 6.4.1, `vega` 6.2.0 (lowered by Ruling V1-R1) | allowlist validator, handle binding |
+| Safe expressions | `vega-interpreter` 2.2.1 | refusing loader |
 | Picture for the agent | `vl-convert-python` 1.9.0.post1 | process wrapper, latest-picture middleware |
 | Table logic | `@tanstack/vue-table` 9.3.1 | Survey Sheet table component |
 | Long tables | `@tanstack/vue-virtual` 3.13.59 | paging |

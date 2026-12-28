@@ -1,6 +1,6 @@
 """Deterministic answer verification: number tracing, causal policy, labels."""
 
-from analyst.verify.artifacts import collect_artifacts
+from analyst.verify.artifacts import ARTIFACT_TOOLS, collect_artifacts
 from analyst.verify.claims import (
     CAUSAL_CUES,
     HEDGES,
@@ -26,6 +26,7 @@ from analyst.verify.trace import (
 )
 
 __all__ = [
+    "ARTIFACT_TOOLS",
     "CAUSAL_CUES",
     "HEDGES",
     "NO_CLAIMS",

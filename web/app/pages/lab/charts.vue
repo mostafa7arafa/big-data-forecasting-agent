@@ -7,14 +7,50 @@
 import ChartCard from "../../components/charts/ChartCard.vue";
 import ChartFrame from "../../components/charts/ChartFrame.vue";
 import ChartSkeleton from "../../components/charts/ChartSkeleton.vue";
+import type { ChartLineage } from "../../composables/useChartVersions";
 import { rememberGeometry } from "../../lib/geo";
 
 const labEnabled = Boolean(useRuntimeConfig().public.lab);
+
+const DEMO_LINEAGE: ChartLineage = {
+  root: "c_1a2b3c4d5e",
+  selected: "c_2b3c4d5e6f",
+  versions: [
+    {
+      root: "c_1a2b3c4d5e",
+      chart_id: "c_1a2b3c4d5e",
+      kind: "line",
+      title: "Average fare by hour",
+      segment: "full",
+      created_at: "2026-12-27T01:02:03.456Z",
+      by: "agent",
+    },
+    {
+      root: "c_1a2b3c4d5e",
+      chart_id: "c_2b3c4d5e6f",
+      kind: "line",
+      title: "Average fare by hour, rolling average",
+      segment: "full",
+      created_at: "2026-12-27T01:02:04.457Z",
+      by: "agent",
+    },
+    {
+      root: "c_1a2b3c4d5e",
+      chart_id: "c_3c4d5e6f7a",
+      kind: "bar",
+      title: "Fare by hour",
+      segment: "full",
+      created_at: "2026-12-27T01:02:05.458Z",
+      by: "user",
+    },
+  ],
+};
 
 const KINDS = [
   "line", "area", "forecast_fan", "bar", "heatmap", "map",
   "histogram", "box", "scatter", "kpi", "small_multiples",
 ] as const;
+const CUSTOM = ["custom", "custom_facet", "custom_scatter"] as const;
 const THEMES = ["light", "night"] as const;
 
 // Illustrative polygons for the map fixture. Rings are clockwise (d3-geo): the
@@ -106,6 +142,24 @@ const views = computed(() => {
           <span class="lab-charts__kind">downsampled</span>
           <ChartCard :payload="views.downsampled" />
         </div>
+
+        <h2 class="lab-charts__theme">Custom</h2>
+        <div v-for="k in CUSTOM" :key="k" class="lab-charts__frame" :data-kind="k">
+          <span class="lab-charts__kind">{{ k }}</span>
+          <ChartCard :payload="views.fixtures[k]" />
+        </div>
+
+        <h2 class="lab-charts__theme">Tables</h2>
+        <div class="lab-charts__frame" data-kind="table">
+          <span class="lab-charts__kind">table</span>
+          <ChartCard :payload="views.fixtures.table" />
+        </div>
+
+        <h2 class="lab-charts__theme">Controls</h2>
+        <div class="lab-charts__frame" data-kind="controls">
+          <span class="lab-charts__kind">controls · versions, undo, type switch and download</span>
+          <ChartCard :payload="views.fixtures.line" controls="live" :lineage="DEMO_LINEAGE" />
+        </div>
       </section>
     </div>
   </main>
@@ -122,6 +176,11 @@ const views = computed(() => {
 .lab-charts__head p { color: var(--ink-2); }
 .lab-charts__label { color: var(--ink); font-weight: 600; }
 .lab-charts__themes { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 0; }
+@media (max-width: 500px) {
+  .lab-charts { padding: 12px; }
+  .lab-charts__themes { grid-template-columns: minmax(0, 1fr); }
+  .lab-charts__sheet { padding: 14px 12px; }
+}
 .lab-charts__sheet {
   display: flex;
   flex-direction: column;

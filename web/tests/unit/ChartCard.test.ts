@@ -492,4 +492,86 @@ describe("freeze and thaw off screen (Task 10a)", () => {
     expect(w.find("img.chart-card__shot").exists()).toBe(false);
     w.unmount();
   });
+
+  it("V1 Task 9: exporting PNG on a frozen card thaws it, waits for draw, exports PNG, and freezes it again", async () => {
+    const w = mount(ChartCard, {
+      props: { payload: fixture("line"), controls: "live" },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    const u1 = instances.at(-1)!;
+    u1.opts.hooks.draw[0](u1);
+    await flushPromises();
+    near(false);
+    await flushPromises();
+    expect(w.attributes("data-frozen")).toBeDefined();
+
+    // Stub canvas 2d + toBlob + objectURL so composePng succeeds in happy-dom.
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "left", textBaseline: "alphabetic", globalAlpha: 1,
+      save: vi.fn(), restore: vi.fn(), scale: vi.fn(), fillRect: vi.fn(), strokeRect: vi.fn(),
+      beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), arc: vi.fn(), fill: vi.fn(), stroke: vi.fn(),
+      setLineDash: vi.fn(), fillText: vi.fn(), measureText: vi.fn(() => ({ width: 40 })), drawImage: vi.fn(),
+      createLinearGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+    } as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) => cb(new Blob(["PNG"], { type: "image/png" })));
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:fake");
+    const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    const vm = w.vm as unknown as { exportPng: () => Promise<Blob> };
+    const exportPromise = vm.exportPng();
+    await flushPromises();
+    // Card thawed to redraw live canvas!
+    expect(w.attributes("data-frozen")).toBeUndefined();
+    const u2 = instances.at(-1)!;
+    expect(u2).not.toBe(u1);
+    u2.opts.hooks.draw[0](u2);
+    await flushPromises();
+
+    const blob = await exportPromise;
+    expect(blob.type).toBe("image/png");
+    // And after exporting, the previously frozen card freezes again!
+    expect(w.attributes("data-frozen")).toBeDefined();
+    createUrl.mockRestore();
+    revokeUrl.mockRestore();
+    w.unmount();
+  });
+
+  it("Fix 6 (sharpness): redraws useCanvas heatmap at 2x DPR on a 1x screen during PNG export and restores 1x afterwards", async () => {
+    const origDpr = window.devicePixelRatio;
+    Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: 1 });
+    const seenWidths: number[] = [];
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "left", textBaseline: "alphabetic", globalAlpha: 1,
+      setTransform: vi.fn(), clearRect: vi.fn(), save: vi.fn(), restore: vi.fn(), scale: vi.fn(),
+      fillRect: vi.fn(), strokeRect: vi.fn(), beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(),
+      arc: vi.fn(), fill: vi.fn(), stroke: vi.fn(), setLineDash: vi.fn(), fillText: vi.fn(),
+      measureText: vi.fn(() => ({ width: 40 })),
+      drawImage: vi.fn((src: unknown) => {
+        if (src instanceof HTMLCanvasElement) seenWidths.push(src.width);
+      }),
+      createLinearGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+    } as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) => cb(new Blob(["PNG"], { type: "image/png" })));
+
+    try {
+      const w = mount(ChartCard, {
+        props: { payload: fixture("heatmap"), controls: "live" },
+        attachTo: document.body,
+      });
+      await flushPromises();
+      const canvas = w.get("canvas").element as HTMLCanvasElement;
+      const beforeW = canvas.width;
+      expect(beforeW).toBeGreaterThan(0);
+
+      const vm = w.vm as unknown as { exportPng: (o?: { triggerDownload?: boolean }) => Promise<Blob> };
+      await vm.exportPng({ triggerDownload: false });
+      // During drawImage the heatmap canvas was redrawn at 2x backing width, then restored to 1x!
+      expect(seenWidths.some((sw) => sw >= beforeW * 2)).toBe(true);
+      expect(canvas.width).toBe(beforeW);
+      w.unmount();
+    } finally {
+      Object.defineProperty(window, "devicePixelRatio", { configurable: true, value: origDpr });
+    }
+  });
 });

@@ -1,5 +1,7 @@
 """Custom HTTP routes served next to the Agent Server (meta, charts, geo, reveal, feedback)."""
 
+import csv
+import io
 import json
 import os
 import shutil
@@ -19,6 +21,7 @@ from analyst.charts.spec import (
     LineChart,
     MapChart,
     SmallMultiplesChart,
+    TableChart,
 )
 from analyst.config import get_settings
 from analyst.data.dataset import load_dataset
@@ -167,15 +170,29 @@ def env(synthetic_dataset, tmp_path, monkeypatch):
                 geometry="areas",
             )
         ),
+        table=chart(TableChart(title="Hourly rows", handle=hourly.handle_id)),
+        table_selected=chart(
+            TableChart(
+                title="Just amounts",
+                handle=hourly.handle_id,
+                columns=["total_amount"],
+            )
+        ),
     )
     full = get_service("events", None)
+    full_hourly = full.query_metrics(MetricQuery(metrics=["total_amount"], grain="hour"))
     full_line = full.charts.save(
         LineChart(
             title="full hourly",
-            handle=full.query_metrics(MetricQuery(metrics=["total_amount"], grain="hour")).handle_id,
+            handle=full_hourly.handle_id,
             x="period",
             y="total_amount",
         ),
+        dataset="events",
+        cutoff=None,
+    ).chart_id
+    full_table = full.charts.save(
+        TableChart(title="Full hourly rows", handle=full_hourly.handle_id),
         dataset="events",
         cutoff=None,
     ).chart_id
@@ -189,6 +206,7 @@ def env(synthetic_dataset, tmp_path, monkeypatch):
         artifacts=artifacts,
         charts=charts,
         full_line=full_line,
+        full_table=full_table,
         segment=CUT.isoformat(),
     )
 
@@ -288,7 +306,8 @@ def test_chart_route_rejects_bad_paths(env, dataset, segment, chart):
 
 def test_chart_route_rejects_cross_segment_and_bad_ids(env):
     # A valid chart id that lives in the other segment.
-    _error(env.client.get(f"/charts/events/full/{env.charts.fan}"), 404)
+    body = _error(env.client.get(f"/charts/events/full/{env.charts.fan}"), 404)
+    assert "make_table" in body["hint"]
     _error(env.client.get(f"/charts/events/{env.segment}/{env.full_line}"), 404)
     _error(env.client.get(f"/charts/events/{env.segment}/c_0123456789"), 404)
     _error(env.client.get("/charts/nope/full/c_0123456789"), 404)
@@ -495,3 +514,273 @@ def test_reveal_drops_partial_periods(freq, periods, data_end, kept):
     assert out[("series", stamps[0])] == 1.0
     if len(kept) == 2:
         assert out[("series", stamps[1])] is None  # NaN becomes null
+
+
+# ---------------------------------------------------------------- tables
+
+
+def _table_url(env, chart=None):
+    return f"/charts/events/{env.segment}/{chart or env.charts.table}"
+
+
+def test_table_route_payload_paging_and_sort(env):
+    response = env.client.get(_table_url(env))
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["kind"] == "table"
+    assert body["chart_id"] == env.charts.table
+    assert body["cutoff"] == env.segment
+    data = body["data"]
+    assert set(data) == {"columns", "rows", "page", "page_size", "total", "shown"}
+    assert data["page"] == 0
+    assert data["page_size"] == 1000
+    assert data["total"] >= 1 and data["shown"] == min(data["total"], 50000)
+    columns = {c["name"]: c for c in data["columns"]}
+    assert columns["period"]["type"] == "date"
+    assert columns["total_amount"]["type"] == "number"
+    assert columns["total_amount"]["unit"] is None
+    assert len(data["rows"][0]) == 2
+
+    desc = env.client.get(
+        _table_url(env), params={"sort": "total_amount", "desc": "true"}
+    )
+    assert desc.status_code == 200, desc.text
+    values = [r[1] for r in desc.json()["data"]["rows"] if r[1] is not None]
+    assert values == sorted(values, reverse=True)
+
+    asc = env.client.get(_table_url(env), params={"sort": "total_amount"})
+    assert asc.status_code == 200, asc.text
+    asc_values = [r[1] for r in asc.json()["data"]["rows"] if r[1] is not None]
+    assert asc_values == sorted(asc_values)
+
+    past = env.client.get(_table_url(env), params={"page": 99})
+    assert past.status_code == 200, past.text
+    past_data = past.json()["data"]
+    assert past_data["rows"] == []
+    assert past_data["page"] == 99
+    assert past_data["total"] == data["total"]
+    assert past_data["shown"] == data["shown"]
+
+    selected = env.client.get(_table_url(env, env.charts.table_selected))
+    assert selected.status_code == 200, selected.text
+    selected_data = selected.json()["data"]
+    assert [c["name"] for c in selected_data["columns"]] == ["total_amount"]
+
+
+def test_unknown_sort_column(env):
+    response = env.client.get(_table_url(env), params={"sort": "nope"})
+    body = _error(response, 400)
+    assert "nope" in body["error"] or "nope" in (body["hint"] or "")
+    assert "period" in response.text and "total_amount" in response.text
+
+    # The column exists on the handle but is not one of this table's columns.
+    response = env.client.get(
+        _table_url(env, env.charts.table_selected), params={"sort": "period"}
+    )
+    body = _error(response, 400)
+    assert "period" in body["error"] or "period" in (body["hint"] or "")
+    assert "total_amount" in response.text
+
+
+def test_table_under_cutoff(env):
+    for chart, segment in (
+        (env.full_table, env.segment),
+        (env.charts.table, "full"),
+    ):
+        _error(env.client.get(f"/charts/events/{segment}/{chart}"), 404)
+        _error(env.client.get(f"/charts/events/{segment}/{chart}/csv"), 404)
+
+
+def test_table_route_refuses_bad_page_and_non_table_params(env):
+    line_url = f"/charts/events/{env.segment}/{env.charts.line}"
+    for params in ({"page": 0}, {"sort": "period"}, {"desc": "true"}):
+        body = _error(env.client.get(line_url, params=params), 400)
+        assert "table" in body["error"].lower()
+
+    body = _error(env.client.get(_table_url(env), params={"page": -1}), 400)
+    assert "page" in body["error"].lower()
+    body = _error(env.client.get(_table_url(env), params={"page": "abc"}), 400)
+    assert "page" in body["error"].lower()
+
+
+def test_csv_route_matches_table_and_refuses_non_table(env):
+    page = env.client.get(_table_url(env)).json()["data"]
+    response = env.client.get(
+        f"/charts/events/{env.segment}/{env.charts.table}/csv"
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/csv")
+    disposition = response.headers["content-disposition"]
+    assert disposition == 'attachment; filename="Hourly-rows.csv"'
+    rows = list(csv.reader(io.StringIO(response.text)))
+    assert rows[0] == ["period", "total_amount"]
+    assert len(rows) - 1 == page["shown"]
+    # The table's first page is the start of the CSV, in the same order.
+    assert len(page["rows"]) <= len(rows) - 1
+    assert rows[1 : 1 + len(page["rows"])] == [
+        ["" if cell is None else str(cell) for cell in row]
+        for row in page["rows"]
+    ]
+
+    # The CSV follows the sort on screen.
+    desc_table = env.client.get(
+        _table_url(env), params={"sort": "total_amount", "desc": "true"}
+    ).json()["data"]
+    desc_csv = env.client.get(
+        f"/charts/events/{env.segment}/{env.charts.table}/csv",
+        params={"sort": "total_amount", "desc": "true"},
+    )
+    assert desc_csv.status_code == 200, desc_csv.text
+    desc_rows = list(csv.reader(io.StringIO(desc_csv.text)))
+    assert desc_rows[1 : 1 + len(desc_table["rows"])] == [
+        ["" if cell is None else str(cell) for cell in row]
+        for row in desc_table["rows"]
+    ]
+
+    line_csv = env.client.get(
+        f"/charts/events/{env.segment}/{env.charts.line}/csv"
+    )
+    body = _error(line_csv, 400)
+    assert "table" in body["error"].lower()
+    _error(env.client.get(f"/charts/events/{env.segment}/c_0123456789/csv"), 404)
+
+
+def test_csv_filename_cannot_inject_headers(env):
+    svc = get_service("events", CUT)
+    handle = svc.query_metrics(MetricQuery(metrics=["total_amount"])).handle_id
+    chart_id = svc.charts.save(
+        TableChart(title='Bad\r\nX-Injected: yes "q"; / ..', handle=handle),
+        dataset="events",
+        cutoff=CUT,
+    ).chart_id
+    response = env.client.get(f"/charts/events/{env.segment}/{chart_id}/csv")
+    assert response.status_code == 200, response.text
+    disposition = response.headers["content-disposition"]
+    assert disposition.startswith('attachment; filename="')
+    assert disposition.endswith('.csv"')
+    filename = disposition.split('filename="', 1)[1][:-1]
+    assert filename.replace("-", "").replace(".", "").isalnum()
+    assert "\r" not in disposition and "\n" not in disposition
+    assert '"' not in filename and ";" not in filename and "/" not in filename
+
+
+def test_un_sortable_column_is_400_with_reason(env):
+    svc = get_service("events", CUT)
+    handle = svc.store.save(
+        pa.table({"tags": pa.array([["a"], ["b"]], type=pa.list_(pa.string()))}),
+        produced_by="run_sql",
+        source="list rows",
+        governed=False,
+        elapsed_s=0.0,
+    ).handle_id
+    chart_id = svc.charts.save(
+        TableChart(title="Lists", handle=handle),
+        dataset="events",
+        cutoff=CUT,
+    ).chart_id
+    response = env.client.get(
+        f"/charts/events/{env.segment}/{chart_id}", params={"sort": "tags"}
+    )
+    body = _error(response, 400)
+    assert "tags" in body["error"] and "list" in body["error"].lower()
+
+
+def test_table_route_units_only_from_governed(env):
+    svc = get_service("events", CUT)
+    metric = next(m for m in svc.memory.semantic.metrics if m.name == "total_amount")
+    metric.unit = "USD"
+    governed = env.client.get(_table_url(env)).json()["data"]
+    by_name = {c["name"]: c for c in governed["columns"]}
+    assert by_name["total_amount"]["unit"] == "USD"
+    assert by_name["period"]["unit"] is None
+
+    ungoverned_handle = svc.run_sql("SELECT sum(amount) AS total_amount FROM events")
+    chart_id = svc.charts.save(
+        TableChart(title="SQL rows", handle=ungoverned_handle.handle_id),
+        dataset="events",
+        cutoff=CUT,
+    ).chart_id
+    data = env.client.get(f"/charts/events/{env.segment}/{chart_id}").json()["data"]
+    assert {c["name"]: c["unit"] for c in data["columns"]}["total_amount"] is None
+
+
+def test_table_route_boundary_dates_page_and_csv(env):
+    svc = get_service("events", CUT)
+    handle = svc.run_sql(
+        """\
+        SELECT DATE '0001-01-01' AS d, TIMESTAMP '0001-01-01 00:00:00' AS ts
+        UNION ALL SELECT DATE '9999-12-31', TIMESTAMP '9999-12-31 23:59:59'
+        UNION ALL SELECT DATE '2024-01-01', TIMESTAMP '2024-01-01 12:00:00'
+        """
+    ).handle_id
+    card = svc.store.card(handle)
+    assert "0001-01-01" in card.preview and "9999-12-31" in card.preview
+    chart_id = svc.charts.save(
+        TableChart(title="Boundary dates", handle=handle),
+        dataset="events",
+        cutoff=CUT,
+    ).chart_id
+    url = f"/charts/events/{env.segment}/{chart_id}"
+
+    response = env.client.get(url)
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert [c["type"] for c in data["columns"]] == ["date", "date"]
+    rows = [tuple(row) for row in data["rows"]]
+    assert ("0001-01-01", "0001-01-01T00:00:00") in rows
+    assert ("9999-12-31", "9999-12-31T23:59:59") in rows
+    assert ("2024-01-01", "2024-01-01T12:00:00") in rows
+
+    asc = env.client.get(url, params={"sort": "d"})
+    assert asc.status_code == 200, asc.text
+    assert asc.json()["data"]["rows"][0][0] == "0001-01-01"
+    desc = env.client.get(url, params={"sort": "d", "desc": "true"})
+    assert desc.status_code == 200, desc.text
+    assert desc.json()["data"]["rows"][0][0] == "9999-12-31"
+
+    csv_response = env.client.get(f"{url}/csv", params={"sort": "d"})
+    assert csv_response.status_code == 200, csv_response.text
+    assert "0001-01-01" in csv_response.text
+    assert "9999-12-31" in csv_response.text
+    assert "2024-01-01" in csv_response.text
+
+def _copy_result_files(env, target_segment_root: Path, source_segment_root: Path, handle: str):
+    target_segment_root.mkdir(parents=True, exist_ok=True)
+    for suffix in (".parquet", ".card.json"):
+        shutil.copy(
+            source_segment_root / f"{handle}{suffix}",
+            target_segment_root / f"{handle}{suffix}",
+        )
+
+
+def test_foreign_dataset_and_cutoff_chart_ids_404(env):
+    svc = get_service("events", CUT)
+    stored = svc.charts.get(env.charts.table)
+    handle = stored.spec.handle
+    chart_file = f"{env.charts.table}.json"
+    source_root = env.artifacts / "events" / env.segment
+    source_chart = source_root / "charts" / chart_file
+
+    # Another cutoff: same dataset, chart json and result copied into the full segment.
+    full_root = env.artifacts / "events" / "full"
+    (full_root / "charts").mkdir(parents=True, exist_ok=True)
+    shutil.copy(source_chart, full_root / "charts" / chart_file)
+    _copy_result_files(env, full_root, source_root, handle)
+    full_url = f"/charts/events/full/{env.charts.table}"
+    _error(env.client.get(full_url), 404)
+    _error(env.client.get(f"{full_url}/csv"), 404)
+
+    # Another dataset: copied dataset folder plus the chart and result in its segment.
+    other_dir = env.root / "datasets" / "other"
+    shutil.copytree(env.root / "datasets" / "events", other_dir)
+    dataset_yaml = other_dir / "dataset.yaml"
+    dataset_yaml.write_text(
+        dataset_yaml.read_text().replace("name: events", "name: other", 1)
+    )
+    other_root = env.artifacts / "other" / env.segment
+    (other_root / "charts").mkdir(parents=True, exist_ok=True)
+    shutil.copy(source_chart, other_root / "charts" / chart_file)
+    _copy_result_files(env, other_root, source_root, handle)
+    other_url = f"/charts/other/{env.segment}/{env.charts.table}"
+    _error(env.client.get(other_url), 404)
+    _error(env.client.get(f"{other_url}/csv"), 404)

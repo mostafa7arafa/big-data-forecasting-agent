@@ -25,6 +25,7 @@ from evals.graders.agent import derive_key_values, load_rows
 
 SQL_SET = ROOT / "evals/datasets/sql_golden.jsonl"
 AGENT_SET = ROOT / "evals/datasets/agent_single_turn.jsonl"
+CHARTS_SET = ROOT / "evals/datasets/agent_charts.jsonl"
 GOLD = ROOT / "evals/gold"
 
 
@@ -51,25 +52,26 @@ def build_sql(engine: Engine) -> int:
     return len(rows)
 
 
-def build_agent(engine: Engine | None) -> int:
+def build_agent(engine: Engine | None, dataset_file: Path = AGENT_SET) -> int:
     """Freeze the agent gold and derive key_values (with units); with no engine,
     derive them from the already frozen parquets (float aggregates may not
     re-run bit-identically, so this keeps the frozen gold untouched)."""
-    rows = load_rows(AGENT_SET)
+    rows = load_rows(dataset_file)
     for row in rows:
         if row["gold_sql"] is None:
             row["key_values"] = []
             continue
         table = _freeze(engine, row) if engine is not None else pq.read_table(GOLD / f"{row['id']}.parquet")
         row["key_values"] = derive_key_values(row, table)
-    AGENT_SET.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    dataset_file.write_text("".join(json.dumps(row) + "\n" for row in rows))
     return len(rows)
 
 
 def remove_orphans() -> list[str]:
     owned = {row["id"] for row in _sql_rows()}
-    if AGENT_SET.is_file():
-        owned |= {row["id"] for row in load_rows(AGENT_SET) if row["gold_sql"] is not None}
+    for path in (AGENT_SET, CHARTS_SET):
+        if path.is_file():
+            owned |= {row["id"] for row in load_rows(path) if row["gold_sql"] is not None}
     orphans = sorted(p for p in GOLD.glob("*.parquet") if p.stem not in owned)
     for path in orphans:
         path.unlink()
@@ -79,19 +81,20 @@ def remove_orphans() -> list[str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--set", choices=("sql", "agent"), default="sql", dest="which")
+    parser.add_argument("--set", choices=("sql", "agent", "charts"), default="sql", dest="which")
     parser.add_argument(
-        "--keys-only", action="store_true", help="agent set: re-derive key_values from the frozen parquets"
+        "--keys-only", action="store_true", help="agent/charts set: re-derive key_values from the frozen parquets"
     )
     args = parser.parse_args()
-    if args.keys_only and args.which != "agent":
-        parser.error("--keys-only needs --set agent")
+    if args.keys_only and args.which not in ("agent", "charts"):
+        parser.error("--keys-only needs --set agent or --set charts")
     GOLD.mkdir(parents=True, exist_ok=True)
+    target_set = CHARTS_SET if args.which == "charts" else AGENT_SET
     if args.keys_only:
-        count = build_agent(None)
+        count = build_agent(None, target_set)
     else:
         engine = Engine(load_dataset("nyc_taxi"))
-        count = build_agent(engine) if args.which == "agent" else build_sql(engine)
+        count = build_agent(engine, target_set) if args.which in ("agent", "charts") else build_sql(engine)
     orphans = remove_orphans()
     print(f"{count} rows OK, {len(orphans)} orphans", flush=True)
 

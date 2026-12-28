@@ -649,4 +649,355 @@ describe("AnswerCard", () => {
     expect(w.get('[data-part="earlier"]').text()).toContain("Which metric?");
     expect(w.get('[data-part="current"]').text()).not.toContain("Which metric?");
   });
+
+  it("V1 Task 9: newest answer shows selected version and live controls while earlier answer keeps its id and plain v1 tag; two charts in one answer are independent", async () => {
+    const { default: ChatColumn } = await import("../../app/components/chat/ChatColumn.vue");
+    const { useChartVersions } = await import("../../app/composables/useChartVersions");
+    const { effectScope } = await import("vue");
+
+    const v1 = "c_1111111111";
+    const v2 = "c_2222222222";
+    const other = "c_3333333333";
+    charts[v1] = { ...fixture("line"), chart_id: v1, title: "Line v1", switch: ["area", "bar", "table"] };
+    charts[v2] = { ...fixture("bar"), chart_id: v2, title: "Bar v2", switch: ["line", "area", "hbar", "table"] };
+    charts[other] = { ...fixture("line"), chart_id: other, title: "Other chart", switch: ["area", "table"] };
+
+    const storeItems = new Map<string, Record<string, unknown>>([
+      [`${v1}:2026-12-27T01:00:00.000Z:${v1}`, { root: v1, chart_id: v1, kind: "line", title: "Line v1", segment: "full", created_at: "2026-12-27T01:00:00.000Z", by: "agent" }],
+      [`${v1}:2026-12-27T01:00:01.000Z:${v2}`, { root: v1, chart_id: v2, kind: "bar", title: "Bar v2", segment: "full", created_at: "2026-12-27T01:00:01.000Z", by: "agent" }],
+      [`${v1}:selected`, { root: v1, chart_id: v2 }],
+      [`${other}:2026-12-27T01:00:02.000Z:${other}`, { root: other, chart_id: other, kind: "line", title: "Other chart", segment: "full", created_at: "2026-12-27T01:00:02.000Z", by: "agent" }],
+      [`${other}:selected`, { root: other, chart_id: other }],
+    ]);
+    const putItem = vi.fn(async (_ns: string[], key: string, value: Record<string, unknown>) => {
+      storeItems.set(key, value);
+    });
+    const searchItems = vi.fn(async () => ({
+      items: [...storeItems.entries()].map(([key, value]) => ({ key, value })),
+    }));
+
+    const scope = effectScope();
+    const cv = scope.run(() => useChartVersions({ store: { searchItems, putItem } }, "thread-1"))!;
+    await cv.refresh();
+
+    const t1 = turn({ id: "t1", answer: answer({ charts: [v1] }) });
+    const t2 = turn({ id: "t2", answer: answer({ charts: [v2, other] }) });
+    const w = mount(ChatColumn, {
+      props: {
+        turns: [t1, t2],
+        busy: false,
+        threadLoading: false,
+        live: null,
+        error: null,
+        queued: [],
+        dataset: "demo",
+        segment: "full",
+        threadId: "thread-1",
+        apiUrl: "http://api.test",
+        chartVersions: cv,
+      },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    const cards = w.findAll(".chart-card");
+    expect(cards).toHaveLength(3);
+    // Earlier answer: static plain v1 tag, no version dropdown, no undo, no type menu; keeps v1.
+    expect(cards[0]!.find('[data-part="version-tag"]').text()).toBe("v1");
+    expect(cards[0]!.find('[data-part="version-trigger"]').exists()).toBe(false);
+    expect(cards[0]!.find('[data-part="undo"]').exists()).toBe(false);
+    expect(cards[0]!.find('[data-part="type-trigger"]').exists()).toBe(false);
+    expect(cards[0]!.text()).toContain("Line v1");
+
+    // Newest answer chart 1: live controls on v2, chart 2: independent live controls on v1.
+    expect(cards[1]!.get('[data-part="version-trigger"]').text()).toContain("v2");
+    expect(cards[1]!.get('[data-part="undo"]').attributes("disabled")).toBeUndefined();
+    expect(cards[2]!.get('[data-part="version-trigger"]').text()).toContain("v1");
+    expect(cards[2]!.get('[data-part="undo"]').attributes("disabled")).toBeDefined();
+
+    // Clicking Undo on chart 1 switches chart 1 to v1 (Line v1) without touching chart 2 or earlier answer!
+    await cards[1]!.get('[data-part="undo"]').trigger("click");
+    await flushPromises();
+    expect(cards[1]!.get('[data-part="version-trigger"]').text()).toContain("v1");
+    expect(cards[1]!.text()).toContain("Line v1");
+    expect(cards[2]!.text()).toContain("Other chart");
+    expect(putItem).toHaveBeenCalledWith(["charts", "thread-1"], `${v1}:selected`, { root: v1, chart_id: v1 });
+
+    // A reload (fresh mount against same Store) shows the selected version (v1) on the newest answer.
+    w.unmount();
+    const cvReload = scope.run(() => useChartVersions({ store: { searchItems, putItem } }, "thread-1"))!;
+    await cvReload.refresh();
+    const w2 = mount(ChatColumn, {
+      props: {
+        turns: [t1, t2],
+        busy: false,
+        threadLoading: false,
+        live: null,
+        error: null,
+        queued: [],
+        dataset: "demo",
+        segment: "full",
+        threadId: "thread-1",
+        apiUrl: "http://api.test",
+        chartVersions: cvReload,
+      },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    expect(w2.findAll(".chart-card")[1]!.text()).toContain("Line v1");
+    w2.unmount();
+    scope.stop();
+  });
+
+  it("V1 Task 9: type switch posts, switches to table (CSV moved to controls, not doubled) and back via undo, handles server hint error and failed Store write", async () => {
+    const { useChartVersions } = await import("../../app/composables/useChartVersions");
+    const { effectScope } = await import("vue");
+
+    const v1 = "c_aaaaaaaaaa";
+    const v2Table = "c_bbbbbbbbbb";
+    const tblFix = { ...fixture("table"), chart_id: v2Table, title: "Line as table", switch: [] };
+    charts[v1] = { ...fixture("line"), chart_id: v1, title: "Monthly line", switch: ["area", "table"] };
+    charts[v2Table] = tblFix;
+
+    const storeItems = new Map<string, Record<string, unknown>>([
+      [`${v1}:2026-12-27T01:00:00.000Z:${v1}`, { root: v1, chart_id: v1, kind: "line", title: "Monthly line", segment: "full", created_at: "2026-12-27T01:00:00.000Z", by: "agent" }],
+      [`${v1}:selected`, { root: v1, chart_id: v1 }],
+    ]);
+    const putItem = vi.fn(async (_ns: string[], key: string, value: Record<string, unknown>) => {
+      storeItems.set(key, value);
+    });
+    const searchItems = vi.fn(async () => ({
+      items: [...storeItems.entries()].map(([key, value]) => ({ key, value })),
+    }));
+    let switchStatus = 200;
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u.endsWith("/switch")) {
+        if (switchStatus !== 200) {
+          return jsonResponse(400, { error: "cannot switch", hint: "available: table" });
+        }
+        return jsonResponse(200, { chart_id: v2Table });
+      }
+      if (u.endsWith("/feedback")) return new Response(null, { status: 204 });
+      const id = u.split("?")[0]!.split("/").pop()!;
+      return charts[id] ? jsonResponse(200, charts[id]) : jsonResponse(404, { error: "missing", hint: "" });
+    });
+
+    const scope = effectScope();
+    const cv = scope.run(() => useChartVersions({ store: { searchItems, putItem } }, "thread-1"))!;
+    await cv.refresh();
+
+    const w = mountCard(turn({ answer: answer({ charts: [v1] }) }), {
+      segment: "full",
+      chartVersions: cv,
+    });
+    await flushPromises();
+
+    // 1. Server switch error leaves chart unchanged and shows the server's hint.
+    switchStatus = 400;
+    await w.get('[data-part="type-trigger"]').trigger("click");
+    const optArea = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.trim() === "Area")!;
+    optArea.click();
+    await flushPromises();
+    expect(w.text()).toContain("available: table");
+    expect(w.get(".chart-card").attributes("data-kind")).toBe("line");
+
+    // 2. Store write failure after successful server switch leaves chart unchanged and says "Couldn't save this version".
+    switchStatus = 200;
+    putItem.mockRejectedValueOnce(new Error("store boom"));
+    await w.get('[data-part="type-trigger"]').trigger("click");
+    const optTable1 = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.trim() === "Table")!;
+    optTable1.click();
+    await flushPromises();
+    expect(w.text()).toContain("Couldn't save this version");
+    expect(w.get(".chart-card").attributes("data-kind")).toBe("line");
+
+    // 3. Successful switch to Table appends v2 by user, selects it, shows CSV in controls and NOT twice.
+    await w.get('[data-part="type-trigger"]').trigger("click");
+    const optTable2 = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.trim() === "Table")!;
+    optTable2.click();
+    await flushPromises();
+    expect(w.get(".chart-card").attributes("data-kind")).toBe("table");
+    expect(w.get('[data-part="version-trigger"]').text()).toContain("v2");
+    expect(w.findAll('a[download]')).toHaveLength(1);
+    expect(w.get('[data-part="download-csv"]').attributes("href")).toContain(`/charts/demo/full/${v2Table}/csv`);
+    expect(w.find('[data-part="download-png"]').exists()).toBe(false);
+
+    // 4. Undo switches back from Table to Line v1 cleanly!
+    await w.get('[data-part="undo"]').trigger("click");
+    await flushPromises();
+    expect(w.get(".chart-card").attributes("data-kind")).toBe("line");
+    expect(w.get('[data-part="version-trigger"]').text()).toContain("v1");
+
+    w.unmount();
+    scope.stop();
+  });
+
+  it("Fix round 1 (m1, m2, m4 & static error isolation): switches pre-v1 chart seeding v1, records hbar as kind 'bar', drops late switch response, and shows Store error only on live card", async () => {
+    const { default: ChatColumn } = await import("../../app/components/chat/ChatColumn.vue");
+    const { useChartVersions } = await import("../../app/composables/useChartVersions");
+    const { effectScope } = await import("vue");
+
+    const preV1 = "c_1111111111";
+    const hbarId = "c_2222222222";
+    charts[preV1] = { ...fixture("bar"), chart_id: preV1, title: "Pre-V1 Bar", switch: ["hbar", "table"] };
+    charts[hbarId] = { ...fixture("bar"), chart_id: hbarId, title: "Pre-V1 Bar", switch: ["bar", "table"] };
+
+    const storeItems = new Map<string, Record<string, unknown>>();
+    const putItem = vi.fn(async (_ns: string[], key: string, value: Record<string, unknown>) => {
+      storeItems.set(key, value);
+    });
+    const searchItems = vi.fn(async () => ({
+      items: [...storeItems.entries()].map(([key, value]) => ({ key, value })),
+    }));
+    let resolveLateSwitch!: () => void;
+    let holdSwitch = false;
+    fetchMock.mockImplementation(async (url: string) => {
+      const u = String(url);
+      if (u.endsWith("/switch")) {
+        if (holdSwitch) {
+          await new Promise<void>((r) => (resolveLateSwitch = r));
+        }
+        return jsonResponse(200, { chart_id: hbarId });
+      }
+      const id = u.split("?")[0]!.split("/").pop()!;
+      return charts[id] ? jsonResponse(200, charts[id]) : jsonResponse(404, { error: "missing", hint: "" });
+    });
+
+    const scope = effectScope();
+    const cv = scope.run(() => useChartVersions({ store: { searchItems, putItem } }, "thread-1"))!;
+    await cv.refresh();
+
+    // 1. Pre-V1 chart (no Store record) switched to Horizontal bar ("hbar"):
+    //    must seed v1 (agent) AND record v2 with kind "bar" (NOT "hbar")!
+    const w = mountCard(turn({ answer: answer({ charts: [preV1] }) }), { segment: "full", chartVersions: cv });
+    await flushPromises();
+    await w.get('[data-part="type-trigger"]').trigger("click");
+    const optHbar = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(
+      (el) => el.textContent?.trim() === "Horizontal bar",
+    )!;
+    optHbar.click();
+    await flushPromises();
+
+    const lin = cv.lineageOf(preV1)!;
+    expect(lin.versions.map((v) => ({ id: v.chart_id, kind: v.kind, by: v.by }))).toEqual([
+      { id: preV1, kind: "bar", by: "agent" },
+      { id: hbarId, kind: "bar", by: "user" },
+    ]);
+    expect(lin.selected).toBe(hbarId);
+
+    // 2. Late switch response after card unmounts is dropped (m4).
+    holdSwitch = true;
+    const putBefore = putItem.mock.calls.length;
+    await w.get('[data-part="type-trigger"]').trigger("click");
+    document.body.querySelector<HTMLElement>('[role="menuitem"]')!.click();
+    await flushPromises();
+    w.unmount();
+    resolveLateSwitch();
+    await flushPromises();
+    expect(putItem.mock.calls.length).toBe(putBefore);
+
+    // 3. Store error shows ONLY on the live card, NOT on the older static card of the same lineage!
+    const t1 = turn({ id: "t1", answer: answer({ charts: [preV1] }) });
+    const t2 = turn({ id: "t2", answer: answer({ charts: [hbarId] }) });
+    const col = mount(ChatColumn, {
+      props: {
+        turns: [t1, t2],
+        busy: false,
+        threadLoading: false,
+        live: null,
+        error: null,
+        queued: [],
+        dataset: "demo",
+        segment: "full",
+        threadId: "thread-1",
+        apiUrl: "http://api.test",
+        chartVersions: cv,
+      },
+      attachTo: document.body,
+    });
+    await flushPromises();
+    putItem.mockRejectedValueOnce(new Error("store fail"));
+    const cards = col.findAll(".chart-card");
+    await cards[1]!.get('[data-part="undo"]').trigger("click");
+    await flushPromises();
+    expect(cards[1]!.find('[data-part="actions-error"]').text()).toBe("Couldn't save this version");
+    expect(cards[0]!.find('[data-part="actions-error"]').exists()).toBe(false);
+
+    col.unmount();
+    scope.stop();
+  });
+
+  it("V1 final fix #1: two cards sharing a root in one answer each show their own id, never twice the selected one", async () => {
+    const { default: ChatColumn } = await import("../../app/components/chat/ChatColumn.vue");
+    const { useChartVersions } = await import("../../app/composables/useChartVersions");
+    const { effectScope } = await import("vue");
+
+    const chartId = "c_1111111111";
+    const tableId = "c_2222222222";
+    charts[chartId] = { ...fixture("line"), chart_id: chartId, title: "Events line", switch: ["area", "table"] };
+    charts[tableId] = { ...fixture("table"), chart_id: tableId, title: "Events rows", switch: [] };
+
+    // Selected is chartId (e.g. make_table ran first, then make_chart, or user selected v1).
+    const storeItems = new Map<string, Record<string, unknown>>([
+      [`${chartId}:2026-12-27T01:00:00.000Z:${chartId}`, { root: chartId, chart_id: chartId, kind: "line", title: "Events line", segment: "full", created_at: "2026-12-27T01:00:00.000Z", by: "agent" }],
+      [`${chartId}:2026-12-27T01:00:01.000Z:${tableId}`, { root: chartId, chart_id: tableId, kind: "table", title: "Events rows", segment: "full", created_at: "2026-12-27T01:00:01.000Z", by: "agent" }],
+      [`${chartId}:selected`, { root: chartId, chart_id: chartId }],
+    ]);
+    const putItem = vi.fn(async (_ns: string[], key: string, value: Record<string, unknown>) => {
+      storeItems.set(key, value);
+    });
+    const searchItems = vi.fn(async () => ({
+      items: [...storeItems.entries()].map(([key, value]) => ({ key, value })),
+    }));
+
+    const scope = effectScope();
+    const cv = scope.run(() => useChartVersions({ store: { searchItems, putItem } }, "thread-1"))!;
+    await cv.refresh();
+
+    const t1 = turn({ id: "t1", answer: answer({ charts: [chartId] }) });
+    const t2 = turn({ id: "t2", answer: answer({ charts: [tableId] }) });
+    const t3 = turn({ id: "t3", answer: answer({ charts: [chartId, tableId] }) });
+    const col = mount(ChatColumn, {
+      props: {
+        turns: [t1, t2, t3],
+        busy: false,
+        threadLoading: false,
+        live: null,
+        error: null,
+        queued: [],
+        dataset: "demo",
+        segment: "full",
+        threadId: "thread-1",
+        apiUrl: "http://api.test",
+        chartVersions: cv,
+      },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    // Turn 3 has two cards: card 1 must be the line chart (v1), card 2 must be the table (v2).
+    const allCards = col.findAll(".chart-card");
+    expect(allCards).toHaveLength(4);
+    const t3Card1 = allCards[2]!;
+    const t3Card2 = allCards[3]!;
+    expect(t3Card1.attributes("data-kind")).toBe("line");
+    expect(t3Card1.text()).toContain("Events line");
+    expect(t3Card2.attributes("data-kind")).toBe("table");
+    expect(t3Card2.text()).toContain("Events rows");
+    // Earlier turns remain static (never revived as live).
+    expect(allCards[0]!.find('[data-part="version-trigger"]').exists()).toBe(false);
+    expect(allCards[1]!.find('[data-part="version-trigger"]').exists()).toBe(false);
+
+    // Also when selected is tableId: both cards in turn 3 still show their own ids.
+    await cv.select(chartId, tableId);
+    await flushPromises();
+    expect(t3Card1.attributes("data-kind")).toBe("line");
+    expect(t3Card1.text()).toContain("Events line");
+    expect(t3Card2.attributes("data-kind")).toBe("table");
+    expect(t3Card2.text()).toContain("Events rows");
+
+    col.unmount();
+    scope.stop();
+  });
 });

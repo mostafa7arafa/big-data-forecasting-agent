@@ -1,0 +1,716 @@
+{
+  "chart_id": "c_0123456789",
+  "cutoff": "2026-06-30",
+  "data": {
+    "datasets": {
+      "points": [
+        {
+          "highlight": "",
+          "label": "a",
+          "x": 1.0,
+          "y": 2.0
+        },
+        {
+          "highlight": "",
+          "label": "b",
+          "x": 2.0,
+          "y": 1.0
+        },
+        {
+          "highlight": "",
+          "label": "c",
+          "x": 3.0,
+          "y": 3.0
+        },
+        {
+          "highlight": "",
+          "label": "d",
+          "x": 4.0,
+          "y": 4.5
+        },
+        {
+          "highlight": "",
+          "label": "e",
+          "x": 5.0,
+          "y": 3.8
+        },
+        {
+          "highlight": "peak",
+          "label": "peak",
+          "x": 6.0,
+          "y": 5.2
+        },
+        {
+          "highlight": "",
+          "label": "g",
+          "x": 7.0,
+          "y": 4.9
+        }
+      ]
+    },
+    "views": {
+      "light": {
+        "$schema": "https://vega.github.io/schema/vega-lite/v6.json",
+        "config": {
+          "area": {
+            "color": "#2f6fa8"
+          },
+          "axis": {
+            "domainColor": "#cfccc2",
+            "gridColor": "#cfccc2",
+            "labelColor": "#55544f",
+            "labelFont": "Public Sans",
+            "labelFontSize": 11,
+            "tickColor": "#cfccc2",
+            "titleColor": "#1d1d1b",
+            "titleFont": "Public Sans",
+            "titleFontSize": 12,
+            "titleFontWeight": 500
+          },
+          "background": "#f7f6f1",
+          "bar": {
+            "color": "#2f6fa8"
+          },
+          "boxplot": {
+            "box": {
+              "color": "#2f6fa8"
+            },
+            "median": {
+              "color": "#f7f6f1"
+            },
+            "outliers": {
+              "color": "#2f6fa8"
+            },
+            "rule": {
+              "color": "#55544f"
+            },
+            "ticks": {
+              "color": "#55544f",
+              "fill": "#55544f"
+            }
+          },
+          "errorband": {
+            "band": {
+              "color": "#d6e5f1"
+            },
+            "borders": {
+              "color": "#2f6fa8"
+            }
+          },
+          "errorbar": {
+            "rule": {
+              "color": "#55544f"
+            },
+            "ticks": {
+              "color": "#55544f",
+              "fill": "#55544f"
+            }
+          },
+          "font": "Public Sans",
+          "header": {
+            "labelColor": "#1d1d1b",
+            "labelFont": "Public Sans",
+            "titleColor": "#1d1d1b",
+            "titleFont": "Public Sans"
+          },
+          "legend": {
+            "gradientStrokeColor": "#cfccc2",
+            "labelColor": "#55544f",
+            "labelFont": "Public Sans",
+            "labelFontSize": 11,
+            "titleColor": "#1d1d1b",
+            "titleFont": "Public Sans",
+            "titleFontSize": 11
+          },
+          "line": {
+            "color": "#2f6fa8"
+          },
+          "mark": {
+            "color": "#2f6fa8"
+          },
+          "point": {
+            "color": "#2f6fa8"
+          },
+          "range": {
+            "category": [
+              "#2f6fa8",
+              "#663c19",
+              "#467328",
+              "#543a78",
+              "#aa881d",
+              "#3d929e"
+            ],
+            "cyclical": [
+              "#e7f4db",
+              "#d4dfb6",
+              "#c6c890",
+              "#bdaf6f",
+              "#b59551",
+              "#aa7c3e",
+              "#9d6330",
+              "#875027",
+              "#713e1e"
+            ],
+            "diverging": [
+              "#e7f4db",
+              "#d4dfb6",
+              "#c6c890",
+              "#bdaf6f",
+              "#b59551",
+              "#aa7c3e",
+              "#9d6330",
+              "#875027",
+              "#713e1e"
+            ],
+            "heatmap": [
+              "#e7f4db",
+              "#d4dfb6",
+              "#c6c890",
+              "#bdaf6f",
+              "#b59551",
+              "#aa7c3e",
+              "#9d6330",
+              "#875027",
+              "#713e1e"
+            ],
+            "ordinal": [
+              "#bdaf6f",
+              "#b59551",
+              "#aa7c3e",
+              "#9d6330",
+              "#875027",
+              "#713e1e"
+            ],
+            "ramp": [
+              "#e7f4db",
+              "#d4dfb6",
+              "#c6c890",
+              "#bdaf6f",
+              "#b59551",
+              "#aa7c3e",
+              "#9d6330",
+              "#875027",
+              "#713e1e"
+            ]
+          },
+          "rule": {
+            "color": "#55544f"
+          },
+          "selection": {
+            "interval": {
+              "mark": {
+                "fill": "#d6e5f1",
+                "stroke": "#2f6fa8"
+              }
+            }
+          },
+          "text": {
+            "color": "#1d1d1b",
+            "font": "Public Sans"
+          },
+          "title": {
+            "color": "#1d1d1b",
+            "font": "Public Sans",
+            "fontSize": 14,
+            "fontWeight": 600,
+            "subtitleColor": "#55544f",
+            "subtitleFont": "Public Sans",
+            "subtitleFontSize": 12
+          },
+          "view": {
+            "stroke": null
+          }
+        },
+        "data": {
+          "name": "points"
+        },
+        "height": 300,
+        "layer": [
+          {
+            "encoding": {
+              "tooltip": [
+                {
+                  "field": "label",
+                  "title": "Label",
+                  "type": "nominal"
+                },
+                {
+                  "field": "x",
+                  "title": "X",
+                  "type": "quantitative"
+                },
+                {
+                  "field": "y",
+                  "title": "Y",
+                  "type": "quantitative"
+                }
+              ],
+              "x": {
+                "axis": {
+                  "format": ",.0f",
+                  "tickMinStep": 1
+                },
+                "field": "x",
+                "title": "X",
+                "type": "quantitative"
+              },
+              "y": {
+                "axis": {
+                  "format": ",.1f",
+                  "tickCount": 5
+                },
+                "field": "y",
+                "scale": {
+                  "zero": false
+                },
+                "title": "Y",
+                "type": "quantitative"
+              }
+            },
+            "mark": {
+              "color": "#2f6fa8",
+              "filled": true,
+              "size": 60,
+              "type": "point"
+            }
+          },
+          {
+            "encoding": {
+              "tooltip": [
+                {
+                  "field": "label",
+                  "title": "Label",
+                  "type": "nominal"
+                },
+                {
+                  "field": "x",
+                  "title": "X",
+                  "type": "quantitative"
+                },
+                {
+                  "field": "y",
+                  "title": "Y",
+                  "type": "quantitative"
+                }
+              ],
+              "x": {
+                "field": "x",
+                "type": "quantitative"
+              },
+              "y": {
+                "field": "y",
+                "type": "quantitative"
+              }
+            },
+            "mark": {
+              "color": "#9a5b2a",
+              "filled": true,
+              "size": 180,
+              "stroke": "#2f6fa8",
+              "strokeWidth": 1,
+              "type": "point"
+            },
+            "transform": [
+              {
+                "filter": {
+                  "equal": "peak",
+                  "field": "highlight"
+                }
+              }
+            ]
+          }
+        ],
+        "width": 480
+      },
+      "night": {
+        "$schema": "https://vega.github.io/schema/vega-lite/v6.json",
+        "config": {
+          "area": {
+            "color": "#6ea6d8"
+          },
+          "axis": {
+            "domainColor": "#2e3540",
+            "gridColor": "#2e3540",
+            "labelColor": "#a9a293",
+            "labelFont": "Public Sans",
+            "labelFontSize": 11,
+            "tickColor": "#2e3540",
+            "titleColor": "#ece5d6",
+            "titleFont": "Public Sans",
+            "titleFontSize": 12,
+            "titleFontWeight": 500
+          },
+          "background": "#10151c",
+          "bar": {
+            "color": "#6ea6d8"
+          },
+          "boxplot": {
+            "box": {
+              "color": "#6ea6d8"
+            },
+            "median": {
+              "color": "#10151c"
+            },
+            "outliers": {
+              "color": "#6ea6d8"
+            },
+            "rule": {
+              "color": "#a9a293"
+            },
+            "ticks": {
+              "color": "#a9a293",
+              "fill": "#a9a293"
+            }
+          },
+          "errorband": {
+            "band": {
+              "color": "#1b2b3b"
+            },
+            "borders": {
+              "color": "#6ea6d8"
+            }
+          },
+          "errorbar": {
+            "rule": {
+              "color": "#a9a293"
+            },
+            "ticks": {
+              "color": "#a9a293",
+              "fill": "#a9a293"
+            }
+          },
+          "font": "Public Sans",
+          "header": {
+            "labelColor": "#ece5d6",
+            "labelFont": "Public Sans",
+            "titleColor": "#ece5d6",
+            "titleFont": "Public Sans"
+          },
+          "legend": {
+            "gradientStrokeColor": "#2e3540",
+            "labelColor": "#a9a293",
+            "labelFont": "Public Sans",
+            "labelFontSize": 11,
+            "titleColor": "#ece5d6",
+            "titleFont": "Public Sans",
+            "titleFontSize": 11
+          },
+          "line": {
+            "color": "#6ea6d8"
+          },
+          "mark": {
+            "color": "#6ea6d8"
+          },
+          "point": {
+            "color": "#6ea6d8"
+          },
+          "range": {
+            "category": [
+              "#74a9de",
+              "#90561c",
+              "#8fb96a",
+              "#8a6fb6",
+              "#e6cc80",
+              "#a3d0cf"
+            ],
+            "cyclical": [
+              "#112621",
+              "#1f3b2b",
+              "#375031",
+              "#546435",
+              "#767739",
+              "#9b8943",
+              "#c19a54",
+              "#dcb072",
+              "#f7c790"
+            ],
+            "diverging": [
+              "#112621",
+              "#1f3b2b",
+              "#375031",
+              "#546435",
+              "#767739",
+              "#9b8943",
+              "#c19a54",
+              "#dcb072",
+              "#f7c790"
+            ],
+            "heatmap": [
+              "#112621",
+              "#1f3b2b",
+              "#375031",
+              "#546435",
+              "#767739",
+              "#9b8943",
+              "#c19a54",
+              "#dcb072",
+              "#f7c790"
+            ],
+            "ordinal": [
+              "#546435",
+              "#767739",
+              "#9b8943",
+              "#c19a54",
+              "#dcb072",
+              "#f7c790"
+            ],
+            "ramp": [
+              "#112621",
+              "#1f3b2b",
+              "#375031",
+              "#546435",
+              "#767739",
+              "#9b8943",
+              "#c19a54",
+              "#dcb072",
+              "#f7c790"
+            ]
+          },
+          "rule": {
+            "color": "#a9a293"
+          },
+          "selection": {
+            "interval": {
+              "mark": {
+                "fill": "#1b2b3b",
+                "stroke": "#6ea6d8"
+              }
+            }
+          },
+          "text": {
+            "color": "#ece5d6",
+            "font": "Public Sans"
+          },
+          "title": {
+            "color": "#ece5d6",
+            "font": "Public Sans",
+            "fontSize": 14,
+            "fontWeight": 600,
+            "subtitleColor": "#a9a293",
+            "subtitleFont": "Public Sans",
+            "subtitleFontSize": 12
+          },
+          "view": {
+            "stroke": null
+          }
+        },
+        "data": {
+          "name": "points"
+        },
+        "height": 300,
+        "layer": [
+          {
+            "encoding": {
+              "tooltip": [
+                {
+                  "field": "label",
+                  "title": "Label",
+                  "type": "nominal"
+                },
+                {
+                  "field": "x",
+                  "title": "X",
+                  "type": "quantitative"
+                },
+                {
+                  "field": "y",
+                  "title": "Y",
+                  "type": "quantitative"
+                }
+              ],
+              "x": {
+                "axis": {
+                  "format": ",.0f",
+                  "tickMinStep": 1
+                },
+                "field": "x",
+                "title": "X",
+                "type": "quantitative"
+              },
+              "y": {
+                "axis": {
+                  "format": ",.1f",
+                  "tickCount": 5
+                },
+                "field": "y",
+                "scale": {
+                  "zero": false
+                },
+                "title": "Y",
+                "type": "quantitative"
+              }
+            },
+            "mark": {
+              "color": "#6ea6d8",
+              "filled": true,
+              "size": 60,
+              "type": "point"
+            }
+          },
+          {
+            "encoding": {
+              "tooltip": [
+                {
+                  "field": "label",
+                  "title": "Label",
+                  "type": "nominal"
+                },
+                {
+                  "field": "x",
+                  "title": "X",
+                  "type": "quantitative"
+                },
+                {
+                  "field": "y",
+                  "title": "Y",
+                  "type": "quantitative"
+                }
+              ],
+              "x": {
+                "field": "x",
+                "type": "quantitative"
+              },
+              "y": {
+                "field": "y",
+                "type": "quantitative"
+              }
+            },
+            "mark": {
+              "color": "#cf9a62",
+              "filled": true,
+              "size": 180,
+              "stroke": "#6ea6d8",
+              "strokeWidth": 1,
+              "type": "point"
+            },
+            "transform": [
+              {
+                "filter": {
+                  "equal": "peak",
+                  "field": "highlight"
+                }
+              }
+            ]
+          }
+        ],
+        "width": 480
+      }
+    }
+  },
+  "dataset": "demo",
+  "downsampled": null,
+  "kind": "custom",
+  "notes": [],
+  "spec": {
+    "data": {
+      "points": "r_0c62bfc4f7"
+    },
+    "kind": "custom",
+    "title": "Scatter with the peak marked",
+    "vega": {
+      "data": {
+        "name": "points"
+      },
+      "height": 300,
+      "layer": [
+        {
+          "encoding": {
+            "tooltip": [
+              {
+                "field": "label",
+                "title": "Label",
+                "type": "nominal"
+              },
+              {
+                "field": "x",
+                "title": "X",
+                "type": "quantitative"
+              },
+              {
+                "field": "y",
+                "title": "Y",
+                "type": "quantitative"
+              }
+            ],
+            "x": {
+              "axis": {
+                "format": ",.0f",
+                "tickMinStep": 1
+              },
+              "field": "x",
+              "title": "X",
+              "type": "quantitative"
+            },
+            "y": {
+              "axis": {
+                "format": ",.1f",
+                "tickCount": 5
+              },
+              "field": "y",
+              "scale": {
+                "zero": false
+              },
+              "title": "Y",
+              "type": "quantitative"
+            }
+          },
+          "mark": {
+            "color": "measured",
+            "filled": true,
+            "size": 60,
+            "type": "point"
+          }
+        },
+        {
+          "encoding": {
+            "tooltip": [
+              {
+                "field": "label",
+                "title": "Label",
+                "type": "nominal"
+              },
+              {
+                "field": "x",
+                "title": "X",
+                "type": "quantitative"
+              },
+              {
+                "field": "y",
+                "title": "Y",
+                "type": "quantitative"
+              }
+            ],
+            "x": {
+              "field": "x",
+              "type": "quantitative"
+            },
+            "y": {
+              "field": "y",
+              "type": "quantitative"
+            }
+          },
+          "mark": {
+            "color": "comparison",
+            "filled": true,
+            "size": 180,
+            "stroke": "measured",
+            "strokeWidth": 1,
+            "type": "point"
+          },
+          "transform": [
+            {
+              "filter": {
+                "equal": "peak",
+                "field": "highlight"
+              }
+            }
+          ]
+        }
+      ],
+      "width": 480
+    }
+  },
+  "switch": [],
+  "title": "Scatter with the peak marked",
+  "version": 1
+}

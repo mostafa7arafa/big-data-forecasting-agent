@@ -133,3 +133,30 @@ def test_get_model_tags_spec_and_warms_the_catalogue(monkeypatch):
     info = cached_model_info("openai:gpt-6-luna")
     assert info is not None and info == model_info("openai:gpt-6-luna", settings=settings)
     assert model_spec_of(object()) is None
+
+
+def test_vision_flag(monkeypatch, tmp_path):
+    from pydantic import ValidationError
+
+    _write_catalog(
+        tmp_path,
+        """\
+- {spec: "openai:with-vision", label: WithVision, vision: true}
+- {spec: "openai:no-vision", label: NoVision, vision: false}
+- {spec: "openai:unknown-vision", label: UnknownVision}
+""",
+    )
+    settings = _settings(monkeypatch, ANALYST_REPO_ROOT=str(tmp_path))
+    assert model_info("openai:with-vision", settings=settings).vision is True
+    assert model_info("openai:no-vision", settings=settings).vision is False
+    assert model_info("openai:unknown-vision", settings=settings).vision is None
+
+    clear_catalog_cache()
+    _write_catalog(
+        tmp_path,
+        """\
+- {spec: "openai:bad-vision", label: BadVision, vision: "maybe"}
+""",
+    )
+    with pytest.raises(ValidationError):
+        load_catalog(settings)

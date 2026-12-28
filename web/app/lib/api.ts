@@ -1,6 +1,6 @@
 // HTTP client for the backend's /meta, /charts, /geo, /feedback and /threads routes.
 
-import { parsePayload, type ChartPayload, type RevealPayload } from "./payload";
+import { PayloadError, parsePayload, type ChartPayload, type RevealPayload, type SwitchKind, type TablePayload } from "./payload";
 
 export class ApiError extends Error {
   constructor(
@@ -99,8 +99,57 @@ export function api(baseUrl: string) {
       if (opts.to) q.set("to", opts.to);
       return parsePayload(await getJson(`/charts/${enc(dataset)}/${enc(segment)}/${enc(id)}?${q}`));
     },
+    async table(
+      dataset: string,
+      segment: string,
+      id: string,
+      opts: { page: number; sort?: string; desc?: boolean },
+    ): Promise<TablePayload> {
+      const q = new URLSearchParams({ page: String(opts.page) });
+      if (opts.sort) {
+        q.set("sort", opts.sort);
+        if (opts.desc !== undefined) q.set("desc", String(opts.desc));
+      }
+      const p = parsePayload(await getJson(`/charts/${enc(dataset)}/${enc(segment)}/${enc(id)}?${q}`));
+      if (p.kind !== "table") throw new PayloadError(`expected table payload, got ${p.kind}`);
+      return p;
+    },
+    csvUrl(
+      dataset: string,
+      segment: string,
+      id: string,
+      opts?: { sort?: string; desc?: boolean },
+    ): string {
+      const path = `${base}/charts/${enc(dataset)}/${enc(segment)}/${enc(id)}/csv`;
+      if (!opts?.sort) return path;
+      const q = new URLSearchParams({ sort: opts.sort });
+      if (opts.desc !== undefined) q.set("desc", String(opts.desc));
+      return `${path}?${q}`;
+    },
     reveal: (dataset: string, segment: string, id: string) =>
       getJson(`/charts/${enc(dataset)}/${enc(segment)}/${enc(id)}/reveal`) as Promise<RevealPayload>,
+    async switchChart(
+      dataset: string,
+      segment: string,
+      id: string,
+      kind: SwitchKind,
+    ): Promise<{ chart_id: string }> {
+      const res = await request(`/charts/${enc(dataset)}/${enc(segment)}/${enc(id)}/switch`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ kind }),
+      });
+      let body: unknown;
+      try {
+        body = await res.json();
+      } catch {
+        throw new ApiError(res.status, "the server sent a body that is not JSON");
+      }
+      if (!body || typeof body !== "object" || typeof (body as { chart_id?: unknown }).chart_id !== "string") {
+        throw new ApiError(res.status, "the server did not return a chart id");
+      }
+      return { chart_id: (body as { chart_id: string }).chart_id };
+    },
     geo: (dataset: string, name: string) => getJson(`/geo/${enc(dataset)}/${enc(name)}`),
     async feedback(item: FeedbackItem): Promise<void> {
       await request("/feedback", {
