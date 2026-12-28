@@ -200,8 +200,9 @@ Asked for a separate second chart, it made one in 4 of 4 with the final wording.
 | before V1 (`3d385d3`), same day | 51 | 51 | $0.00152 | |
 | V1, round 1 | 50 | 50 | $0.00159 | +4.6% |
 | V1, round 2 (with R52 and R53) | 53 | 51 | $0.00153 | +0.7% |
+| V1, round 3 (with the first round of final fixes) | 51 | 49 | $0.00158 | +3.8% |
 
-Rounds 1 and 2 are single rounds, so a difference of one or two rows is noise. No answer of round 2 has a custom chart. Rows that changed against the version before V1:
+These are single rounds, so a difference of one or two rows is noise. No answer of round 2 has a custom chart. Rows that changed against the version before V1:
 
 - a006: the 96 figures now stand in a table (`make_table`), not in the text; R53 counts them there.
 - a014 (round 2): the same, passes by R53.
@@ -210,7 +211,9 @@ Rounds 1 and 2 are single rounds, so a difference of one or two rows is noise. N
 - a044 (round 2): doesn't cite the known gap; 2 of 4 on both versions.
 - a047: often leaves out the percentage; 2 of 8 on both versions. a048: says "0" while declining; 3 of 3 on a repeat. a053 passed in both V1 rounds, a008 in the first.
 
-**Chart questions: 7 of 8.** v003 fails because the agent drew the two indexed measures and the baseline as a built-in line chart. The picture is right; the row demands a custom chart. The score stays as it is, because the row was fixed before the run. The five custom pictures show what was asked. In v001 the rolling average has no legend: only the title names it.
+- a031 (round 3): explained its method with "because"; 4 of 4 on a repeat. a038 (round 3): a right forecast drawn as a custom chart, not the fan; 3 of 4 on a repeat.
+
+**Chart questions: 7 of 8, then 8 of 8** with the first round of final fixes. In the first run v003 fails because the agent drew the two indexed measures and the baseline as a built-in line chart. The picture is right; the row demands a custom chart. The score stays as it is, because the row was fixed before the run. The five custom pictures show what was asked. In v001 the rolling average has no legend: only the title names it.
 
 ### Live acceptance (2026-12-28, in the dashboard, GPT-6 Luna)
 
@@ -226,6 +229,17 @@ Rounds 1 and 2 are single rounds, so a difference of one or two rows is noise. N
 | the first two steps with data through 2024-06-30 | peak $27.69 at 05:00 (all data: $27.06); both equal a direct query of the raw files |
 
 - **V1-R55: "undo" is one step before the selected version.** The note names that version number, and picking the version already shown says that nothing changed.
+
+## Final review (2026-12-28)
+
+An opus review of the whole branch: nothing critical, no way past the cutoff, 13 unsafe specs refused. Three important findings and five minor ones, fixed in two rounds with one re-review between them. The second round was checked with the reviewer's own probes, the full suite and by reading; it had no further independent review and no live round.
+
+- **V1-R56: a table never takes the place of a chart made or brought back in the same answer**, also when the same table was a version of that chart before. Two cards of one chart show their own versions, without live controls.
+- **V1-R57: forecast values never look measured.** `draw_chart` refuses the colour `measured` on a forecast handle and warns when `predicted` is missing. Every chart or table with a forecast handle, except the fan, says "Forecast values, not measured." or "Includes forecast values, not measured."
+- **V1-R58: figures in the titles of tables and built-in charts are checked** like those of custom charts: against the rows, the query's own dates and filter values, and the usual wording (dates, years, "Top 10", "7-day"). Above the custom row limit only the card is read. All 62 titles of the saved runs pass.
+- **V1-R59: window work behind a brush is capped** at 150,000 (rows x ops x frame), about 100 ms in Node.
+
+Known limits: a title is refused for clock times ("5 pm to 8 pm"), a day range without a year and "80–95%"; figures in words are not checked; forecast values copied through `run_python` count as computed values; a chart over a hand-written `run_sql` query doesn't say so on the card. The agent sometimes draws a forecast as a custom chart instead of the fan.
 
 ## Open items
 
